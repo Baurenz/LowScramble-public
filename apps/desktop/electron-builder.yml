@@ -99,12 +99,18 @@ win:
   icon: build/icon.ico
 
 nsis:
+  # electron-builder's own NSIS default is "${productName} Setup ${version}.${ext}" — WITH spaces.
+  # Every other target here already avoids them (see appImage's artifactName below); this is the
+  # one electron-builder itself defaults away from that convention, so it needs an explicit override.
+  artifactName: ${productName}-Setup-${version}.${ext}
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
   deleteAppDataOnUninstall: false
 
 mac:
+  # No spaces, matching every other target's naming (appImage's artifactName, nsis's above).
+  artifactName: ${productName}-${version}-${arch}.${ext}
   target:
     - target: dmg
       arch:
