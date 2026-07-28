@@ -1,0 +1,43 @@
+# Builds and publishes desktop installers on every version tag. Each OS builds natively (no
+# cross-compilation) so macOS/Linux artifacts come from real macOS/Linux runners. Publishing
+# creates a GitHub Release plus the latest*.yml feed files apps/desktop/electron/autoUpdate.ts
+# (electron-updater) reads to check for updates — see apps/desktop/electron-builder.yml's
+# `publish` block, which points at this same repo.
+#
+# macOS builds are unsigned (see electron-builder.yml's `mac.identity: null` comment) — the dmg
+# still gets published for manual download, but auto-install stays disabled on macOS until
+# code-signing exists.
+name: Release desktop app
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build core/ipc/daemon (desktop's runtime dependencies)
+        run: npm run predesktop
+
+      - name: Build + publish the desktop app for this OS
+        run: npm run release --workspace @lowscramble/desktop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -7,7 +7,7 @@ import type {
   VaultStatus,
 } from '@lowscramble/ipc';
 import { create } from 'zustand';
-import type { ConnectionStatus, DeviceCandidate, NavigateTarget } from '../../electron/bridge-api';
+import type { ConnectionStatus, DeviceCandidate, NavigateTarget, UpdateState } from '../../electron/bridge-api';
 import { api, hasBridge } from '@/lib/api';
 import { describeError, type DescribedError } from '@/lib/errors';
 import { applyTheme, loadTheme, saveTheme, type ThemePref } from '@/lib/theme';
@@ -51,6 +51,8 @@ export interface AppState {
   paused: boolean;
   route: Route;
   theme: ThemePref;
+  /** Undefined until the first `onUpdateState` push or the initial `update.getState()` read. */
+  updateState: UpdateState | undefined;
   /** Set when the tray or a remedy link asks a screen to open a specific dialog. */
   pendingAction: 'add-folder' | undefined;
   /**
@@ -121,6 +123,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   paused: false,
   route: 'dashboard',
   theme: loadTheme(),
+  updateState: undefined,
   pendingAction: undefined,
   activeDevice: undefined,
 
@@ -219,6 +222,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   attach: () => {
     if (!hasBridge()) return () => undefined;
 
+    void api.update.getState().then((updateState) => set({ updateState }));
+    const offUpdateState = api.onUpdateState((updateState) => set({ updateState }));
+
     const offEvent = api.onEvent((event) => {
       switch (event.type) {
         case 'sync.progress': {
@@ -287,6 +293,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       offConnection();
       offPause();
       offNavigate();
+      offUpdateState();
     };
   },
 }));

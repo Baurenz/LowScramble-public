@@ -1,6 +1,7 @@
 import type { ControlRequest, ControlResponse, VaultCreateInput, FolderAddInput } from '@lowscramble/ipc';
 import { BrowserWindow, app, dialog, ipcMain } from 'electron';
 import { CHANNELS, type AppInfo, type ConnectionInput, type ConnectionStatus } from './bridge-api.js';
+import type { AutoUpdateController } from './autoUpdate.js';
 import type { ConnectionStore } from './connection.js';
 import type { DaemonBridge } from './daemon.js';
 import { getAutostart, setAutostart } from './autostart.js';
@@ -20,6 +21,7 @@ import * as v from './validate.js';
 export interface HandlerContext {
   bridge: DaemonBridge;
   connections: ConnectionStore;
+  updates: AutoUpdateController;
   isPaused(): boolean;
   setPaused(paused: boolean): void;
   reconnect(): Promise<ConnectionStatus>;
@@ -125,6 +127,18 @@ export function registerIpcHandlers(ctx: HandlerContext): void {
   // ── autostart ──────────────────────────────────────────────────────────────
   ipcMain.handle(CHANNELS.autostartGet, async () => getAutostart());
   ipcMain.handle(CHANNELS.autostartSet, async (_e, enabled: unknown) => setAutostart(v.bool(enabled, 'enabled')));
+
+  // ── auto-update — a desktop-shell concern, not a daemon control op, so these return raw
+  // values rather than going through `send`/`guarded` like the daemon-facing handlers below ──────
+  ipcMain.handle(CHANNELS.updateStateGet, async () => ctx.updates.state);
+  ipcMain.handle(CHANNELS.updateCheckNow, async () => {
+    await ctx.updates.checkNow();
+  });
+  ipcMain.handle(CHANNELS.updateInstall, async () => ctx.updates.install());
+  ipcMain.handle(CHANNELS.updateAutoCheckGet, async () => ctx.updates.getAutoCheck());
+  ipcMain.handle(CHANNELS.updateAutoCheckSet, async (_e, enabled: unknown) =>
+    ctx.updates.setAutoCheck(v.bool(enabled, 'enabled')),
+  );
 
   // ── local pause latch ──────────────────────────────────────────────────────
   ipcMain.handle(CHANNELS.pauseGet, async () => ctx.isPaused());

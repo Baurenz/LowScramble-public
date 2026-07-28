@@ -38,6 +38,12 @@ export const CHANNELS = {
   autostartGet: 'lowscramble:autostart.get',
   autostartSet: 'lowscramble:autostart.set',
 
+  updateCheckNow: 'lowscramble:update.checkNow',
+  updateInstall: 'lowscramble:update.install',
+  updateStateGet: 'lowscramble:update.stateGet',
+  updateAutoCheckGet: 'lowscramble:update.autoCheckGet',
+  updateAutoCheckSet: 'lowscramble:update.autoCheckSet',
+
   status: 'lowscramble:status',
   login: 'lowscramble:login',
   loginVerify: 'lowscramble:login.verify',
@@ -108,6 +114,8 @@ export const PUSH_CHANNELS = {
   navigate: 'lowscramble:push.navigate',
   /** The window was maximized/restored — by our own button, a snap gesture, or a double-click. */
   windowMaximized: 'lowscramble:push.windowMaximized',
+  /** The auto-updater's state changed — see {@link UpdateState}. */
+  updateState: 'lowscramble:push.updateState',
 } as const;
 
 export type NavigateTarget = 'dashboard' | 'settings' | 'conflicts';
@@ -230,6 +238,32 @@ export interface AppInfo {
   packaged: boolean;
 }
 
+export type UpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'error';
+
+/** The auto-updater's current state, pushed on every change (see `PUSH_CHANNELS.updateState`). */
+export interface UpdateState {
+  status: UpdateStatus;
+  /** Set once a newer version is known (from `update-available` or `update-downloaded`). */
+  version?: string;
+  progressPercent?: number;
+  error?: string;
+  /**
+   * `'auto'` on Windows (NSIS) and Linux running as the AppImage — {@link LowScrambleBridge.update}'s
+   * `install()` drains the local daemon then restarts into the new build. `'manual'` on macOS
+   * (unsigned — Gatekeeper/Squirrel.Mac both refuse an unsigned in-place update) and Linux `.deb`
+   * installs (electron-updater has no update mechanism for `.deb`) — `install()` there just opens
+   * the release page for a manual download.
+   */
+  installCapability: 'auto' | 'manual';
+}
+
 /** Vault creation as the GUI sends it. `passphrase` travels inward only (never echoed back). */
 export interface VaultCreateArgs {
   name: string;
@@ -269,6 +303,21 @@ export interface LowScrambleBridge {
   autostart: {
     get(): Promise<boolean>;
     set(enabled: boolean): Promise<boolean>;
+  };
+
+  update: {
+    /** Current state, for the initial paint before the first `onUpdateState` push arrives. */
+    getState(): Promise<UpdateState>;
+    /** Manual "Check now" — a no-op response if this is an unpackaged dev build. */
+    checkNow(): Promise<void>;
+    /**
+     * "Restart to update" (auto platforms — drains the local daemon first, ADR-0013) or "Download"
+     * (manual platforms — opens the release page). Never both prompts the user AND acts silently:
+     * the caller decides which label to show from `installCapability`.
+     */
+    install(): Promise<{ ok: boolean; error?: string }>;
+    getAutoCheck(): Promise<boolean>;
+    setAutoCheck(enabled: boolean): Promise<boolean>;
   };
 
   /** Local "pause all syncing" latch held by the main process (also on the tray menu). */
@@ -373,4 +422,5 @@ export interface LowScrambleBridge {
   onPauseState(cb: (paused: boolean) => void): () => void;
   onNavigate(cb: (target: NavigateTarget) => void): () => void;
   onWindowMaximized(cb: (maximized: boolean) => void): () => void;
+  onUpdateState(cb: (state: UpdateState) => void): () => void;
 }

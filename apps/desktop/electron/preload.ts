@@ -22,6 +22,7 @@ import type {
   ConnectionStatus,
   LowScrambleBridge,
   NavigateTarget,
+  UpdateState,
   VaultCreateArgs,
 } from './bridge-api.js';
 import type {
@@ -57,6 +58,14 @@ const api: LowScrambleBridge = {
   autostart: {
     get: () => ipcRenderer.invoke(CHANNELS.autostartGet),
     set: (enabled: boolean) => ipcRenderer.invoke(CHANNELS.autostartSet, enabled),
+  },
+
+  update: {
+    getState: () => ipcRenderer.invoke(CHANNELS.updateStateGet),
+    checkNow: () => ipcRenderer.invoke(CHANNELS.updateCheckNow),
+    install: () => ipcRenderer.invoke(CHANNELS.updateInstall),
+    getAutoCheck: () => ipcRenderer.invoke(CHANNELS.updateAutoCheckGet),
+    setAutoCheck: (enabled: boolean) => ipcRenderer.invoke(CHANNELS.updateAutoCheckSet, enabled),
   },
 
   pause: {
@@ -124,6 +133,7 @@ const api: LowScrambleBridge = {
   onPauseState: (cb: (paused: boolean) => void) => subscribe(PUSH_CHANNELS.pauseState, cb),
   onNavigate: (cb: (target: NavigateTarget) => void) => subscribe(PUSH_CHANNELS.navigate, cb),
   onWindowMaximized: (cb: (maximized: boolean) => void) => subscribe(PUSH_CHANNELS.windowMaximized, cb),
+  onUpdateState: (cb: (state: UpdateState) => void) => subscribe(PUSH_CHANNELS.updateState, cb),
 };
 
 contextBridge.exposeInMainWorld('lowscramble', api);

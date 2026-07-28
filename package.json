@@ -1,6 +1,6 @@
 {
   "name": "lowscramble",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "description": "Cross-platform, end-to-end-encrypted sync & backup client for Scramble Cloud. Orchestrates rclone + scramble-cli; per-vault client-side keys; headless-first with an Electron desktop shell.",
   "license": "MIT",

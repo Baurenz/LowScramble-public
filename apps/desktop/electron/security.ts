@@ -14,9 +14,11 @@ import { shell, type BrowserWindow, type Session, type WebContents } from 'elect
  * a host allowlist a compromised renderer could still turn `window.open`/`location.href` into an
  * arbitrary outbound GET carrying exfiltrated data (vault names, disk paths, a freshly-typed
  * passphrase held in React state) — the OS browser doing the request that `connect-src` forbids.
- * The app's only legitimate external links are the Tailscale ACL docs and Scramble's site.
+ * The app's only legitimate external links are the Tailscale ACL docs, Scramble's site, and this
+ * repo's GitHub Releases page (the manual-update "Download" link on platforms `autoUpdate.ts`
+ * cannot self-install on — see its module doc comment).
  */
-const EXTERNAL_HOST_ALLOWLIST = new Set(['tailscale.com', 'scramble.cloud']);
+const EXTERNAL_HOST_ALLOWLIST = new Set(['tailscale.com', 'scramble.cloud', 'github.com']);
 
 /** Only ever hand a URL to the OS browser if it is plain `https:` to an allowlisted host. */
 export function isSafeExternalUrl(raw: string): boolean {

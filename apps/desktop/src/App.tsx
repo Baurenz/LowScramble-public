@@ -1,5 +1,6 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { ShieldAlert } from 'lucide-react';
+import { toast } from 'sonner';
 import { Toaster } from '@/components/ui/sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Rail } from '@/components/shell/Rail';
@@ -10,7 +11,8 @@ import { ConnectScreen, StartingScreen } from '@/screens/ConnectScreen';
 import { DashboardScreen } from '@/screens/DashboardScreen';
 import { LoginScreen } from '@/screens/LoginScreen';
 import { SettingsScreen } from '@/screens/SettingsScreen';
-import { hasBridge } from '@/lib/api';
+import type { UpdateStatus } from '../electron/bridge-api';
+import { api, hasBridge } from '@/lib/api';
 import { applyTheme, watchSystemTheme } from '@/lib/theme';
 import { useAppStore } from '@/store/useAppStore';
 import { AppBackground } from '@/ui-kit';
@@ -31,12 +33,35 @@ export default function App(): React.JSX.Element {
   const theme = useAppStore((s) => s.theme);
   const attach = useAppStore((s) => s.attach);
   const refresh = useAppStore((s) => s.refresh);
+  const updateState = useAppStore((s) => s.updateState);
 
   useEffect(() => {
     const detach = attach();
     void refresh();
     return detach;
   }, [attach, refresh]);
+
+  // App-wide notifications for the two moments worth interrupting whatever screen is open —
+  // everything else (checking, up to date, a routine offline check failure) stays silent and only
+  // shows up in Settings. `prevStatus` guards against re-toasting on every unrelated re-render.
+  const prevUpdateStatus = useRef<UpdateStatus | undefined>(undefined);
+  useEffect(() => {
+    const prev = prevUpdateStatus.current;
+    prevUpdateStatus.current = updateState?.status;
+    if (updateState === undefined || prev === updateState.status) return;
+    const version = updateState.version !== undefined ? `v${updateState.version}` : 'a new version';
+    if (updateState.status === 'available') {
+      toast.info(
+        updateState.installCapability === 'auto'
+          ? `${version} is available — see Settings to install.`
+          : `${version} is available — see Settings to download.`,
+      );
+    } else if (updateState.status === 'downloaded') {
+      toast.success(`${version} is ready to install.`, {
+        action: { label: 'Restart now', onClick: () => void api.update.install() },
+      });
+    }
+  }, [updateState]);
 
   // Theme: applied on mount, and re-applied when the OS flips while the preference is "system".
   useEffect(() => {

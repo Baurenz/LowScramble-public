@@ -13,6 +13,7 @@
 import { BrowserWindow, app, session } from 'electron';
 import { join } from 'node:path';
 import { PUSH_CHANNELS, type ConnectionStatus, type NavigateTarget } from './bridge-api.js';
+import { AutoUpdateController } from './autoUpdate.js';
 import { ConnectionStore } from './connection.js';
 import { DaemonBridge } from './daemon.js';
 import { registerIpcHandlers, unregisterIpcHandlers } from './handlers.js';
@@ -78,6 +79,7 @@ let paused = false;
 const connections = new ConnectionStore();
 const bridge = new DaemonBridge(connections);
 const localDaemon = new LocalDaemonSupervisor();
+const updates = new AutoUpdateController(bridge, connections);
 
 const isAppUrl = makeAppUrlPredicate(devServerUrl, join(import.meta.dirname, '..', 'renderer'));
 
@@ -293,6 +295,7 @@ if (gotTheLock) {
     registerIpcHandlers({
       bridge,
       connections,
+      updates,
       isPaused: () => paused,
       setPaused,
       reconnect: () => bridge.connect(),
@@ -300,6 +303,7 @@ if (gotTheLock) {
     });
 
     wireBridgeToUi();
+    updates.onStateChange((state) => pushToRenderer(PUSH_CHANNELS.updateState, state));
 
     // Own a local daemon child when configured for "this device" — the desktop-user counterpart
     // to the systemd `--user` unit (see localDaemon.ts). `false` means dev-mode couldn't find a
@@ -312,6 +316,7 @@ if (gotTheLock) {
 
     mainWindow = createWindow();
     await bridge.connect();
+    updates.start();
 
     app.on('activate', () => {
       // macOS: clicking the dock icon with no windows open brings the dashboard back.
@@ -334,6 +339,7 @@ if (gotTheLock) {
     event.preventDefault();
     void (async () => {
       unregisterIpcHandlers();
+      updates.dispose();
       bridge.dispose();
       tray?.destroy();
       tray = undefined;

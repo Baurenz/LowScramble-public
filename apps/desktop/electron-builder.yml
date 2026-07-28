@@ -50,7 +50,13 @@ extraResources:
 asarUnpack:
   - '**/node_modules/@napi-rs/**'
 
-publish: null
+# GitHub Releases on the public repo — electron-updater's GitHub provider reads this with no
+# token needed client-side (public release assets are anonymously readable); only the CI job that
+# *creates* a release needs a token, and GitHub Actions supplies that automatically.
+publish:
+  provider: github
+  owner: Baurenz
+  repo: LowScramble-public
 
 linux:
   target:
@@ -104,7 +110,16 @@ mac:
       arch:
         - arm64
         - x64
+    # electron-updater's macOS mechanism (Squirrel.Mac) only knows how to apply a .zip, not a
+    # .dmg — the dmg stays the human-facing manual download, the zip is the auto-update artifact.
+    - target: zip
+      arch:
+        - arm64
+        - x64
   category: public.app-category.utilities
   icon: build/icon.png
-  # Code signing / notarisation are deliberately deferred (ROADMAP Phase 1 task 9).
+  # Code signing / notarisation are deliberately deferred (ROADMAP Phase 1 task 9). This isn't just
+  # missing polish: Gatekeeper and Squirrel.Mac both refuse to apply an update to an unsigned app,
+  # so auto-install stays disabled on macOS (apps/desktop/electron/autoUpdate.ts) until this exists
+  # — the app only checks and links to a manual download there. Revisit together.
   identity: null

@@ -10,18 +10,17 @@ Electron shell (`apps/desktop`) is the GUI. See `CODEBASE.md` for the code map.
 
 ## Vault context (Obsidian second brain — the project brain)
 
-The vault is the **single source of truth** for all project documentation — architecture,
-decisions, roadmap, vision. **`HQ.md` is the ROUTER** — its routing table says which
-vault file to read for which topic. Only these two load every session:
+This repo has its **own** vault, `LowScramble-public` — normally a de-personalized mirror of the
+private `LowScramble` repo's vault, but sometimes a direct dev target too (see its own
+`DECISIONS.md` ADR-0015). **`HQ.md` is the ROUTER**. Only these two load every session:
 
-@../../obsidian/LowScramble/HQ.md
-@../../obsidian/LowScramble/TODO.md
+@../../obsidian/LowScramble-public/HQ.md
+@../../obsidian/LowScramble-public/TODO.md
 
-Read on demand — ONE file at a time, via HQ's routing table: `VISION.md` (the pitch),
-`ROADMAP.md` (detailed phase status), `DECISIONS.md` (all ADRs), `QUESTIONS.md` (open calls
-awaiting Laurenz), `IDEAS.md` (future concepts), `DONE.md` (completed log), `FEEDBACK.md`,
-`SESSION-PLAN.md`, `ARCHITECTURE.md`, `IMAGING.md`, `features/*` (e.g. `NAS-Backup-Vaults.md`).
-Never re-add files to the `@import` block above without the user explicitly asking.
+Read on demand via HQ's routing table — this vault's own `DECISIONS.md` for decisions made in
+THIS repo, or the private `LowScramble` vault (linked from this HQ) for everything else: vision,
+full roadmap, the complete ADR history, feature specs. Never re-add files to the `@import` block
+above without the user explicitly asking.
 
 **Writing docs (single-source rule):** when you write or update ANY project documentation —
 architecture, a decision, roadmap status — write it in the vault, **never** in repo `docs/`.

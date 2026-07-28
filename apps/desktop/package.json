@@ -1,6 +1,6 @@
 {
   "name": "@lowscramble/desktop",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "description": "LowScramble desktop shell — a thin Electron client over the daemon control API.",
   "author": "Laurenz Bareiss <laurenz.bareiss@gmail.com>",
@@ -13,13 +13,15 @@
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "icons": "node scripts/gen-icons.mjs",
     "package": "npm run build && electron-builder --publish never",
-    "package:dir": "npm run build && electron-builder --dir --publish never"
+    "package:dir": "npm run build && electron-builder --dir --publish never",
+    "release": "npm run build && electron-builder --publish always"
   },
   "//dependencies": "Runtime deps of the MAIN process only. Renderer libraries are bundled by Vite and therefore belong in devDependencies — keeping them out of `dependencies` keeps them out of the packaged app's node_modules.",
   "dependencies": {
     "@lowscramble/core": "*",
     "@lowscramble/daemon": "*",
-    "@lowscramble/ipc": "*"
+    "@lowscramble/ipc": "*",
+    "electron-updater": "^6.8.9"
   },
   "optionalDependencies": {
     "@napi-rs/keyring": "^1.1.7"

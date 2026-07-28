@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ExternalLink, Loader2, LogOut, RotateCw } from 'lucide-react';
+import { Download, ExternalLink, Loader2, LogOut, RotateCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -59,17 +59,22 @@ export function SettingsScreen(): React.JSX.Element {
   const [dayPercent, setDayPercent] = useState(DEFAULT_DAY_PERCENT);
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
   const [info, setInfo] = useState<AppInfo | undefined>(undefined);
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const updateState = useAppStore((s) => s.updateState);
 
   useEffect(() => {
     void (async () => {
       setLoading(true);
-      const [settings, autostart, appInfo] = await Promise.all([
+      const [settings, autostart, appInfo, autoCheck] = await Promise.all([
         api.settingsGet(),
         api.autostart.get(),
         api.app.info(),
+        api.update.getAutoCheck(),
       ]);
+      setAutoCheckUpdates(autoCheck);
       if (settings.ok && settings.data !== undefined) {
         const read = readDeviceSettings(settings.data.device);
         setDevice(read);
@@ -124,6 +129,25 @@ export function SettingsScreen(): React.JSX.Element {
     }
   };
 
+  const toggleAutoCheckUpdates = async (next: boolean): Promise<void> => {
+    try {
+      setAutoCheckUpdates(await api.update.setAutoCheck(next));
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not change the update setting.');
+    }
+  };
+
+  const handleUpdateInstall = async (): Promise<void> => {
+    setInstallingUpdate(true);
+    try {
+      const res = await api.update.install();
+      if (!res.ok) toast.error(res.error ?? 'Could not install the update.');
+      else if (updateState?.installCapability === 'manual') toast.success('Opened the release page.');
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
+
   const bandwidthHint =
     bandwidth.trim() === ''
       ? 'No limit — transfers use whatever the link gives them.'
@@ -139,6 +163,26 @@ export function SettingsScreen(): React.JSX.Element {
     `About ${formatBytes((capBytes * dayPercent) / 100)} of the account's ` +
     `${formatBytes(capBytes)} daily upload allowance. The rest is deliberately left alone: ` +
     'another device or Scramble’s own apps spend from the same allowance.';
+
+  const updateStatusLabel = ((): string => {
+    switch (updateState?.status) {
+      case undefined:
+      case 'idle':
+      case 'checking':
+        return 'Checking for updates…';
+      case 'not-available':
+        return info === undefined ? 'Up to date' : `Up to date (v${info.version})`;
+      case 'available':
+        return `Update available: v${updateState.version ?? '?'}`;
+      case 'downloading':
+        return `Downloading update… ${String(updateState.progressPercent ?? 0)}%`;
+      case 'downloaded':
+        return `Update ready: v${updateState.version ?? '?'}`;
+      case 'error':
+        return updateState.error ?? 'Update check failed.';
+    }
+  })();
+  const updateActionable = updateState?.status === 'available' || updateState?.status === 'downloaded';
 
   return (
     <>
@@ -372,6 +416,46 @@ export function SettingsScreen(): React.JSX.Element {
                 value={info === undefined ? UNKNOWN : `v${info.version} · Electron ${info.electron} · Chromium ${info.chrome} · Node ${info.node}`}
               />
             </dl>
+
+            <div className="border-line space-y-2 border-t pt-3">
+              <FieldRow
+                label="Automatically check for updates"
+                htmlFor="auto-check-updates"
+                description="Downloads happen quietly in the background. Installing always waits for any active sync on this device to finish first."
+                control={
+                  <Switch
+                    id="auto-check-updates"
+                    checked={autoCheckUpdates}
+                    onCheckedChange={(next) => void toggleAutoCheckUpdates(next)}
+                  />
+                }
+              />
+              <div className="flex items-center gap-2">
+                <span className="text-ink-2 text-xs">{updateStatusLabel}</span>
+                {updateActionable ? (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    className="ml-auto shrink-0"
+                    disabled={installingUpdate}
+                    onClick={() => void handleUpdateInstall()}
+                  >
+                    {installingUpdate ? <Loader2 className="size-3 animate-spin" /> : <Download className="size-3" />}
+                    {updateState?.installCapability === 'auto' ? 'Restart to update' : 'Download'}
+                  </Button>
+                ) : (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="ml-auto shrink-0"
+                    disabled={updateState?.status === 'checking'}
+                    onClick={() => void api.update.checkNow()}
+                  >
+                    <RotateCw className="size-3" /> Check now
+                  </Button>
+                )}
+              </div>
+            </div>
 
             <div className="border-line flex items-center gap-2 border-t pt-3">
               <Button
