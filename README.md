@@ -1,12 +1,11 @@
 # LowScramble
 
-**The sync client [Scramble Cloud](https://scramble.cloud) hasn't shipped yet.**
+**A real, continuous, cross-platform sync & backup client for [Scramble Cloud](https://scramble.cloud).**
 
-Scramble's own desktop app is a browser-mirror file list with a WebDAV toggle — no folder pairs, no
-scheduled sync, no conflict handling. Independent reviews say the same thing: *"no sync client yet,
-though it should be on the roadmap."* LowScramble is that missing piece: a real, continuous,
-cross-platform sync & backup client — "Dropbox/Nextcloud client, but for a zero-knowledge,
-end-to-end-encrypted cloud, with per-vault keys."
+Think a Dropbox/Nextcloud-style desktop client, but built for a zero-knowledge, end-to-end-encrypted
+cloud — with per-vault keys you control. Scheduled two-way or one-way sync per folder, conflict
+handling that never silently picks a winner, and a daily-upload-quota-aware scheduler that paces
+large uploads across days instead of failing partway through.
 
 It's built entirely on Scramble's own officially-documented integration path (WebDAV + rclone) —
 this isn't a workaround, it's using the door they built.
