@@ -1,0 +1,282 @@
+# CODEBASE.md — LowScramble
+
+<!-- auto-loaded every session via @CODEBASE.md import in CLAUDE.md -->
+<!-- last updated: 2026-07-22 -->
+
+A cross-platform, end-to-end-encrypted sync & backup client for Scramble Cloud. TypeScript
+monorepo, headless-first: a Node daemon does the real work, a thin Electron shell is the GUI. See
+the Obsidian vault (`~/obsidian/LowScramble/HQ.md`) for architecture/decisions/roadmap — this file
+is the code map only.
+
+## Quick lookup — "I want to…"
+
+| Task | Files to read |
+|------|--------------|
+| Understand the domain model | `packages/core/src/vaults/types.ts` (`Vault`, `VaultMode`, `VaultState`), `packages/core/src/settings/types.ts` (`GlobalSettings` vs `DeviceSettings` — secrets excluded *by type*) |
+| Work on secret storage | `packages/core/src/secrets/SecretStore.ts` (interface), `EncryptedFileStore.ts` (headless, argon2id+XChaCha20-Poly1305), `OsKeychainStore.ts` (desktop, `@napi-rs/keyring`), `factory.ts` (backend selection + passphrase resolution) |
+| Work on the control API | `packages/ipc/src/index.ts` (typed contract: `ControlRequest`/`ControlResponse`/`ControlEvent`), `server.ts` (`ControlServer` — binds Unix socket + optional Tailscale TCP), `client.ts` (`ControlClient`), `socketPath.ts` (transport targets, `assertTailscaleRange`) |
+| Work on the sync engine | `packages/core/src/sync/` — `args.ts` (**the exact rclone argv for both modes; read this first**), `SyncEngine.ts` (queue, resync gate, cancel, progress), `logParse.ts` (`--use-json-log` → events), `ConflictStore.ts` (ADR-0005 conflicts + resolution), `Scheduler.ts` (intervals, jitter, backoff), `runner.ts` (one-shot child process), `types.ts` |
+| Change a sync flag (bisync/backup) | ONLY `packages/core/src/sync/args.ts`, and update the exact-argv assertions in `sync/args.test.ts` in the same commit. Every flag there is load-bearing for ADR-0005 |
+| Supervise an external process | `packages/core/src/process/index.ts` — `SupervisedProcess` (spawn, bounded log ring buffer, health check, backoff + crash-loop breaker, kill-tree on POSIX **and** Windows) |
+| Drive rclone | `packages/core/src/rclone/` — `RcloneDaemon.ts` (supervised `rclone rcd`, ephemeral loopback port, no config file), `RcClient.ts` (typed rc calls + `RcError`), `env.ts` (pure `RCLONE_CONFIG_*` builders), `obscure.ts` (in-process `rclone obscure`), `redact.ts`, `types.ts` (rc payload shapes, all verified live) |
+| Tune transfer performance / understand the throughput cap | `packages/core/src/sync/args.ts` (extraArgs / `FORBIDDEN_EXTRA_FLAGS` — clamp `--transfers` at 8), `packages/core/src/transport/BridgeSupervisor.ts` (the CPU-bound bridge). **The bottleneck is the bridge, not rclone or the link** — vault `features/Throughput-and-Quota.md`, `DECISIONS.md` ADR-0011 |
+| Work on the Scramble WebDAV bridge | `packages/core/src/transport/BridgeSupervisor.ts` — supervises `scramble-cli webdav` on loopback; password injected via `SCRAMBLE_WEBDAV_PASSWORD` (never argv, never a file); `probeBridge()`/`verdictForProbe()` separate "401 / logged out" (never restart) from "socket gone" (restart) |
+| Define rclone remotes for the unlocked vaults | `packages/core/src/transport/RcloneRemotes.ts` — `baseRemoteEnv()`, `vaultCryptRemoteEnv()`, `buildVaultRemoteEnv()` (crypt-over-webdav, remote-name collision checks), layered on `rclone/env.ts` |
+| Work on settings persistence | `packages/core/src/settings/paths.ts` (config root + per-pair bisync workdir, `SCRAMBLESYNC_CONFIG_DIR` override), `atomicWrite.ts` (temp+fsync+rename, `AsyncQueue`), `migrations.ts` (v1→v2 + repair-don't-crash), `guards.ts` (`assertGlobalIsSyncSafe`), `SettingsStore.ts` |
+| Work on vaults / folder pairs | `packages/core/src/vaults/VaultManager.ts` (assembles `Vault` = `GlobalVaultDef` + `FolderPair[]` + SecretStore state; create/update/remove, addFolder/updateFolder/removeFolder, unlock/lock/forgetKey, `cryptMaterial()`), `vaults/types.ts` (`VaultEncryption` — read the ADR-0014 note first), `vaults/validation.ts` (overlap + traversal rules) |
+| Work on the daemon | `packages/daemon/src/daemon.ts` (**the composition root — read this first**: settings → secrets → vaults → bridge → rclone → engine → scheduler → control server, plus `applyRemotes()`/`resolveSyncTarget()`), `handler.ts` (every `ControlRequest` op, validation, back-pressure), `ports.ts` (the interface the handler is written against), `index.ts` (flags, signals, crash handlers) |
+| Add a new control-API operation | Add the variant to `ControlRequest` in `packages/ipc/src/index.ts`, then to `CONTROL_OPS` + the `switch` in `packages/daemon/src/handler.ts` and the `DaemonPorts` method it calls (both fail the build until you do), implement it on `Daemon`, add a `packages/cli` command |
+| Map a core error to a control error code | `packages/daemon/src/errors.ts` — `BY_NAME` / `BY_SYNC_FAILURE` / `BY_ERRNO`; anything unmatched becomes `internal` + a log reference, never a raw message |
+| Work on the daemon's fs picker | `packages/daemon/src/fsBrowse.ts` — directories only, `realpath` first, symlinks may not leave the listed dir, `readable:false` instead of throwing, entry cap |
+| Work on daemon logging / redaction | `packages/daemon/src/logging.ts` (NDJSON + rotation + two-pass redaction), `sanitise.ts` (`stripSecrets` for `settings.get`) |
+| Work on login / session | `packages/daemon/src/session.ts` — `scramble-cli login` driven over **stdin** (no password flag exists); a 2FA prompt keeps the child alive between `login` and `login.verify` |
+| Install / run the daemon as a service | `packages/daemon/systemd/README.md`, `scramblesync.service`, `launch.sh` (resolves node + puts its bin dir on PATH for `scramble-cli`) |
+| Work on the CLI | `packages/cli/src/` — **fully implemented**, ~3k lines: `args.ts` (parsing), `run.ts` (every command incl. `--follow`), `format.ts` (tables, `isTerminalPhase`), `connect.ts`, `help.ts`. Not a stub |
+| Work on the daily-upload allowance | `packages/core/src/sync/UploadLedger.ts` (rolling-24 h counter + reservations + `headroom()`), `QuotaHoldStore.ts` (why a pair is held, persisted), `SyncEngine.ts` `#checkQuota` (the `--dry-run` estimate + the ceiling), `daemon.ts` `#choicesFor`/`decideQuotaPlan`/`#holdFor`. Wire shapes: `PairHold`, `SyncPlanInfo`, `UploadQuotaStatus`, `QuotaChoice` in `packages/ipc/src/index.ts` |
+| Auto-detect which daemon mounts a storage device (NAS) | `apps/desktop/electron/storageProbe.ts` — probes conventional mount points via `fs.list`; **an existing-but-empty directory is rejected** (an unmounted mount point looks identical otherwise). ⚠ `apps/desktop` has no `test` script, so nothing under `apps/desktop/electron/*.test.ts` runs under `npm test` |
+| Work on the desktop GUI (stub) | `apps/desktop/electron/main.ts` (hardened `webPreferences`), `preload.ts` (contextBridge — currently commented-out TODO). No build tooling wired up yet |
+| Change TS compiler settings | `tsconfig.base.json` (strict, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`) — every package's `tsconfig.json` extends this |
+| Run the test suite | `npx tsc -b --force packages/core packages/ipc packages/daemon packages/cli` then `node --test "packages/{core,ipc,daemon}/dist/**/*.test.js"`. ⚠ **`apps/desktop` is NOT in that `tsc -b` chain** — it has its own project refs and must be checked separately with `npm run typecheck -w @lowscramble/desktop`. Any change to `packages/ipc`'s wire types can break the renderer while the command above prints nothing (it did, for `SyncPhase`'s `blocked` arm) |
+
+## Directory map
+
+```
+packages/
+  core/        the engine — no UI, no transport-specific server code
+    src/
+      vaults/    domain types + VaultManager + validation                ← implemented
+      secrets/   SecretStore + EncryptedFileStore + OsKeychainStore + factory  ← implemented
+      settings/  types + paths + atomic writes + migrations + SettingsStore    ← implemented
+      transport/ BridgeSupervisor + RcloneRemotes (vault→env)  ← implemented
+      sync/      SyncEngine + ConflictStore + Scheduler + args/logParse   ← implemented
+      process/   SupervisedProcess: spawn, health, backoff, kill-tree   ← implemented
+      rclone/    rc client + supervised `rclone rcd` + env builders     ← implemented
+      imaging/   Phase-2 interfaces — STUB
+  ipc/         control-API contract + transport (Unix socket + Tailscale TCP)  ← implemented, hardened
+  daemon/      composition root + ControlHandler + logging/fs-picker/session + systemd unit  ← implemented
+  cli/         headless control surface — STUB (prints "not implemented")
+apps/
+  desktop/     Electron thin client — STUB (no build tooling yet)
+```
+
+## Key invariants (don't violate without reading the ADR first)
+
+- **Secrets never in `rclone.conf`, never committed.** `packages/core/src/secrets/` is the only
+  place they're allowed to live at rest. See vault `DECISIONS.md` ADR-0002/0003.
+- **Our own crypt layer is opt-in; a vault defaults to Scramble's E2E alone** (ADR-0014).
+  `Vault.encryption` is `'scramble'` (an rclone `alias` remote, no key of ours, always `unlocked`,
+  no `cryptKeyRef`) or `'passphrase'` (the crypt remote). **Anything ambiguous migrates to
+  `'passphrase'`** — reading a crypt vault as plain would sync ciphertext as if it were files, while
+  the reverse only fails to decrypt. `UnlockedVaultRemote` is a discriminated union so the plain
+  variant has no password field to leak. Branch on `vault.encryption` before ever calling
+  `cryptMaterial()`, which throws for a `scramble` vault rather than returning something empty.
+- **Control API is transport-pluggable but never network-exposed beyond the tailnet.** Unix socket
+  same-host; Tailscale-bound TCP cross-device, `100.64.0.0/10` only, bearer-token mandatory for
+  TCP. See `packages/ipc/src/socketPath.ts` `assertTailscaleRange` + vault `DECISIONS.md` ADR-0004/0007.
+- **`global.json` is the only file that leaves the machine.** It may never contain a local path or
+  a secret — enforced at runtime by `assertGlobalIsSyncSafe` on every save, not just by the
+  disjoint `GlobalSettings`/`DeviceSettings` types. Remote paths are stored slash-free
+  (`vaults/photos`, never `/vaults/photos`) precisely so the guard can treat any leading `/` as a
+  violation.
+- **Sync roots may never nest.** `VaultManager.addFolder` rejects a `localPath` that equals,
+  contains, or sits inside any other pair's root **on realpaths, across all vaults** — nested
+  bisync baselines re-propagate each other's deletions. Same rule for `remoteSubpath` within a
+  vault, and for `scrambleRemotePath` across vaults.
+- **Sync conflicts never guess a winner.** `--conflict-resolve none --conflict-loser num`, keep both
+  sides (`.conflict1` = this device, `.conflict2` = the vault; both end up on both sides). See vault
+  `DECISIONS.md` ADR-0005. `ConflictStore.resolve()` is the ONLY code in the engine that ever picks
+  one version over another, and only on an explicit user choice.
+- **Sync runs through the rclone CLI, not the rc API.** `sync/bisync` over rc has **no reachable
+  `--max-delete`** — the threshold is pinned at 0 %, so no deletion could ever propagate — and rc
+  drops the run log entirely on failure. Rationale and measurements are in
+  `packages/core/src/sync/args.ts`'s module docs. `rclone rcd` stays for health/version/browsing.
+- **A pair never syncs two-way before an explicit resync.** `SyncEngine` refuses (`needs-resync`)
+  *before* spawning rclone, because with `--resilient` rclone itself reports the missing baseline as
+  "retryable", which would have the scheduler retry forever. Resync is a separate method the
+  scheduler cannot reach.
+- **Security-critical code (crypto, secrets, IPC) gets an adversarial multi-agent review before
+  push**, not just a self-review. Caught 19 real defects across two rounds in this project's first
+  day. See `CLAUDE.md`.
+
+- **Exactly one `scramble-cli webdav` bridge per `~/.scramble-cli` state dir per machine.**
+  Concurrent writers over one client state dir silently lose data (8-bridge test: 22 of 24 files
+  gone, 808 client-side `MustUpdateFileManager` errors, ZERO API 4xx/5xx — client-index corruption,
+  NOT a server concurrency bug). `BridgeSupervisor` copies `process.env` (shared HOME -> shared state
+  dir) and has no EADDRINUSE/adopt handling — guard on the resolved state dir (warn, don't brick a
+  manual bridge) and reap the child on daemon exit. See vault `DECISIONS.md` ADR-0011,
+  `features/Throughput-and-Quota.md`.
+- **The vendor bridge's single-core CPU is the throughput ceiling — no rclone flag raises it.** 46%
+  of the bridge's CPU is its own JS obfuscation string-decoder (AES-GCM is 0.8%); a memoization
+  patch of the *installed* bundle ~2x'd throughput. `--transfers`/`--checkers` etc. only pile work
+  onto one Node process. `--transfers 32` was MEASURED slower AND lost a file; cap at 8. The daily
+  **70 GB/day upload quota** (0.81 MB/s sustained) is the real long-run cap: `DailyUploadQuotaExceeded`
+  (403) and `FileSizeLimitExceeded` are **non-retryable terminals**, never the retryable `rclone-error`
+  path. See ADR-0011.
+
+## Gotchas
+
+- A vault's crypt `password2` (salt) is **derived from the vault id**, not random — so a
+  `ciphertext-only` device can be unlocked with the passphrase alone. Consequence: on such a
+  device `unlock()` cannot verify the passphrase and simply provisions the key; a typo only
+  surfaces as an rclone decrypt failure on the first listing.
+- `SettingsStore` refuses a config file whose `schemaVersion` is NEWER than this build
+  (`SettingsSchemaTooNewError`) instead of downgrading it — `global.json` is synced, so a
+  round-trip through an old build would push a truncated document to every device.
+- A folder pair whose `localPath` is missing at load time is **kept, not dropped** (unmounted NAS
+  ≠ removed folder). Existence is only enforced when the pair is added.
+- **Vault ids and folder-pair ids are validated as path segments at LOAD time** (`isPathSegment` in
+  `settings/paths.ts`), not just where they are interpolated. `id` is an allowlisted field, so a
+  `..`-shaped id in the *synced* `global.json` used to survive the loader and then fail
+  `assertGlobalIsSyncSafe` on the next save of **any** vault — one bad id from another device froze
+  every settings write. A bad vault id is **dropped** (it is the SecretStore key namespace, so
+  reassigning would orphan the crypt key); a bad pair id is **reassigned** (it names only the bisync
+  workdir, so the pair keeps its folders and just needs a resync).
+- `slugifyVaultName` returns `vault-<8 hex>` — not a constant — when a name has no ASCII
+  alphanumerics (`写真`, `Фото`). A constant fallback collapsed every non-Latin name to one slug, so
+  the second such vault (or folder) was refused as "remote path overlaps".
+
+- `packages/ipc`'s `ControlSocketTarget` is a discriminated union (`{kind:'unix',...} |
+  {kind:'tcp',...}`) — always branch on `.kind`, never assume `.path` exists.
+- `EncryptedFileStore.unlock()` throws on a missing file **by default** (no silent
+  empty-keystore fallback) — pass `createIfMissing: true` only for explicit first-run bootstrap.
+- `ControlServer` requires a bearer token in its constructor the moment ANY `kind:'tcp'` target is
+  present (primary or `additionalTargets`) — but the token is never required for Unix-socket
+  requests, even when one is configured (transport-aware `authorized()`).
+- rclone treats an env-injected crypt password (`RCLONE_CONFIG_<REMOTE>_PASSWORD`) as
+  **already-obscured** — must hold the `rclone obscure` form, not the raw passphrase. Use
+  `rclone/obscure.ts`'s `obscure()`, **never** `execFile('rclone', ['obscure', pass])` — argv is
+  world-readable via `/proc/<pid>/cmdline`.
+- `rclone config create <name> crypt ... ` does **NOT** interactively prompt for `password`/
+  `password2` — pass them explicitly as `password=$(rclone obscure "...")`, or the remote silently
+  has no password set (`Failed to create file system: password not set in config file`).
+- **rc silently ignores unknown `sync/bisync` parameters** (verified live). A typo in
+  `conflictResolve` does not error — it just runs bisync with rclone's defaults, quietly losing the
+  ADR-0005 guarantee. Always build params through `RcBisyncParams` in `rclone/types.ts`.
+- **`job/status` reports a *failed job* as HTTP 200 with a populated `error` field.** That is not
+  an rc-call failure. `RcClient.call()` only throws on the real rc error envelope
+  (`{error, path, status>=400}`) — don't "fix" it to throw on any `error` key.
+- `config/listremotes` **lower-cases** env-defined remote names (`RCLONE_CONFIG_VAULTX_*` →
+  `vaultx`), which is why `env.ts` restricts remote names to `[a-z0-9_]`. Vault UUIDs must go
+  through `remoteNameForVault()`.
+- rclone reads `RCLONE_CONFIG_*` **once, at exec** — unlocking or locking a vault requires
+  `RcloneDaemon.restartWithEnv()`, and rc job ids restart at 1 on every launch (`executeId` is what
+  distinguishes one instance's jobs from the next's).
+- **A `401` from the bridge means "wrong basic-auth password", NOT "logged out".** With no Scramble
+  session `scramble-cli webdav` refuses to start at all: it prints `Not logged in. Use
+  "scramble-cli login" first.` and exits. Both are non-restartable — see `verdictForProbe()`.
+- `scramble-cli webdav` has **no password flag**; it reads `SCRAMBLE_WEBDAV_PASSWORD` (which beats
+  the password stored by `webdav-password set`). That env var is the only way to give it a
+  `SecretStore`-held password without touching argv or disk.
+- `BridgeSupervisor`'s `healthCheckGraceMs` **must exceed the bridge's startup time**, or the
+  health check kills the child before it can print why it refused to run and a clean `logged-out`
+  diagnosis degrades into an endless `unreachable` restart cycle.
+- `rclone obscure`/`rclone reveal` take the value as **argv**, so a base64url value beginning with
+  `-` (≈1 in 64) is parsed as a flag — pass `--` first. One more reason `obscure()` is in-process.
+- **`--max-transfer` on a `bisync` DESTROYS THE BASELINE — it is not a pause.** Verified live
+  2026-07-27 (rclone v1.74.4, local↔local, no quota spent): the cutoff is raised as a *critical*
+  error → `Bisync aborted. Must run --resync to recover.` (exit 7). Byte-budgeted quota staging is
+  therefore **backup-mode only**; `buildBisyncArgs` refuses the flag on the finished argv, not just
+  on its inputs. On a backup pair use `--cutoff-mode soft` — `hard` was measured to *delete* the
+  in-flight file (`Removing partially written file on error`). Soft finishes that file, so the real
+  total **overshoots the budget by up to one file**; the 80 % planning ceiling absorbs it.
+- **A budgeted stop looks exactly like a failure.** rclone exits **8** and prints
+  `Failed to copy with 2 errors: last error was: max transfer limit reached as set by
+  --max-transfer`, with `errors: 2` in the stats. `logParse.ts` classifies it as
+  `transfer-budget-reached` *before* both the quota check and the generic `Failed to …` fallback,
+  and `classifyOutcome` settles it `ok: true` — otherwise a pair that paced itself exactly as
+  instructed gets backed off and eventually parked.
+- **A quota 403 is a clock, not a fault.** `Scheduler` gives `quota-exceeded` its own path: pause
+  until `UploadLedger.nextResetAt()`, and do **not** touch `consecutiveFailures`. Treating it as an
+  ordinary failure parked the pair ~4 h in (backoff tops out hourly, give-up at 8) while the quota
+  does not move for 24 h — so it was *guaranteed* to still be parked when the quota reopened.
+  `quotaPausedUntil()` is deliberately not `isParked()`: nothing is wrong and nobody must act.
+- **A timing-out bridge probe usually means "busy", not "dead".** The `PROPFIND` health probe
+  competes with transfers for the single core ADR-0011 is about, so it times out under load —
+  observed live at 8.6 MiB/s with the dashboard reading "bridge unreachable". `BridgeProbe` has a
+  distinct `timeout` kind, and `verdictForProbe(probe, transferring)` maps it to condition
+  `saturated` (healthy, never restarted) **only** while a job is running; a *connection refusal*
+  still restarts in every case. Without this, two consecutive probes (`unhealthyThreshold` 2)
+  restart a working bridge mid-sync and discard the quota it already spent.
+  **But the excuse is bounded** (`maxConsecutiveSaturatedProbes`, default 20): `isTransferring`
+  answers "is a job running", not "are bytes moving", and a bridge that is *wedged but still
+  listening* leaves rclone hanging forever — so the job never ends, every probe times out, and an
+  unbounded allowance would make the one condition a restart fixes the one condition never
+  restarted. `daemon.ts`'s `#assertSyncable` accepts `saturated` for the same reason `status()`
+  reports it healthy: refusing there rejects a manual sync on a dashboard that says all is well.
+- **A per-file `FileSizeLimitExceeded` is NOT the daily quota**, even though both arrive as a 403
+  from the same bridge. It gets its own `file-too-large` signal and `SyncFailureKind` and takes the
+  ordinary back-off-then-park path — waiting does not shrink a file, so the quota's pause-and-never-
+  park handling would retry an impossible upload once a day forever without telling anyone.
+- **The daemon computes a hold's `choices`; a client renders exactly that list.** `decideQuotaPlan`
+  re-runs `#choicesFor` before acting, so what is advertised and what is enforced are one function
+  call and cannot drift. A CLI hard-coding `--choice daily` against a two-way pair gets
+  `unsupported`, not a staged bisync. Never add a decision path that skips it.
+- **A refusal must be a durable fact, not a progress frame.** `FolderPairStatus.progress` comes from
+  `engine.jobFor()`, which returns only running-or-queued jobs — a settled job is `undefined`, and
+  the renderer's progress map is wiped on reconnect. That is why the refusal lives in
+  `FolderPairStatus.hold` and in `QuotaHoldStore` on disk: reopen the window, or restart the daemon,
+  and it is still there. Rediscovering it costs a full two-sided `--dry-run` listing over the
+  single-core bridge.
+- **`Scheduler.markAwaitingDecision` CREATES state if the pair has none.** `Daemon.syncNow` calls
+  `engine.run` directly, bypassing `Scheduler.#launch` — the only other writer of that flag. Without
+  the create, a manual "Sync now" refusal recorded nothing at exactly the moment a human is at the
+  screen waiting to be asked. The skip it sets is bounded by `recheckAt` for the opposite reason: a
+  user who deletes 60 GB so the folder now fits would otherwise never be found out about, because
+  the estimate that would notice is the very thing being skipped.
+- **`UploadLedger` reservations exist because `headroom()` is asked at spawn but the ledger only
+  moves at finish.** With `maxConcurrentJobs: 2` two pairs were each told the whole budget was free
+  and together spent twice it. `daysNeeded` deliberately ignores reservations — a folder bigger than
+  a day's allowance needs N days regardless of what else is running.
+- **`classifyOutcome` checks `needsResync` BEFORE `quotaExceeded`.** One run can produce both (a
+  mid-run bisync abort is a critical error), and the quota branch neither parks nor sets
+  `needsResync` — so if it won, the pair would wake up tomorrow, fail identically, and never surface
+  that a resync is owed.
+- **`--max-delete` means different things to `bisync` and `sync`.** For `rclone bisync` it is a
+  **percentage** of the side's file count (default 50, verified: `>50%`, `>25%`); for `rclone sync`
+  it is a **file count**. `buildBisyncArgs`/`buildBackupArgs` take differently-named options for
+  exactly this reason.
+- **`--check-access` cannot be combined with `--resync`.** On a vault that has never held the pair,
+  the `RCLONE_TEST` marker does not exist remotely yet and check-access aborts (exit 7) before the
+  resync can seed it. The engine seeds the marker locally, resyncs without check-access, and uses it
+  on every later run. An exclude pattern matching the marker is refused at argv-build time.
+- **bisync will not create Path2.** A first resync into a not-yet-existing vault subpath aborts with
+  `directory not found`, so `SyncEngine` runs an idempotent `rclone mkdir` first.
+- **`--backup-dir` must not overlap the destination** (`destination and parameter to --backup-dir
+  mustn't overlap`, exit 7). The trash lives at `<vault>:_trash/<date>/<subpath>`, which means a
+  backup-mode pair mapped to the **vault root** is impossible — `buildBackupArgs` rejects it with a
+  clear message rather than letting rclone fail cryptically.
+- **rclone appends "Run with --force if desired." to every safety abort.** Never pass that through
+  to a user-facing message (`stripForceAdvice` removes it) — `--force` disables the guard entirely
+  rather than raising it, which ADR-0005 forbids. The verbatim line stays in `SyncJobResult.logTail`.
+- **`scramble-cli login` has no password flag and no password env var** — it *prompts*. Without a
+  TTY it falls back to `readline` and reads **one line of stdin per prompt** (verified in the 0.0.13
+  bundle), which is the only way a headless daemon can log in without putting the password in argv.
+  A 2FA-enabled account then prompts again, so `session.ts` keeps the child alive between
+  `login` and `login.verify` rather than re-running the command.
+- **A failed daemon start must stop what it already started.** The bridge and rclone come up
+  *before* the control server binds, so an unbindable socket used to leave both running with no
+  parent (observed live, 2026-07-22). `Daemon.start()` now calls `stop()` on any boot failure, and
+  `index.ts` exits explicitly rather than letting a stray handle keep the process alive.
+- **A Unix socket path is capped at ~108 bytes** and Node reports the overflow as a bare
+  `listen EINVAL` naming neither the limit nor the length. `--socket` is length-checked up front for
+  that reason (hit for real while smoke-testing from a deep temp directory).
+- **systemd *user* units: seccomp hardening applies, mount-namespace hardening silently does not.**
+  Verified on esprimo (systemd 259): `RestrictAddressFamilies=` really blocked `AF_INET`, while
+  `PrivateTmp=`/`ProtectProc=`/`ProtectSystem=` were accepted and had no effect at all. The unit in
+  `packages/daemon/systemd/` therefore lists only the former and documents why each of the latter is
+  absent — `ProtectHome=read-only` in particular is *wrong* for a daemon whose job is writing the
+  user's synced folders.
+- **A systemd user manager's PATH never includes nvm.** Both `node` and `scramble-cli` (an npm
+  global of that node) are invisible to `ExecStart=/usr/bin/env node …`, which fails as a bare
+  203/EXEC. `systemd/launch.sh` resolves node explicitly and prepends its bin dir to PATH.
+
+- **A drive-letter mount created by a background service/Task Scheduler never attaches to the
+  interactive desktop** (Windows, verified). rclone `mount ... X:` from a non-interactive token makes
+  the WinFsp share (`\\server\X` in `net use`) but Explorer sees no `X:`, exit 0, no error — a
+  logon-token boundary. The daemon-owned mount plan (ROADMAP task 11) hits this: run the mount in the
+  user's interactive session (tray app / Startup launcher), not a service.
+- **The patched vendor bundle must NEVER be committed to git** (patched or stock). It IS the E2E
+  crypto client; patch the user's own installed artefact in place, fail closed on an unrecognised
+  build (structural anchor, not a whole-file digest — the obfuscator reseeds identifiers per build).
+  `BridgeSupervisor`'s `binary` hook spawns an executable, so running a `.js` bundle needs a
+  `node <bundle>` wrapper. See `SECURITY.md` + vault ADR-0011.

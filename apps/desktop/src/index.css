@@ -1,0 +1,493 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+
+/*
+ * ─────────────────────────────────────────────────────────────────────────────
+ * LowScramble — "instrument panel", Aether 2 palette pass
+ * ─────────────────────────────────────────────────────────────────────────────
+ * Tailwind v4 is CSS-first: there is no tailwind.config.js.
+ *
+ * Design thesis: this is a control surface for a machine that may not be the one you are sitting
+ * at. It should read like the faceplate of an appliance — recessed rail, engraved labels, hairline
+ * dividers, status LEDs — not like a web dashboard of floating rounded cards.
+ *
+ * Colour discipline:
+ *   • surfaces carry lowbrain's Aether 2 violet hue (~277) instead of the original neutral 265 —
+ *     ported hue/accent only, kept OPAQUE (not Aether 2's translucent rgba glass values), so the
+ *     ~40 components that assume a solid surface stay legible until they're individually reskinned.
+ *   • ONE accent, `--signal` (now Aether 2's violet #a78bfa/#6d3fe0). It means exactly one thing:
+ *     **the machine is doing something** — in-motion state, focus, and the primary action.
+ *   • the three semantics (ok / warn / error) appear only on state, never on chrome.
+ *   • `--surface-grad`/`--panel-shadow`/`--panel-highlight`/`--glass-blur` are NEW, additive, and
+ *     opt-in via the `.glass`/`.glass-pill` utilities below — nothing un-migrated breaks.
+ *   • Fonts stay system-native (no Manrope/IBM Plex Mono): the production CSP is
+ *     `font-src 'self' data:` and the app must render offline, same constraint as before.
+ *
+ * The `--state-*` names are deliberately preserved from the first scaffold: the tray icon in the
+ * main process mirrors the same five states, and they must stay in lockstep.
+ */
+
+@custom-variant dark (&:is(.dark *));
+
+:root {
+  color-scheme: light;
+
+  --radius: 0.5rem;
+
+  /* ── surfaces (Aether 2 `.light`, kept opaque) ───────────────────────── */
+  --bg: #f3f1f9;
+  --surface: #ffffff;
+  --surface-2: #ece7f7;
+  --surface-3: #e2dbf3;
+  --rail: #ece7f7;
+  --line: rgba(76, 45, 140, 0.14);
+  --line-strong: rgba(76, 45, 140, 0.3);
+
+  /* ── ink ──────────────────────────────────────────────────────────────── */
+  --ink: #221b33;
+  --ink-2: #635a78;
+  --ink-3: #948aa8;
+
+  /* ── the one accent (Aether 2 violet) ────────────────────────────────── */
+  --signal: #6d3fe0;
+  --signal-hover: #5a2fc2;
+  --signal-ink: #ffffff;
+  --signal-wash: rgba(109, 63, 224, 0.1);
+
+  /* ── state (mirrored by the tray icon) ────────────────────────────────── */
+  --state-ok: #1a9e5c;
+  --state-sync: var(--signal);
+  --state-warn: #b26b00;
+  --state-error: #d2405a;
+  --state-offline: #948aa8;
+
+  --danger: #d2405a;
+  --danger-ink: #ffffff;
+
+  /* ── glass (Aether 2, additive/opt-in — see `.glass`/`.glass-pill`) ───── */
+  --surface-grad: linear-gradient(160deg, rgba(255, 255, 255, 0.82), rgba(255, 255, 255, 0.6));
+  --surface-raised: rgba(255, 255, 255, 0.92);
+  --panel-shadow: 0 10px 40px rgba(76, 45, 140, 0.12);
+  --panel-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+  --glass-blur: 16px;
+  --bar-blur: 22px;
+  --ambient-image: radial-gradient(1100px 700px at 64% -4%, rgba(109, 63, 224, 0.08), transparent 58%),
+    radial-gradient(900px 800px at 100% 102%, rgba(109, 63, 224, 0.05), transparent 60%);
+
+  /* ── the ui-kit's own names for the same accent/danger/ok — see aether2/ui-kit ── */
+  --signal-soft: var(--signal-hover);
+  --accent-glow: 0 0 24px rgba(76, 45, 140, 0.35);
+  --danger-soft: rgba(210, 64, 90, 0.12);
+  --border-strong: var(--line-strong);
+  --faint-foreground: var(--ink-3);
+
+  /* ── motion (the ui-kit's spring/timing contract) ────────────────────── */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.34, 1.4, 0.5, 1);
+  --dur-fast: 120ms;
+  --dur-med: 200ms;
+  --dur-card: 320ms;
+  --dur-pop: 220ms;
+  --radius-pill: 999px;
+  --radius-row: 12px;
+
+  /* ── shadcn/ui token bridge — every ui/* primitive reads these ─────────── */
+  --background: var(--bg);
+  --foreground: var(--ink);
+  --card: var(--surface);
+  --card-foreground: var(--ink);
+  --popover: var(--surface);
+  --popover-foreground: var(--ink);
+  --primary: var(--signal);
+  --primary-foreground: var(--signal-ink);
+  --secondary: var(--surface-2);
+  --secondary-foreground: var(--ink);
+  --muted: var(--surface-2);
+  --muted-foreground: var(--ink-2);
+  --accent: var(--surface-3);
+  --accent-foreground: var(--ink);
+  --destructive: var(--danger);
+  --destructive-foreground: var(--danger-ink);
+  --border: var(--line);
+  --input: var(--line-strong);
+  --ring: var(--signal);
+  --sidebar: var(--rail);
+  --sidebar-foreground: var(--ink);
+  --sidebar-primary: var(--signal);
+  --sidebar-primary-foreground: var(--signal-ink);
+  --sidebar-accent: var(--surface-3);
+  --sidebar-accent-foreground: var(--ink);
+  --sidebar-border: var(--line);
+  --sidebar-ring: var(--signal);
+}
+
+.dark {
+  color-scheme: dark;
+
+  /* ── surfaces (Aether 2 default/dark, kept opaque) ───────────────────── */
+  --bg: #08060f;
+  --surface: #171226;
+  --surface-2: #1d1730;
+  --surface-3: #241d3a;
+  --rail: #0c0916;
+  --line: rgba(255, 255, 255, 0.09);
+  --line-strong: rgba(167, 139, 250, 0.34);
+
+  --ink: #ece9f7;
+  --ink-2: #9c96b0;
+  --ink-3: #6c6584;
+
+  --signal: #a78bfa;
+  --signal-hover: #c4b5fd;
+  --signal-ink: #140a26;
+  --signal-wash: rgba(167, 139, 250, 0.16);
+
+  --state-ok: #56d98a;
+  --state-sync: var(--signal);
+  --state-warn: #ffb86b;
+  --state-error: #ff7a88;
+  --state-offline: #6c6584;
+
+  --danger: #ff7a88;
+  --danger-ink: #140a26;
+
+  /* ── glass (Aether 2, additive/opt-in) ───────────────────────────────── */
+  --surface-grad: linear-gradient(160deg, rgba(167, 139, 250, 0.12), rgba(167, 139, 250, 0.05));
+  --surface-raised: rgba(167, 139, 250, 0.16);
+  --panel-shadow: 0 10px 40px rgba(0, 0, 0, 0.45);
+  --panel-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  --glass-blur: 20px;
+  --bar-blur: 26px;
+  --ambient-image: radial-gradient(1100px 700px at 64% -4%, rgba(139, 92, 246, 0.22), transparent 58%),
+    radial-gradient(820px 720px at 2% 8%, rgba(99, 63, 224, 0.14), transparent 54%),
+    radial-gradient(1000px 900px at 100% 102%, rgba(88, 60, 180, 0.14), transparent 60%);
+
+  --signal-soft: var(--signal-hover);
+  --accent-glow: 0 0 24px rgba(139, 92, 246, 0.45);
+  --danger-soft: rgba(255, 122, 136, 0.14);
+  --border-strong: var(--line-strong);
+  --faint-foreground: var(--ink-3);
+}
+
+@theme inline {
+  /* ── type ─────────────────────────────────────────────────────────────────
+   * No webfonts: the production CSP is `font-src 'self' data:` and the app must render offline,
+   * so the personality comes from the *stacks and their treatment*, not from an exotic family.
+   * Paths, byte counts, rates, hosts and versions are the actual content of this app — they are
+   * all set in mono with tabular figures. Everything else uses the platform UI face so the window
+   * sits naturally on Ubuntu and on Windows.
+   */
+  --font-sans:
+    ui-sans-serif, system-ui, -apple-system, 'Segoe UI Variable Text', 'Segoe UI', Inter, Roboto,
+    Ubuntu, Cantarell, 'Noto Sans', 'Helvetica Neue', Arial, sans-serif;
+  --font-mono:
+    ui-monospace, 'SF Mono', 'Cascadia Mono', 'JetBrains Mono', 'Fira Code', 'Roboto Mono',
+    'DejaVu Sans Mono', Consolas, monospace;
+
+  /*
+   * Round 2 (Laurenz, 2026-07-23 — the first bump "doesn't look fixed"). Dropping the
+   * "dense desktop tool" density thesis for the type scale entirely: this is now a normal,
+   * comfortable UI scale. Floor 14px, body 16-17px, headings unambiguously large.
+   */
+  --text-2xs: 0.875rem;
+  --text-xs: 0.9375rem;
+  --text-sm: 1rem;
+  --text-base: 1.0625rem;
+  --text-md: 1.125rem;
+  --text-lg: 1.25rem;
+  --text-xl: 1.5rem;
+  --text-2xl: 2rem;
+  --text-title: 2.25rem;
+  --text-num: 2rem;
+
+  --radius-sm: calc(var(--radius) - 3px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-pill: var(--radius-pill);
+  --radius-row: var(--radius-row);
+
+  --font-data: var(--font-mono);
+
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-surface-raised: var(--surface-raised);
+  --color-rail: var(--rail);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-border-strong: var(--border-strong);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-faint-foreground: var(--faint-foreground);
+  --color-signal: var(--signal);
+  --color-signal-hover: var(--signal-hover);
+  --color-signal-soft: var(--signal-soft);
+  --color-signal-ink: var(--signal-ink);
+  --color-signal-wash: var(--signal-wash);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-ok: var(--state-ok);
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --color-state-ok: var(--state-ok);
+  --color-state-sync: var(--state-sync);
+  --color-state-warn: var(--state-warn);
+  --color-state-error: var(--state-error);
+  --color-state-offline: var(--state-offline);
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    @apply bg-bg text-ink antialiased;
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: 1.45;
+    /* Desktop chrome, not a web page. */
+    overscroll-behavior: none;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: default;
+  }
+
+  /* Re-enable selection where the content is genuinely text a user may want to copy. */
+  .selectable,
+  input,
+  textarea {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--signal);
+    outline-offset: 2px;
+    border-radius: 3px;
+  }
+
+  code,
+  kbd,
+  .mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Thin, tonal scrollbars — a full-width OS scrollbar breaks the faceplate. */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background-color: var(--line-strong);
+    border-radius: 999px;
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--ink-3);
+    background-clip: content-box;
+  }
+}
+
+@layer components {
+  /*
+   * Engraved label. Used for real groupings only ("VAULTS", "TRANSFER", "THIS DEVICE") — never
+   * as decoration above a paragraph.
+   */
+  .eyebrow {
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+  }
+
+  /* Numbers that must not jitter as they tick. */
+  .numeric {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+  }
+
+  /*
+   * Aether 2 glass panel, ported from lowbrain/aether2/aether2.css's `.glass`. Opt-in: apply where
+   * a container should read as frosted glass instead of a flat instrument-panel surface. The
+   * top light-edge (`--panel-highlight`) is what makes this read as glass rather than flat milk —
+   * never drop it.
+   */
+  .glass {
+    background: var(--surface-grad);
+    border: 1px solid var(--line);
+    border-radius: 1.25rem;
+    backdrop-filter: blur(var(--glass-blur)) saturate(150%);
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(150%);
+    box-shadow: var(--panel-shadow), var(--panel-highlight);
+  }
+
+  /* The glossy active-selection treatment, e.g. a chosen option in a segmented/card picker. */
+  .glass-pill {
+    border-color: var(--line-strong);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.35),
+      inset 0 -6px 14px color-mix(in oklab, var(--signal) 30%, transparent),
+      var(--panel-shadow);
+  }
+
+  /* Pinned chrome (rail, title bar, sticky sub-bars): more translucent + more blurred than a
+     panel, so content frosts as it scrolls under it. */
+  .glass-bar {
+    background: color-mix(in oklab, var(--bg) 55%, transparent);
+    backdrop-filter: blur(var(--bar-blur)) saturate(180%);
+    -webkit-backdrop-filter: blur(var(--bar-blur)) saturate(180%);
+  }
+
+  /* Floating OPAQUE overlay (context menu, command palette): not glass — glass is see-through,
+     wrong for a menu that must sit legibly over arbitrary content. */
+  .menu-panel {
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--panel-shadow);
+  }
+
+  /* The fixed ambient field behind everything — see ui-kit/AppBackground. Never intercepts clicks. */
+  .app-bg {
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    pointer-events: none;
+    background: var(--bg);
+    background-image: var(--ambient-image);
+    background-repeat: no-repeat;
+  }
+
+  /* Numerals: mono, tabular, so digits don't jitter — the ui-kit's `<Stat>` uses this. */
+  .num {
+    font-family: var(--font-data);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .animate-card-in {
+    animation: cardIn var(--dur-card) var(--ease-out) both;
+  }
+}
+
+@keyframes cardIn {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sheetIn {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+/* ─── motion ────────────────────────────────────────────────────────────────
+ * Three animations, each of which communicates something:
+ *   lane-flow   — bytes are moving, and in which direction
+ *   led-breathe — this component is live right now
+ *   sweep       — work is happening but its size is unknown (indeterminate)
+ * Everything else is a 120ms tonal transition.
+ */
+@keyframes ls-lane-flow {
+  from {
+    transform: translateX(-60%);
+  }
+  to {
+    transform: translateX(220%);
+  }
+}
+
+@keyframes ls-led-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 currentColor;
+  }
+  50% {
+    opacity: 0.55;
+    box-shadow: 0 0 0 3px color-mix(in oklch, currentColor 18%, transparent);
+  }
+}
+
+@keyframes ls-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(400%);
+  }
+}
+
+@keyframes ls-rise {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

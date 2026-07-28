@@ -1,0 +1,110 @@
+appId: link.mycel.lowscramble
+productName: LowScramble
+copyright: Copyright © 2026 Laurenz Bareiss
+
+# npm workspaces hoist `electron` to the monorepo root, so electron-builder cannot read the exact
+# version out of apps/desktop/node_modules and refuses to resolve the `^43.2.0` range on its own.
+# Keep this pinned value in step with the `electron` devDependency in package.json.
+electronVersion: 43.2.0
+
+directories:
+  buildResources: build
+  output: release/${version}
+# ⚠ On lauzen the default output path FAILS, every time, with
+#   EPERM: operation not permitted, rename 'win-unpacked.tmp' -> 'win-unpacked'
+# The repo lives under %USERPROFILE%\Documents, which OneDrive, Google Drive and Synology Drive
+# Client are all watching; one of them holds handles on the freshly-extracted Electron dist long
+# enough to break the directory rename. (Symptom reproduced 3/3; the specific culprit is INFERRED —
+# Controlled Folder Access was checked and is off, and no Defender block events were logged.)
+# Build outside that tree instead — verified working 2026-07-28:
+#   npx electron-builder --publish never -c.directories.output="$LOCALAPPDATA/LowScramble-build"
+# Left as-is here because the path is correct and portable; only this machine needs the override.
+
+# The main + preload bundles already contain @lowscramble/core and @lowscramble/ipc (electron-vite
+# is configured to bundle the workspace packages), so the packaged app does not need the monorepo's
+# node_modules layout — only the genuinely native optional dependency below.
+#
+# @lowscramble/daemon is the exception and is NOT bundled into out/main: it is spawned as a separate
+# child process (electron.exe under ELECTRON_RUN_AS_NODE), so it has to exist on disk as its own
+# script. electron-builder collects production `dependencies` into app.asar/node_modules/ regardless
+# of these globs, which is why listing it in package.json's `dependencies` is the whole mechanism —
+# the negations below only trim what comes with it.
+files:
+  - out/**/*
+  - package.json
+  - '!**/*.map'
+  - '!**/*.ts'
+  - '!**/node_modules/@lowscramble/*/dist/**/*.test.js'
+  - '!**/node_modules/@lowscramble/*/**/tsconfig.tsbuildinfo'
+  # Linux service unit + launcher; a Windows/macOS install has no use for them.
+  - '!**/node_modules/@lowscramble/daemon/systemd/**'
+
+extraResources:
+  - from: build
+    to: assets
+    filter:
+      - icons/**
+      - tray/**
+
+# @napi-rs/keyring is a native .node binary: it must stay outside the asar to be loadable.
+asarUnpack:
+  - '**/node_modules/@napi-rs/**'
+
+publish: null
+
+linux:
+  target:
+    - AppImage
+    - deb
+  # Without this the binary is named after the scoped package (`@lowscrambledesktop`), which also
+  # ends up in the autostart .desktop Exec line.
+  executableName: lowscramble
+  category: Utility
+  icon: build/icons
+  synopsis: End-to-end-encrypted sync & backup for Scramble Cloud
+  description: >-
+    LowScramble keeps local folders in sync with Scramble Cloud behind a second, client-side
+    encryption layer you control. This desktop app is a thin client over the LowScramble daemon.
+  desktop:
+    entry:
+      Name: LowScramble
+      Categories: Utility;Network;FileTransfer;
+      StartupWMClass: LowScramble
+
+deb:
+  depends:
+    - libgtk-3-0
+    - libnotify4
+    - libnss3
+    - libxss1
+    - libxtst6
+    - xdg-utils
+    - libatspi2.0-0
+    - libsecret-1-0
+
+appImage:
+  artifactName: ${productName}-${version}-${arch}.AppImage
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  deleteAppDataOnUninstall: false
+
+mac:
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+  category: public.app-category.utilities
+  icon: build/icon.png
+  # Code signing / notarisation are deliberately deferred (ROADMAP Phase 1 task 9).
+  identity: null

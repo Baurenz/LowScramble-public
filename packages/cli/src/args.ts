@@ -1,0 +1,584 @@
+/**
+ * Argument parsing → a fully-resolved {@link CommandPlan}.
+ *
+ * This module is pure: it never touches the network, the daemon, the clock or the terminal. It
+ * takes `argv` plus an explicit {@link ParseContext} and returns either a plan or throws a
+ * {@link UsageError}. That is what makes the whole CLI surface unit-testable without a daemon.
+ *
+ * Note what is deliberately NOT parsed here: a bearer token. `--token` is accepted by the parser
+ * only so we can reject it with a real explanation — argv is world-readable via `/proc/<pid>/cmdline`
+ * on Linux, so a token (or any secret) must come from the environment or an interactive prompt.
+ */
+import { parseArgs } from 'node:util';
+import { isAbsolute, resolve as resolvePath } from 'node:path';
+import {
+  DEFAULT_TAILSCALE_PORT,
+  type DeviceSettingsPatch,
+  type QuotaChoice,
+  type UploadPriority,
+} from '@lowscramble/ipc';
+import { UsageError } from './errors.js';
+import type { VaultMode } from './types.js';
+
+export interface GlobalOptions {
+  json: boolean;
+  follow: boolean;
+  yes: boolean;
+  /** Explicit `--color` / `--no-color`; undefined = auto-detect. */
+  color?: boolean;
+  /** Tailscale IPv4 of a daemon on another tailnet device (ADR-0007). */
+  host?: string;
+  port?: number;
+}
+
+export type CommandPlan =
+  | { kind: 'help'; topic?: string }
+  | { kind: 'version' }
+  | { kind: 'status' }
+  | { kind: 'login'; email: string }
+  | { kind: 'logout' }
+  | { kind: 'vault.list' }
+  | {
+      kind: 'vault.add';
+      name: string;
+      mode: VaultMode;
+      scrambleRemotePath?: string;
+      /** ADR-0014. `true` adds our own crypt layer on top and makes the CLI prompt for a passphrase. */
+      extraEncryption: boolean;
+    }
+  | { kind: 'vault.rm'; vaultId: string; deleteRemote: boolean }
+  | { kind: 'vault.unlock'; vaultId: string }
+  | { kind: 'vault.lock'; vaultId: string }
+  | {
+      kind: 'folder.add';
+      vaultId: string;
+      localPath: string;
+      remoteSubpath?: string;
+      mode?: VaultMode;
+    }
+  | { kind: 'folder.list'; vaultId: string }
+  | { kind: 'folder.rm'; vaultId: string; pairId: string }
+  | { kind: 'folder.priority'; vaultId: string; pairId: string; priority: UploadPriority }
+  | { kind: 'sync.now'; vaultId: string; pairId?: string }
+  | { kind: 'sync.cancel'; vaultId: string; pairId?: string }
+  | { kind: 'sync.resync'; vaultId: string; pairId: string }
+  | { kind: 'sync.decide'; vaultId: string; pairId: string; choice: QuotaChoice }
+  | { kind: 'sync.unstage'; vaultId: string; pairId: string }
+  | { kind: 'conflict.list'; vaultId?: string }
+  | {
+      kind: 'conflict.resolve';
+      vaultId: string;
+      pairId: string;
+      path: string;
+      keep: 'local' | 'remote';
+    }
+  | { kind: 'activity'; limit: number }
+  | { kind: 'settings.get' }
+  | { kind: 'settings.set'; patch: DeviceSettingsPatch };
+
+export interface Cli {
+  plan: CommandPlan;
+  global: GlobalOptions;
+}
+
+export interface ParseContext {
+  /** Used to absolutise relative local paths — only ever for a *local* daemon. */
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+}
+
+export const DEFAULT_ACTIVITY_LIMIT = 50;
+
+const OPTION_CONFIG = {
+  json: { type: 'boolean' },
+  follow: { type: 'boolean', short: 'f' },
+  yes: { type: 'boolean', short: 'y' },
+  limit: { type: 'string', short: 'n' },
+  host: { type: 'string' },
+  port: { type: 'string' },
+  token: { type: 'string' },
+  mode: { type: 'string' },
+  remote: { type: 'string' },
+  keep: { type: 'string' },
+  choice: { type: 'string' },
+  'delete-remote': { type: 'boolean' },
+  color: { type: 'boolean' },
+  'no-color': { type: 'boolean' },
+  help: { type: 'boolean', short: 'h' },
+  version: { type: 'boolean', short: 'V' },
+} as const;
+
+interface RawOptions {
+  json?: boolean | undefined;
+  follow?: boolean | undefined;
+  yes?: boolean | undefined;
+  limit?: string | undefined;
+  host?: string | undefined;
+  port?: string | undefined;
+  token?: string | undefined;
+  mode?: string | undefined;
+  remote?: string | undefined;
+  keep?: string | undefined;
+  choice?: string | undefined;
+  'delete-remote'?: boolean | undefined;
+  /** ADR-0014: opt in to our own crypt layer on top of Scramble's end-to-end encryption. */
+  'encrypt-with-passphrase'?: boolean | undefined;
+  color?: boolean | undefined;
+  'no-color'?: boolean | undefined;
+  help?: boolean | undefined;
+  version?: boolean | undefined;
+}
+
+function parseMode(value: string | undefined): VaultMode | undefined {
+  if (value === undefined) return undefined;
+  if (value === 'sync' || value === 'backup') return value;
+  throw new UsageError(
+    `--mode must be "sync" or "backup", got "${value}"`,
+    'sync = two-way (deletes propagate both ways); backup = one-way local→cloud, deletes go to the vault trash.',
+  );
+}
+
+function parseIntOption(value: string, name: string, min: number, max: number): number {
+  if (!/^\d+$/.test(value)) throw new UsageError(`${name} must be a positive integer, got "${value}"`);
+  const n = Number(value);
+  if (n < min || n > max) throw new UsageError(`${name} must be between ${min} and ${max}, got ${n}`);
+  return n;
+}
+
+/** Accepts the wire name and its kebab-case spelling, so `--` style keys work too. */
+const SETTINGS_KEYS: Record<string, keyof DeviceSettingsPatch> = {
+  devicename: 'deviceName',
+  'device-name': 'deviceName',
+  bandwidthkibps: 'bandwidthKiBps',
+  'bandwidth-kibps': 'bandwidthKiBps',
+  bandwidth: 'bandwidthKiBps',
+  autosyncenabled: 'autoSyncEnabled',
+  'auto-sync-enabled': 'autoSyncEnabled',
+  autosync: 'autoSyncEnabled',
+  launchatlogin: 'launchAtLogin',
+  'launch-at-login': 'launchAtLogin',
+  // Spelled as a PERCENT on the command line, stored as a fraction. Nobody thinks about their
+  // daily upload allowance in units of 0.8, and `settings set dailyUploadPercent 0.8` would
+  // silently mean "0.8 % of the cap" — a 560 MB day — which is exactly the kind of quiet
+  // off-by-100 a CLI should make unrepresentable.
+  dailyuploadpercent: 'quotaCeilingFraction',
+  'daily-upload-percent': 'quotaCeilingFraction',
+  quotaceilingfraction: 'quotaCeilingFraction',
+};
+
+export function settingsKeyNames(): string[] {
+  return ['deviceName', 'bandwidthKiBps', 'autoSyncEnabled', 'launchAtLogin', 'dailyUploadPercent'];
+}
+
+function parseBoolValue(value: string, key: string): boolean {
+  const v = value.toLowerCase();
+  if (['true', 'yes', 'on', '1', 'enabled'].includes(v)) return true;
+  if (['false', 'no', 'off', '0', 'disabled'].includes(v)) return false;
+  throw new UsageError(`${key} expects a boolean (true/false), got "${value}"`);
+}
+
+/** `settings set <key> <value>` → a typed {@link DeviceSettingsPatch}. Pure; exported for tests. */
+export function parseSettingsPatch(key: string, value: string): DeviceSettingsPatch {
+  const canonical = SETTINGS_KEYS[key.toLowerCase()];
+  if (canonical === undefined) {
+    throw new UsageError(
+      `unknown setting "${key}"`,
+      `settable keys: ${settingsKeyNames().join(', ')} (global settings are managed by the daemon and synced, not set here)`,
+    );
+  }
+  switch (canonical) {
+    case 'deviceName': {
+      if (value.trim() === '') throw new UsageError('deviceName must not be empty');
+      return { deviceName: value };
+    }
+    case 'bandwidthKiBps': {
+      const v = value.toLowerCase();
+      // An explicit "no limit" must be expressible — the patch type models that as null, which is
+      // meaningfully different from omitting the key (= leave unchanged).
+      if (['none', 'null', 'unlimited', 'off', '0'].includes(v)) return { bandwidthKiBps: null };
+      return { bandwidthKiBps: parseIntOption(value, 'bandwidthKiBps', 1, 1_000_000_000) };
+    }
+    case 'autoSyncEnabled':
+      return { autoSyncEnabled: parseBoolValue(value, 'autoSyncEnabled') };
+    case 'launchAtLogin':
+      return { launchAtLogin: parseBoolValue(value, 'launchAtLogin') };
+    case 'quotaCeilingFraction': {
+      const percent = parseIntOption(value.replace(/%$/, ''), 'dailyUploadPercent', 5, 100);
+      // The floor is 5 %, not 1 %: below that a day's plan is smaller than the minimum staged run,
+      // so every large folder would be held with nothing on offer but "dismiss".
+      return { quotaCeilingFraction: percent / 100 };
+    }
+  }
+}
+
+function arg(args: readonly string[], i: number, name: string, usage: string): string {
+  const v = args[i];
+  if (v === undefined || v === '') throw new UsageError(`missing <${name}>`, `usage: ${usage}`);
+  return v;
+}
+
+function noExtra(args: readonly string[], max: number, usage: string): void {
+  if (args.length > max) {
+    throw new UsageError(`unexpected argument "${args[max] ?? ''}"`, `usage: ${usage}`);
+  }
+}
+
+/**
+ * Resolve a local path for the DAEMON's filesystem. When `--host` points at another machine, a
+ * relative path resolved against *our* cwd would silently mean something else over there — so we
+ * refuse instead of guessing.
+ */
+function daemonPath(p: string, ctx: ParseContext, remote: boolean, usage: string): string {
+  if (isAbsolute(p)) return p;
+  if (remote) {
+    throw new UsageError(
+      `"${p}" is a relative path, but --host targets a daemon on another machine`,
+      `pass an absolute path as it exists on that machine's filesystem — usage: ${usage}`,
+    );
+  }
+  return resolvePath(ctx.cwd, p);
+}
+
+function readGlobals(o: RawOptions, ctx: ParseContext): GlobalOptions {
+  if (o.token !== undefined) {
+    throw new UsageError(
+      'refusing to accept a bearer token on the command line',
+      'argv is world-readable (e.g. /proc/<pid>/cmdline) — export it as $SCRAMBLESYNC_TOKEN instead, or let the CLI prompt you for it.',
+    );
+  }
+  if (o.color === true && o['no-color'] === true) {
+    throw new UsageError('--color and --no-color are mutually exclusive');
+  }
+
+  const host = o.host ?? ctx.env['SCRAMBLESYNC_HOST'];
+  const rawPort = o.port ?? ctx.env['SCRAMBLESYNC_PORT'];
+  if (o.port !== undefined && host === undefined) {
+    throw new UsageError('--port has no meaning without --host', 'the local transport is a Unix socket / named pipe, not a TCP port (ADR-0004)');
+  }
+  const port = host !== undefined ? (rawPort !== undefined ? parseIntOption(rawPort, '--port', 1, 65535) : DEFAULT_TAILSCALE_PORT) : undefined;
+
+  const color = o['no-color'] === true ? false : o.color === true ? true : undefined;
+
+  return {
+    json: o.json === true,
+    follow: o.follow === true,
+    yes: o.yes === true,
+    ...(color !== undefined ? { color } : {}),
+    ...(host !== undefined ? { host } : {}),
+    ...(port !== undefined ? { port } : {}),
+  };
+}
+
+const U = {
+  login: 'lowscramble login <email>',
+  vaultAdd:
+    'lowscramble vault add <name> [--mode sync|backup] [--remote <path>] [--encrypt-with-passphrase]',
+  vaultRm: 'lowscramble vault rm <vaultId> [--delete-remote]',
+  vaultUnlock: 'lowscramble vault unlock <vaultId>',
+  vaultLock: 'lowscramble vault lock <vaultId>',
+  folderAdd: 'lowscramble folder add <vaultId> <localPath> [--remote <subpath>] [--mode sync|backup]',
+  folderList: 'lowscramble folder list <vaultId>',
+  folderRm: 'lowscramble folder rm <vaultId> <pairId>',
+  folderPriority: 'lowscramble folder priority <vaultId> <pairId> <first|normal|last>',
+  syncNow: 'lowscramble sync now <vaultId> [pairId] [-f]',
+  syncCancel: 'lowscramble sync cancel <vaultId> [pairId]',
+  syncResync: 'lowscramble sync resync <vaultId> <pairId>',
+  syncDecide: 'lowscramble sync decide <vaultId> <pairId> --choice wait|today-only|daily|dismiss',
+  syncUnstage: 'lowscramble sync unstage <vaultId> <pairId>',
+  conflicts: 'lowscramble conflicts [vaultId]',
+  conflictResolve: 'lowscramble conflicts resolve <vaultId> <pairId> <path> --keep local|remote',
+  activity: 'lowscramble activity [-n 50] [-f]',
+  settingsSet: 'lowscramble settings set <key> <value>',
+} as const;
+
+/** Parse `argv` (without node/script) into a plan. Throws {@link UsageError} on anything invalid. */
+export function parseCli(argv: readonly string[], ctx: ParseContext): Cli {
+  let positionals: string[];
+  let values: RawOptions;
+  try {
+    const parsed = parseArgs({
+      args: [...argv],
+      options: OPTION_CONFIG,
+      allowPositionals: true,
+      strict: true,
+    });
+    positionals = parsed.positionals;
+    values = parsed.values as RawOptions;
+  } catch (err) {
+    throw new UsageError(err instanceof Error ? err.message : String(err), 'run `lowscramble --help`');
+  }
+
+  const global = readGlobals(values, ctx);
+  const remote = global.host !== undefined;
+
+  if (values.version === true) return { plan: { kind: 'version' }, global };
+
+  const [command, ...rest] = positionals;
+
+  if (values.help === true || command === undefined || command === 'help') {
+    const topic = values.help === true ? command : rest[0];
+    return { plan: { kind: 'help', ...(topic !== undefined ? { topic } : {}) }, global };
+  }
+
+  switch (command) {
+    case 'status': {
+      noExtra(rest, 0, 'lowscramble status [--json]');
+      return { plan: { kind: 'status' }, global };
+    }
+
+    case 'login': {
+      const email = arg(rest, 0, 'email', U.login);
+      noExtra(rest, 1, U.login);
+      if (!email.includes('@')) throw new UsageError(`"${email}" does not look like an email address`, `usage: ${U.login}`);
+      return { plan: { kind: 'login', email }, global };
+    }
+
+    case 'logout': {
+      noExtra(rest, 0, 'lowscramble logout');
+      return { plan: { kind: 'logout' }, global };
+    }
+
+    case 'vault':
+      return { plan: planVault(rest, values, global), global };
+
+    case 'folder':
+      return { plan: planFolder(rest, values, ctx, remote), global };
+
+    case 'sync':
+      return { plan: planSync(rest, values), global };
+
+    case 'conflicts':
+      return { plan: planConflicts(rest, values), global };
+
+    case 'activity': {
+      noExtra(rest, 0, U.activity);
+      const limit =
+        values.limit !== undefined ? parseIntOption(values.limit, '-n/--limit', 1, 10_000) : DEFAULT_ACTIVITY_LIMIT;
+      return { plan: { kind: 'activity', limit }, global };
+    }
+
+    case 'settings':
+      return { plan: planSettings(rest), global };
+
+    default:
+      throw new UsageError(`unknown command "${command}"`, 'run `lowscramble --help` for the command list');
+  }
+}
+
+function planVault(rest: readonly string[], o: RawOptions, global: GlobalOptions): CommandPlan {
+  const sub = rest[0];
+  const args = rest.slice(1);
+  switch (sub) {
+    case undefined:
+    case 'help':
+      return { kind: 'help', topic: 'vault' };
+    case 'list':
+    case 'ls': {
+      noExtra(args, 0, 'lowscramble vault list [--json]');
+      return { kind: 'vault.list' };
+    }
+    case 'add':
+    case 'create': {
+      const name = arg(args, 0, 'name', U.vaultAdd);
+      noExtra(args, 1, U.vaultAdd);
+      const mode = parseMode(o.mode) ?? 'sync';
+      return {
+        kind: 'vault.add',
+        name,
+        mode,
+        // ADR-0014: Scramble Cloud already encrypts everything end-to-end, so our own layer is
+        // opt-in here exactly as it is in the GUI. Without this flag the CLI could only ever
+        // create passphrase vaults, and a headless box could not make the default kind at all.
+        extraEncryption: o['encrypt-with-passphrase'] === true,
+        ...(o.remote !== undefined ? { scrambleRemotePath: o.remote } : {}),
+      };
+    }
+    case 'rm':
+    case 'remove':
+    case 'delete': {
+      const vaultId = arg(args, 0, 'vaultId', U.vaultRm);
+      noExtra(args, 1, U.vaultRm);
+      const deleteRemote = o['delete-remote'] === true;
+      if (deleteRemote && global.json) {
+        // The typed confirmation below is interactive by design; --json implies a script.
+        throw new UsageError(
+          '--delete-remote cannot be combined with --json',
+          'destroying the cloud ciphertext requires an interactive typed confirmation.',
+        );
+      }
+      return { kind: 'vault.rm', vaultId, deleteRemote };
+    }
+    case 'unlock': {
+      const vaultId = arg(args, 0, 'vaultId', U.vaultUnlock);
+      noExtra(args, 1, U.vaultUnlock);
+      return { kind: 'vault.unlock', vaultId };
+    }
+    case 'lock': {
+      const vaultId = arg(args, 0, 'vaultId', U.vaultLock);
+      noExtra(args, 1, U.vaultLock);
+      return { kind: 'vault.lock', vaultId };
+    }
+    default:
+      throw new UsageError(`unknown "vault" subcommand "${sub}"`, 'expected: list | add | rm | unlock | lock');
+  }
+}
+
+function planFolder(
+  rest: readonly string[],
+  o: RawOptions,
+  ctx: ParseContext,
+  remote: boolean,
+): CommandPlan {
+  const sub = rest[0];
+  const args = rest.slice(1);
+  switch (sub) {
+    case undefined:
+    case 'help':
+      return { kind: 'help', topic: 'folder' };
+    case 'add': {
+      const vaultId = arg(args, 0, 'vaultId', U.folderAdd);
+      const localPath = daemonPath(arg(args, 1, 'localPath', U.folderAdd), ctx, remote, U.folderAdd);
+      noExtra(args, 2, U.folderAdd);
+      const mode = parseMode(o.mode);
+      return {
+        kind: 'folder.add',
+        vaultId,
+        localPath,
+        ...(o.remote !== undefined ? { remoteSubpath: o.remote } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+      };
+    }
+    case 'list':
+    case 'ls': {
+      const vaultId = arg(args, 0, 'vaultId', U.folderList);
+      noExtra(args, 1, U.folderList);
+      return { kind: 'folder.list', vaultId };
+    }
+    case 'rm':
+    case 'remove': {
+      const vaultId = arg(args, 0, 'vaultId', U.folderRm);
+      const pairId = arg(args, 1, 'pairId', U.folderRm);
+      noExtra(args, 2, U.folderRm);
+      return { kind: 'folder.rm', vaultId, pairId };
+    }
+    case 'priority': {
+      const vaultId = arg(args, 0, 'vaultId', U.folderPriority);
+      const pairId = arg(args, 1, 'pairId', U.folderPriority);
+      const priority = arg(args, 2, 'first|normal|last', U.folderPriority);
+      noExtra(args, 3, U.folderPriority);
+      if (priority !== 'first' && priority !== 'normal' && priority !== 'last') {
+        throw new UsageError(
+          `priority must be "first", "normal" or "last", got "${priority}"`,
+          `usage: ${U.folderPriority}`,
+        );
+      }
+      return { kind: 'folder.priority', vaultId, pairId, priority };
+    }
+    default:
+      throw new UsageError(
+        `unknown "folder" subcommand "${sub ?? ''}"`,
+        'expected: add | list | rm | priority',
+      );
+  }
+}
+
+function planSync(rest: readonly string[], o: RawOptions): CommandPlan {
+  const sub = rest[0];
+  const args = rest.slice(1);
+  switch (sub) {
+    case undefined:
+    case 'help':
+      return { kind: 'help', topic: 'sync' };
+    case 'now': {
+      const vaultId = arg(args, 0, 'vaultId', U.syncNow);
+      noExtra(args, 2, U.syncNow);
+      const pairId = args[1];
+      return { kind: 'sync.now', vaultId, ...(pairId !== undefined ? { pairId } : {}) };
+    }
+    case 'cancel': {
+      const vaultId = arg(args, 0, 'vaultId', U.syncCancel);
+      noExtra(args, 2, U.syncCancel);
+      const pairId = args[1];
+      return { kind: 'sync.cancel', vaultId, ...(pairId !== undefined ? { pairId } : {}) };
+    }
+    case 'resync': {
+      const vaultId = arg(args, 0, 'vaultId', U.syncResync);
+      // Deliberately NOT optional: --resync rebuilds a baseline and is per-pair. Making it
+      // vault-wide by accident would silently re-baseline every pair (ADR-0005).
+      const pairId = arg(args, 1, 'pairId', U.syncResync);
+      noExtra(args, 2, U.syncResync);
+      return { kind: 'sync.resync', vaultId, pairId };
+    }
+    case 'decide': {
+      const vaultId = arg(args, 0, 'vaultId', U.syncDecide);
+      const pairId = arg(args, 1, 'pairId', U.syncDecide);
+      noExtra(args, 2, U.syncDecide);
+      if (o.choice === undefined) throw new UsageError('--choice is required', `usage: ${U.syncDecide}`);
+      // Shape-checked here; whether THIS pair may take it is the daemon's call, and a choice the
+      // daemon did not advertise comes back as `unsupported` rather than being obeyed.
+      if (!QUOTA_CHOICES.includes(o.choice as QuotaChoice)) {
+        throw new UsageError(
+          `--choice must be one of: ${QUOTA_CHOICES.join(', ')}, got "${o.choice}"`,
+          `usage: ${U.syncDecide}`,
+        );
+      }
+      return { kind: 'sync.decide', vaultId, pairId, choice: o.choice as QuotaChoice };
+    }
+    case 'unstage': {
+      const vaultId = arg(args, 0, 'vaultId', U.syncUnstage);
+      const pairId = arg(args, 1, 'pairId', U.syncUnstage);
+      noExtra(args, 2, U.syncUnstage);
+      return { kind: 'sync.unstage', vaultId, pairId };
+    }
+    default:
+      throw new UsageError(
+        `unknown "sync" subcommand "${sub ?? ''}"`,
+        'expected: now | cancel | resync | decide | unstage',
+      );
+  }
+}
+
+const QUOTA_CHOICES: readonly QuotaChoice[] = ['wait', 'today-only', 'daily', 'dismiss'];
+
+function planConflicts(rest: readonly string[], o: RawOptions): CommandPlan {
+  if (rest[0] === 'resolve') {
+    const args = rest.slice(1);
+    const vaultId = arg(args, 0, 'vaultId', U.conflictResolve);
+    const pairId = arg(args, 1, 'pairId', U.conflictResolve);
+    const path = arg(args, 2, 'path', U.conflictResolve);
+    noExtra(args, 3, U.conflictResolve);
+    if (o.keep === undefined) {
+      throw new UsageError('--keep is required', `usage: ${U.conflictResolve}`);
+    }
+    if (o.keep !== 'local' && o.keep !== 'remote') {
+      throw new UsageError(`--keep must be "local" or "remote", got "${o.keep}"`, `usage: ${U.conflictResolve}`);
+    }
+    return { kind: 'conflict.resolve', vaultId, pairId, path, keep: o.keep };
+  }
+  noExtra(rest, 1, U.conflicts);
+  const vaultId = rest[0];
+  return { kind: 'conflict.list', ...(vaultId !== undefined ? { vaultId } : {}) };
+}
+
+function planSettings(rest: readonly string[]): CommandPlan {
+  const sub = rest[0];
+  const args = rest.slice(1);
+  switch (sub) {
+    case undefined:
+    case 'help':
+      return { kind: 'help', topic: 'settings' };
+    case 'get':
+    case 'list': {
+      noExtra(args, 0, 'lowscramble settings get [--json]');
+      return { kind: 'settings.get' };
+    }
+    case 'set': {
+      const key = arg(args, 0, 'key', U.settingsSet);
+      const value = arg(args, 1, 'value', U.settingsSet);
+      noExtra(args, 2, U.settingsSet);
+      return { kind: 'settings.set', patch: parseSettingsPatch(key, value) };
+    }
+    default:
+      throw new UsageError(`unknown "settings" subcommand "${sub}"`, 'expected: get | set');
+  }
+}

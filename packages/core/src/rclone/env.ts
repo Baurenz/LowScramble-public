@@ -1,0 +1,187 @@
+/**
+ * Building `rclone rcd`'s environment: remote definitions injected purely as `RCLONE_CONFIG_*`
+ * variables, so the daemon runs with **no `rclone.conf` at all** and no secret ever touches disk
+ * (ADR-0002/0003, `SECURITY.md`).
+ *
+ * Everything in this file is a pure function of its inputs — the transport track builds on these
+ * directly, and they are unit-tested without spawning anything.
+ *
+ * ## Verified live against rclone v1.74.4 (2026-07-22)
+ *
+ * - `rclone rcd --config=` runs with **no config file**: `config/paths` reports `"config": ""`.
+ * - Remotes defined only through `RCLONE_CONFIG_<NAME>_*` are fully usable — `config/listremotes`
+ *   listed them and a `sync/copy` into an env-only `crypt` remote produced real ciphertext on
+ *   disk.
+ * - `config/listremotes` returns those names **lower-cased** (`RCLONE_CONFIG_VAULTX_*` →
+ *   `"vaultx"`), which is why {@link assertValidRemoteName} restricts names to lower-case.
+ *
+ * ## The password gotcha
+ *
+ * rclone treats an env-injected password as **already obscured**. These builders therefore take
+ * obscured values (produce them with {@link import('./obscure.js').obscure}) and refuse anything
+ * that clearly is not one.
+ */
+
+import type { CryptOptions } from '../vaults/types.js';
+import { assertObscured } from './obscure.js';
+
+/** A remote defined entirely by environment variables. `parameters` keys are rclone option names. */
+export interface RcloneRemoteDef {
+  /** rclone backend type, e.g. `webdav`, `crypt`. */
+  type: string;
+  /** rclone option names as they appear in `rclone.conf` (e.g. `filename_encryption`). */
+  parameters: Record<string, string>;
+}
+
+/**
+ * Remote names must survive a round trip through an environment-variable name, which cannot
+ * contain `-`, `.` or `:`, and through `config/listremotes`, which lower-cases them. Restricting
+ * to `[a-z0-9_]` (starting with a letter or digit) makes the mapping unambiguous in both
+ * directions — two remotes can never collide after normalisation.
+ */
+const REMOTE_NAME_RE = /^[a-z0-9][a-z0-9_]*$/;
+
+export function assertValidRemoteName(name: string): void {
+  if (!REMOTE_NAME_RE.test(name)) {
+    throw new Error(
+      `Invalid rclone remote name ${JSON.stringify(name)}: must match ${String(REMOTE_NAME_RE)} ` +
+        `(env-var-safe, and rclone lower-cases remote names defined via the environment).`,
+    );
+  }
+}
+
+/**
+ * Derive a legal remote name from a vault UUID. UUIDs contain `-`, which is illegal in an env var
+ * name, so it becomes `_`; the `v` prefix keeps the name from ever starting with a digit-only
+ * shape that could be confused with a path.
+ */
+export function remoteNameForVault(vaultId: string): string {
+  const name = `v_${vaultId.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+  assertValidRemoteName(name);
+  return name;
+}
+
+/**
+ * `RCLONE_CONFIG_<REMOTE>_<OPTION>` — both parts upper-cased, `-` normalised to `_` (rclone's own
+ * convention for env-defined remotes).
+ */
+export function rcloneEnvKey(remote: string, option: string): string {
+  assertValidRemoteName(remote);
+  const opt = option.trim().replace(/-/g, '_');
+  if (!/^[A-Za-z0-9_]+$/.test(opt)) {
+    throw new Error(`Invalid rclone option name ${JSON.stringify(option)}`);
+  }
+  return `RCLONE_CONFIG_${remote.toUpperCase()}_${opt.toUpperCase()}`;
+}
+
+/**
+ * Flatten a set of remote definitions into the env map handed to `rclone rcd`.
+ *
+ * The returned object is a plain `Record<string, string>` whose values include obscured vault
+ * passwords — never log it, never spread it into an error message.
+ */
+export function buildRemoteEnv(remotes: Record<string, RcloneRemoteDef>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [name, def] of Object.entries(remotes)) {
+    assertValidRemoteName(name);
+    env[rcloneEnvKey(name, 'type')] = def.type;
+    for (const [option, value] of Object.entries(def.parameters)) {
+      env[rcloneEnvKey(name, option)] = value;
+    }
+  }
+  return env;
+}
+
+export interface WebdavRemoteInput {
+  /** Bridge URL, e.g. `http://127.0.0.1:1900/`. */
+  url: string;
+  user: string;
+  /** **Obscured** password — see the module docs. */
+  obscuredPass: string;
+  /** rclone's `vendor` hint. `other` is correct for the scramble-cli bridge. */
+  vendor?: string;
+}
+
+/** The base remote: the local `scramble-cli webdav` bridge. */
+export function webdavRemote(input: WebdavRemoteInput): RcloneRemoteDef {
+  assertObscured(input.obscuredPass, 'webdav bridge password');
+  return {
+    type: 'webdav',
+    parameters: {
+      url: input.url,
+      vendor: input.vendor ?? 'other',
+      user: input.user,
+      pass: input.obscuredPass,
+    },
+  };
+}
+
+export interface CryptRemoteInput {
+  /**
+   * The remote this vault's crypt layer sits on top of, including the path *inside* it —
+   * e.g. `base:/vaults/photos` (matches `Vault.scrambleRemotePath`).
+   */
+  remote: string;
+  /** **Obscured** vault passphrase. */
+  obscuredPassword: string;
+  /** **Obscured** salt/password2. Omit for a salt-less vault. */
+  obscuredPassword2?: string;
+  crypt: CryptOptions;
+}
+
+/** One unlocked vault's client-side encryption layer (ADR-0002). */
+export function cryptRemote(input: CryptRemoteInput): RcloneRemoteDef {
+  assertObscured(input.obscuredPassword, 'vault crypt password');
+  if (input.obscuredPassword2 !== undefined) {
+    assertObscured(input.obscuredPassword2, 'vault crypt password2');
+  }
+  return {
+    type: 'crypt',
+    parameters: {
+      remote: input.remote,
+      password: input.obscuredPassword,
+      ...(input.obscuredPassword2 !== undefined ? { password2: input.obscuredPassword2 } : {}),
+      filename_encryption: input.crypt.filenameEncryption,
+      directory_name_encryption: String(input.crypt.directoryNameEncryption),
+    },
+  };
+}
+
+/**
+ * A vault that adds **no** client-side encryption layer of its own: just a name pointing at a path
+ * inside the base remote, so rclone talks plain WebDAV to the bridge and Scramble Cloud's own E2E
+ * encryption is the only (and entirely sufficient) protection — ADR-0014.
+ *
+ * `alias` is used rather than addressing `scramble:<path>` directly so that every vault, encrypted
+ * or not, is still reachable as `<remoteName>:<subpath>`. That keeps the sync engine, `args.ts`,
+ * `ConflictStore` and the whole job pipeline written against exactly one shape of remote.
+ */
+export function aliasRemote(remote: string): RcloneRemoteDef {
+  return { type: 'alias', parameters: { remote } };
+}
+
+/**
+ * Compose the complete child environment for `rclone rcd`.
+ *
+ * **Every inherited `RCLONE_*` variable is dropped.** An ambient `RCLONE_CONFIG`,
+ * `RCLONE_CONFIG_PASS` or a stray `RCLONE_CONFIG_<SOMETHING>_*` from the user's shell would
+ * otherwise silently redefine a remote or re-enable a config file underneath us — the daemon must
+ * be the sole author of rclone's view of the world.
+ *
+ * @param remoteEnv output of {@link buildRemoteEnv}
+ * @param extra additional non-secret variables (e.g. `RCLONE_RC_USER`)
+ * @param base environment to inherit from; defaults to `process.env`
+ */
+export function buildRcloneEnv(
+  remoteEnv: Record<string, string>,
+  extra: Record<string, string> = {},
+  base: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (value === undefined) continue;
+    if (key.toUpperCase().startsWith('RCLONE_')) continue;
+    env[key] = value;
+  }
+  return { ...env, ...remoteEnv, ...extra };
+}

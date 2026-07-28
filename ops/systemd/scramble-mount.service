@@ -1,0 +1,26 @@
+[Unit]
+Description=rclone mount of Scramble Cloud at /home/lowry/scramble
+After=scramble-webdav.service
+Requires=scramble-webdav.service
+
+[Service]
+Type=notify
+User=lowry
+Group=lowry
+Environment=HOME=/home/lowry
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:1901/ && exit 0; sleep 2; done; exit 1'
+ExecStart=/usr/bin/rclone mount scrambleshare: /home/lowry/scramble \
+  --allow-other \
+  --vfs-cache-mode full \
+  --vfs-cache-max-size 20G \
+  --vfs-cache-max-age 168h \
+  --dir-cache-time 30s \
+  --poll-interval 0 \
+  --umask 022 \
+  --log-level INFO --log-file /home/lowry/.scramble-cli/rclone-mount.log
+ExecStop=/bin/fusermount3 -uz /home/lowry/scramble
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

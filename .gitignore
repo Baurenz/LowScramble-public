@@ -1,0 +1,54 @@
+# ─────────────────────────────────────────────────────────────
+# SECRETS — NEVER COMMIT. (Hard rule; see SECURITY.md)
+# ─────────────────────────────────────────────────────────────
+MasterKey*
+*.scramble
+*.key
+*.pem
+*.p12
+/secrets/
+.secrets/
+keystore.enc
+**/keystore.enc
+webdav-password*
+rclone.conf
+*rclone.conf
+.env
+.env.*
+!.env.example
+
+# ── Node / TypeScript build ──
+node_modules/
+dist/
+build/
+out/
+coverage/
+*.tsbuildinfo
+.turbo/
+.cache/
+
+# ── Electron packaging output ──
+apps/desktop/release/
+apps/desktop/out/
+apps/desktop/dist-electron/
+# ...but `apps/desktop/build/` is electron-builder's `buildResources` (icons), NOT build output —
+# re-include it, since the generic `build/` rule above would otherwise swallow the icon set.
+!apps/desktop/build/
+
+# ── Logs / runtime ──
+*.log
+/logs/
+/run/
+*.pid
+*.sock
+
+# ── OS / editor cruft ──
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Patched vendor bridge bundle — device-local, never committed (SECURITY.md rule 7, ADR-0011)
+scramble-cli*.js
+scramble-cli*.fast.js

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json.schemastore.org/tsconfig",
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // Main + preload run in Node/Electron. NodeNext everywhere, so relative imports keep the
+    // explicit `.js` extension the rest of the monorepo uses.
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
+    "noEmit": true
+  },
+  "include": ["electron/**/*.ts", "electron.vite.config.ts", "scripts/**/*.mjs"]
+}

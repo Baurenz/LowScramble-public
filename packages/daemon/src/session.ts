@@ -1,0 +1,573 @@
+/**
+ * The Scramble Cloud session — `login` / `login.verify` / `logout` / "are we logged in".
+ *
+ * ## What `scramble-cli` actually does (verified against 0.0.13 on esprimo, 2026-07-22)
+ *
+ * `scramble-cli login` has **no password flag and no password environment variable**. It prints
+ * `Password: ` and reads the answer, then — when the account has it enabled — prints `2FA Code: `
+ * and reads a second one. On a TTY it reads with `setRawMode`; **without** a TTY it falls back to
+ * `readline.createInterface({ input: process.stdin })` and takes one line per prompt. That
+ * fallback is what makes a headless daemon able to log in at all: the password travels down the
+ * child's **stdin pipe** — never argv (`/proc/<pid>/cmdline` is world-readable), never a file.
+ *
+ * The 2FA prompt is why this class holds a child process across two control requests: the CLI
+ * cannot be told a code it has not asked for yet, so `login` leaves the child alive at the `2FA
+ * Code:` prompt, answers `{ needsVerification: true }`, and `login.verify` writes the code into
+ * the same stdin. A pending login is killed after {@link ScrambleSessionOptions.loginTimeoutMs}
+ * so a client that walks away cannot leave a process parked on a prompt forever.
+ *
+ * Nothing here ever logs the password, and the child's captured output is scrubbed of it before
+ * any of it reaches an error message — a CLI that echoed its own input would otherwise leak the
+ * password into the daemon log.
+ */
+
+import { spawn, type ChildProcess } from 'node:child_process';
+import { ControlError } from './errors.js';
+import { nullLogger, type LoggerLike } from './logging.js';
+
+export interface SessionInfo {
+  loggedIn: boolean;
+  email?: string;
+  user?: string;
+}
+
+export interface AccountInfo {
+  email: string;
+  plan?: string;
+  usedBytes?: number;
+  quotaBytes?: number;
+  /**
+   * The account's daily upload quota **as the server reports it** — every device, plus Scramble's
+   * own apps. This is the figure `UploadLedger` was only ever approximating from what this daemon
+   * happened to move.
+   */
+  upload?: { capBytes?: number; usedBytes?: number; remainingBytes?: number; resetAt?: number };
+}
+
+/** Injectable so tests never spawn anything. */
+export type SessionSpawn = (binary: string, args: readonly string[], env: NodeJS.ProcessEnv) => ChildProcess;
+
+export interface ScrambleSessionOptions {
+  binary?: string;
+  /**
+   * Fixed leading args prepended before every operation (`login`/`status`/…). Empty on POSIX; on
+   * Windows the caller sets `binary` to the Node/Electron executable and this to the
+   * `scramble-cli.js` entry, bypassing the unspawnable `.cmd` shim. See `resolveScrambleCliLauncher`.
+   */
+  prefixArgs?: readonly string[];
+  /**
+   * Isolate the `scramble-cli` client state to this home dir (overrides `HOME` **and**
+   * `USERPROFILE` in every child). Must match the bridge's `stateHome`, so a `login` here writes the
+   * session the bridge then reads. See `BridgeSupervisorOptions.stateHome` / ADR-0011.
+   */
+  stateHome?: string;
+  logger?: LoggerLike;
+  /** Timeout for a one-shot command (`status`, `info`, `logout`). Default 30 s. */
+  commandTimeoutMs?: number;
+  /** How long a login may sit at the 2FA prompt before the child is killed. Default 3 min. */
+  loginTimeoutMs?: number;
+  /** Session-status cache lifetime. Default 15 s. */
+  statusTtlMs?: number;
+  /** Account/quota cache lifetime — `info` is a network round trip. Default 5 min. */
+  accountTtlMs?: number;
+  env?: NodeJS.ProcessEnv;
+  spawnImpl?: SessionSpawn;
+  now?: () => number;
+}
+
+interface PendingLogin {
+  child: ChildProcess;
+  password: string;
+  output: string;
+  awaitingCode: boolean;
+  finished: boolean;
+  timer: NodeJS.Timeout | undefined;
+}
+
+const MAX_CAPTURED_CHARS = 8_192;
+
+const defaultSpawn: SessionSpawn = (binary, args, env) =>
+  spawn(binary, [...args], { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+
+export class ScrambleSession {
+  readonly #binary: string;
+  readonly #prefixArgs: readonly string[];
+  readonly #stateHome: string | undefined;
+  readonly #log: LoggerLike;
+  readonly #commandTimeoutMs: number;
+  readonly #loginTimeoutMs: number;
+  readonly #statusTtlMs: number;
+  readonly #accountTtlMs: number;
+  readonly #env: NodeJS.ProcessEnv;
+  readonly #spawn: SessionSpawn;
+  readonly #now: () => number;
+
+  #pending: PendingLogin | undefined;
+  #status: { value: SessionInfo; at: number } | undefined;
+  #account: { value: AccountInfo | undefined; at: number } | undefined;
+  #accountInFlight = false;
+
+  constructor(options: ScrambleSessionOptions = {}) {
+    this.#binary = options.binary ?? 'scramble-cli';
+    this.#prefixArgs = [...(options.prefixArgs ?? [])];
+    this.#stateHome = options.stateHome;
+    this.#log = options.logger ?? nullLogger;
+    this.#commandTimeoutMs = options.commandTimeoutMs ?? 30_000;
+    this.#loginTimeoutMs = options.loginTimeoutMs ?? 180_000;
+    this.#statusTtlMs = options.statusTtlMs ?? 15_000;
+    this.#accountTtlMs = options.accountTtlMs ?? 300_000;
+    this.#env = options.env ?? process.env;
+    this.#spawn = options.spawnImpl ?? defaultSpawn;
+    this.#now = options.now ?? ((): number => Date.now());
+  }
+
+  /** Cached session status; pass `force` to bypass the cache. */
+  async status(force = false): Promise<SessionInfo> {
+    const cached = this.#status;
+    if (!force && cached !== undefined && this.#now() - cached.at < this.#statusTtlMs) {
+      return cached.value;
+    }
+    let value: SessionInfo;
+    try {
+      const result = await this.#run(['status']);
+      value = parseSessionStatus(`${result.stdout}\n${result.stderr}`);
+    } catch (err) {
+      this.#log.warn('could not read the Scramble session status', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      value = { loggedIn: false };
+    }
+    this.#status = { value, at: this.#now() };
+    return value;
+  }
+
+  /**
+   * Last known account/quota snapshot, refreshed in the background when stale.
+   *
+   * Deliberately non-blocking: `info` is a network call to Scramble, and `status` (the control op)
+   * must stay fast enough to poll.
+   */
+  account(): AccountInfo | undefined {
+    const cached = this.#account;
+    if (cached === undefined || this.#now() - cached.at >= this.#accountTtlMs) {
+      void this.refreshAccount();
+    }
+    return cached?.value;
+  }
+
+  /** Force an account/quota refresh. Never throws. */
+  async refreshAccount(): Promise<AccountInfo | undefined> {
+    if (this.#accountInFlight) return this.#account?.value;
+    this.#accountInFlight = true;
+    try {
+      const session = await this.status();
+      if (!session.loggedIn || session.email === undefined) {
+        this.#account = { value: undefined, at: this.#now() };
+        return undefined;
+      }
+      const result = await this.#run(['info']);
+      const usage = parseDriveUsage(result.stdout);
+      // Same one `info` call already being made — the daily quota block sits right below the drive
+      // usage block, so the authoritative number costs nothing extra.
+      const upload = parseUploadQuota(result.stdout, this.#now());
+      const value: AccountInfo = {
+        email: session.email,
+        ...(usage.usedBytes !== undefined ? { usedBytes: usage.usedBytes } : {}),
+        ...(usage.quotaBytes !== undefined ? { quotaBytes: usage.quotaBytes } : {}),
+        ...(Object.keys(upload).length > 0 ? { upload } : {}),
+      };
+      this.#account = { value, at: this.#now() };
+      return value;
+    } catch (err) {
+      this.#log.debug('account refresh failed', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      this.#account = { value: this.#account?.value, at: this.#now() };
+      return this.#account.value;
+    } finally {
+      this.#accountInFlight = false;
+    }
+  }
+
+  /**
+   * Start a login. The password goes down the child's stdin and nowhere else.
+   *
+   * @returns `{ needsVerification: true }` when the CLI is now sitting at the `2FA Code:` prompt —
+   * the child stays alive until {@link verify} answers it (or the timeout kills it).
+   */
+  async login(email: string, password: string): Promise<{ needsVerification: boolean }> {
+    this.#killPending('replaced by a new login attempt');
+    this.#status = undefined;
+    this.#account = undefined;
+
+    let child: ChildProcess;
+    try {
+      child = this.#spawn(this.#binary, [...this.#prefixArgs, 'login', '-u', email], this.#childEnv());
+    } catch (err) {
+      throw new ControlError(
+        'internal',
+        `could not start ${this.#binary}: ${err instanceof Error ? err.message : 'spawn failed'}`,
+      );
+    }
+
+    const pending: PendingLogin = {
+      child,
+      password,
+      output: '',
+      awaitingCode: false,
+      finished: false,
+      timer: undefined,
+    };
+    this.#pending = pending;
+
+    return new Promise<{ needsVerification: boolean }>((resolve, reject) => {
+      let settled = false;
+      const settle = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        fn();
+      };
+
+      const onChunk = (chunk: string): void => {
+        pending.output = `${pending.output}${chunk}`.slice(-MAX_CAPTURED_CHARS);
+        if (/2fa\s*code/i.test(chunk)) {
+          pending.awaitingCode = true;
+          pending.timer = setTimeout(() => {
+            this.#killPending('no verification code arrived in time');
+          }, this.#loginTimeoutMs);
+          pending.timer.unref?.();
+          settle(() => resolve({ needsVerification: true }));
+        } else if (/login successful/i.test(chunk)) {
+          settle(() => resolve({ needsVerification: false }));
+        }
+      };
+
+      child.stdout?.setEncoding('utf8');
+      child.stderr?.setEncoding('utf8');
+      child.stdout?.on('data', (c: string) => onChunk(c));
+      child.stderr?.on('data', (c: string) => onChunk(c));
+
+      child.on('error', (err) => {
+        pending.finished = true;
+        this.#pending = undefined;
+        settle(() => reject(new ControlError('internal', `could not run ${this.#binary}: ${err.message}`)));
+      });
+
+      child.on('close', (code) => {
+        pending.finished = true;
+        if (pending.timer !== undefined) clearTimeout(pending.timer);
+        this.#pending = undefined;
+        this.#status = undefined;
+        if (code === 0) {
+          settle(() => resolve({ needsVerification: false }));
+          return;
+        }
+        settle(() => reject(this.#loginFailure(pending)));
+      });
+
+      // Written immediately: the child's readline has not created its interface yet, but the pipe
+      // buffers the line until it does (verified — the non-TTY path reads one line per prompt).
+      try {
+        child.stdin?.write(`${password}\n`);
+      } catch (err) {
+        settle(() =>
+          reject(
+            new ControlError(
+              'internal',
+              `could not send the password to ${this.#binary}: ${err instanceof Error ? err.message : 'write failed'}`,
+            ),
+          ),
+        );
+      }
+    });
+  }
+
+  /** Answer the pending `2FA Code:` prompt. */
+  async verify(code: string): Promise<void> {
+    const pending = this.#pending;
+    if (pending === undefined || pending.finished) {
+      throw new ControlError('bad_request', 'no login is waiting for a verification code');
+    }
+    if (!pending.awaitingCode) {
+      throw new ControlError('bad_request', 'the pending login is not asking for a verification code');
+    }
+    if (pending.timer !== undefined) clearTimeout(pending.timer);
+
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const settle = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        fn();
+      };
+
+      const timer = setTimeout(() => {
+        this.#killPending('verification timed out');
+        settle(() => reject(new ControlError('internal', 'the login did not finish in time')));
+      }, this.#commandTimeoutMs);
+      timer.unref?.();
+
+      // A rejected code makes `scramble-cli` re-print the same `2FA Code:` prompt and keep
+      // reading, rather than exiting non-zero — it never emits `close` for a wrong code. Without
+      // this listener that reprompt would sit silently until the timeout above fires and mislabels
+      // "wrong code" as an opaque internal error instead of telling the user to try again.
+      const onReprompt = (chunk: string): void => {
+        if (/2fa\s*code/i.test(chunk)) {
+          clearTimeout(timer);
+          this.#killPending('verification code rejected');
+          settle(() => reject(new ControlError('unauthorized', 'Scramble rejected that verification code — try again')));
+        }
+      };
+      pending.child.stdout?.on('data', onReprompt);
+      pending.child.stderr?.on('data', onReprompt);
+
+      pending.child.on('close', (exitCode) => {
+        clearTimeout(timer);
+        pending.finished = true;
+        this.#pending = undefined;
+        this.#status = undefined;
+        if (exitCode === 0) settle(() => resolve());
+        else settle(() => reject(this.#loginFailure(pending)));
+      });
+
+      try {
+        pending.child.stdin?.write(`${code}\n`);
+      } catch (err) {
+        clearTimeout(timer);
+        settle(() =>
+          reject(
+            new ControlError(
+              'internal',
+              `could not send the verification code: ${err instanceof Error ? err.message : 'write failed'}`,
+            ),
+          ),
+        );
+      }
+    });
+  }
+
+  async logout(): Promise<void> {
+    this.#killPending('logged out');
+    const result = await this.#run(['logout']);
+    this.#status = undefined;
+    this.#account = undefined;
+    if (result.code !== 0) {
+      throw new ControlError('internal', firstMeaningfulLine(`${result.stderr}\n${result.stdout}`) ?? 'logout failed');
+    }
+  }
+
+  /** Kill any pending login — daemon shutdown. */
+  dispose(): void {
+    this.#killPending('daemon shutting down');
+  }
+
+  // ── internals ──────────────────────────────────────────────────────────────
+
+  #loginFailure(pending: PendingLogin): ControlError {
+    // The captured output is scrubbed of the password before it can reach a message or a log.
+    const safe = pending.output.split(pending.password).join('[redacted]');
+    const line = firstMeaningfulLine(safe);
+    return new ControlError('unauthorized', line ?? 'Scramble rejected the login');
+  }
+
+  #killPending(reason: string): void {
+    const pending = this.#pending;
+    this.#pending = undefined;
+    if (pending === undefined || pending.finished) return;
+    pending.finished = true;
+    if (pending.timer !== undefined) clearTimeout(pending.timer);
+    this.#log.info('cancelling a pending Scramble login', { reason });
+    try {
+      pending.child.kill('SIGTERM');
+    } catch {
+      /* already gone */
+    }
+  }
+
+  /**
+   * The child's environment. `SCRAMBLE_WEBDAV_PASSWORD` is stripped: the bridge's password has no
+   * business in a `login`/`status` process, and an inherited one from the operator's shell would
+   * silently outrank the SecretStore for anything that reads it.
+   */
+  #childEnv(): NodeJS.ProcessEnv {
+    const env: NodeJS.ProcessEnv = {};
+    for (const [key, value] of Object.entries(this.#env)) {
+      if (value === undefined || key === 'SCRAMBLE_WEBDAV_PASSWORD') continue;
+      // When isolating, drop any inherited HOME/USERPROFILE so only the override below remains.
+      if (this.#stateHome !== undefined && (key === 'HOME' || key === 'USERPROFILE')) continue;
+      env[key] = value;
+    }
+    if (this.#stateHome !== undefined) {
+      // Both, deliberately: os.homedir() follows USERPROFILE on Windows and HOME on POSIX, so a
+      // `login`/`status` here targets the same `<stateHome>/.scramble-cli` the bridge uses.
+      env['HOME'] = this.#stateHome;
+      env['USERPROFILE'] = this.#stateHome;
+    }
+    return env;
+  }
+
+  async #run(args: readonly string[]): Promise<{ code: number | null; stdout: string; stderr: string }> {
+    return new Promise((resolve, reject) => {
+      let child: ChildProcess;
+      try {
+        child = this.#spawn(this.#binary, [...this.#prefixArgs, ...args], this.#childEnv());
+      } catch (err) {
+        reject(new ControlError('internal', `could not start ${this.#binary}: ${describe(err)}`));
+        return;
+      }
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          /* already gone */
+        }
+        reject(new ControlError('internal', `${this.#binary} ${args[0] ?? ''} timed out`));
+      }, this.#commandTimeoutMs);
+      timer.unref?.();
+
+      child.stdout?.setEncoding('utf8');
+      child.stderr?.setEncoding('utf8');
+      child.stdout?.on('data', (c: string) => {
+        stdout = `${stdout}${c}`.slice(-MAX_CAPTURED_CHARS);
+      });
+      child.stderr?.on('data', (c: string) => {
+        stderr = `${stderr}${c}`.slice(-MAX_CAPTURED_CHARS);
+      });
+      child.stdin?.end();
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        reject(new ControlError('internal', `could not run ${this.#binary}: ${err.message}`));
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        resolve({ code, stdout, stderr });
+      });
+    });
+  }
+}
+
+function describe(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** First line that is not blank and not a spinner/decoration — used for error messages. */
+export function firstMeaningfulLine(text: string): string | undefined {
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim().replace(/^[-─=*•]+$/, '');
+    if (line.length === 0) continue;
+    return line.length > 200 ? `${line.slice(0, 200)}…` : line;
+  }
+  return undefined;
+}
+
+/**
+ * Parse `scramble-cli status`.
+ *
+ * ```
+ * Logged in:
+ *   User: lowry
+ *   Email: someone@example.org
+ *   User ID: 4861
+ *   Session Key: present
+ * ```
+ */
+export function parseSessionStatus(text: string): SessionInfo {
+  if (/not logged in/i.test(text)) return { loggedIn: false };
+  if (!/logged in/i.test(text)) return { loggedIn: false };
+  const user = /^\s*User:\s*(.+)$/mi.exec(text)?.[1]?.trim();
+  const email = /^\s*Email:\s*(.+)$/mi.exec(text)?.[1]?.trim();
+  return {
+    loggedIn: true,
+    ...(user !== undefined && user.length > 0 ? { user } : {}),
+    ...(email !== undefined && email.length > 0 ? { email } : {}),
+  };
+}
+
+const UNIT_BYTES: Record<string, number> = {
+  B: 1,
+  KB: 1_000,
+  MB: 1_000_000,
+  GB: 1_000_000_000,
+  TB: 1_000_000_000_000,
+  PB: 1_000_000_000_000_000,
+};
+
+/**
+ * Parse the `Drive Usage` block of `scramble-cli info`.
+ *
+ * Units are **decimal** (verified: 25.80 GB used + 19.97 TB available on a 20 TB plan — only
+ * 10^12 makes those two numbers add up), and the quota is `used + available` because the CLI
+ * reports no total of its own.
+ */
+export function parseDriveUsage(text: string): { usedBytes?: number; quotaBytes?: number } {
+  const used = parseSize(/^\s*Used:\s*([\d.,]+)\s*([KMGTP]?B)\s*$/mi.exec(text));
+  const available = parseSize(/^\s*Available:\s*([\d.,]+)\s*([KMGTP]?B)\s*$/mi.exec(text));
+  return {
+    ...(used !== undefined ? { usedBytes: used } : {}),
+    ...(used !== undefined && available !== undefined ? { quotaBytes: used + available } : {}),
+  };
+}
+
+/**
+ * Parse the `Daily Upload Quota` block of `scramble-cli info` — **the account-wide truth**.
+ *
+ * Verified live 2026-07-27:
+ *
+ * ```
+ * Daily Upload Quota:
+ * ────────────────────────────────────────
+ *   Remaining: 70 GB of 70 GB
+ *   Uploaded:  0 B
+ *   Reset in:  12:28
+ * ```
+ *
+ * This is what `UploadLedger` was only ever *approximating*. The ledger counts what this daemon
+ * moved; the server counts what the **account** moved, across every device and Scramble's own
+ * apps. Wherever both exist the server wins, and the ledger's job shrinks to two things it is
+ * still uniquely good at: attributing usage to *this* device, and covering the window where the
+ * server figure is stale or unreachable.
+ *
+ * `Reset in` is an interval (`HH:MM`), not a timestamp — it is resolved against the caller's clock.
+ */
+export function parseUploadQuota(
+  text: string,
+  now: number = Date.now(),
+): { capBytes?: number; usedBytes?: number; remainingBytes?: number; resetAt?: number } {
+  // "Remaining: 70 GB of 70 GB" — the second figure is the cap.
+  const remaining = /^\s*Remaining:\s*([\d.,]+)\s*([KMGTP]?B)\s+of\s+([\d.,]+)\s*([KMGTP]?B)\s*$/mi.exec(text);
+  const remainingBytes = parseSize(remaining);
+  const capBytes =
+    remaining?.[3] !== undefined && remaining[4] !== undefined
+      ? parseSize([remaining[0], remaining[3], remaining[4]] as unknown as RegExpExecArray)
+      : undefined;
+  const usedBytes = parseSize(/^\s*Uploaded:\s*([\d.,]+)\s*([KMGTP]?B)\s*$/mi.exec(text));
+
+  const reset = /^\s*Reset in:\s*(\d+):(\d{2})\s*$/mi.exec(text);
+  let resetAt: number | undefined;
+  if (reset?.[1] !== undefined && reset[2] !== undefined) {
+    const hours = Number(reset[1]);
+    const minutes = Number(reset[2]);
+    if (Number.isFinite(hours) && Number.isFinite(minutes)) {
+      resetAt = now + (hours * 60 + minutes) * 60_000;
+    }
+  }
+
+  return {
+    ...(capBytes !== undefined ? { capBytes } : {}),
+    ...(usedBytes !== undefined ? { usedBytes } : {}),
+    ...(remainingBytes !== undefined ? { remainingBytes } : {}),
+    ...(resetAt !== undefined ? { resetAt } : {}),
+  };
+}
+
+function parseSize(match: RegExpExecArray | null): number | undefined {
+  const rawValue = match?.[1];
+  const rawUnit = match?.[2];
+  if (rawValue === undefined || rawUnit === undefined) return undefined;
+  const value = Number(rawValue.replace(/,/g, ''));
+  const unit = UNIT_BYTES[rawUnit.toUpperCase()];
+  if (!Number.isFinite(value) || unit === undefined) return undefined;
+  return Math.round(value * unit);
+}

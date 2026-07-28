@@ -1,0 +1,95 @@
+# LowScramble headless sync daemon — systemd USER service.
+#
+# Install and operate: see README.md next to this file.
+#
+# Everything below is chosen for a *user* unit specifically. Two facts, verified on esprimo
+# (systemd 259, Ubuntu, 2026-07-22), shaped it:
+#
+#  * **Seccomp-based hardening works.** `RestrictAddressFamilies=AF_UNIX` in a `systemd-run --user`
+#    unit really did make `socket(AF_INET)` fail with EAFNOSUPPORT.
+#  * **Mount-namespace hardening does NOT.** `PrivateTmp=yes`, `ProtectProc=invisible` and
+#    `ProtectSystem=` were accepted without error and had *no effect* — the unit saw the host's
+#    /tmp (327 entries) and every other process in /proc. This user manager cannot set up the
+#    namespace, and systemd does not fail the unit over it. Listing them anyway would be security
+#    theatre, so they are deliberately absent and explained at the bottom instead.
+#
+# The real isolation boundary for this daemon is the unprivileged user account it runs as.
+
+[Unit]
+Description=LowScramble headless sync daemon (Scramble Cloud E2E sync)
+Documentation=https://github.com/Baurenz/LowScramble
+# Deliberately NO After=network-online.target: that is a *system* target and a user manager cannot
+# order against it. The daemon is built to start without a network — the bridge supervisor and the
+# scheduler both retry — so ordering here would buy nothing.
+
+[Service]
+Type=simple
+
+# The launcher resolves node (nvm-managed installs are invisible to a user manager's PATH) and
+# puts its bin directory on PATH so `scramble-cli`, installed as a global of that same node, is
+# found too. Adjust this one path if the repo lives somewhere other than ~/git/LowScramble.
+ExecStart=%h/git/LowScramble/packages/daemon/systemd/launch.sh
+WorkingDirectory=%h/git/LowScramble
+
+Environment=NODE_ENV=production
+Environment=SCRAMBLESYNC_SECRET_BACKEND=encrypted-file
+Environment=SCRAMBLESYNC_LOG_LEVEL=info
+# Uncomment to pin a specific node, or when the launcher's search order picks the wrong one:
+#Environment=SCRAMBLESYNC_NODE=%h/.nvm/versions/node/v24.18.0/bin/node
+
+# The keystore passphrase arrives in $CREDENTIALS_DIRECTORY/keystore-pass — a 0400 file on a
+# non-swappable ramfs that only this service can read, decrypted by systemd from the host/TPM key.
+# It never exists on disk in plaintext. `resolveKeystorePassphrase()` reads exactly that path.
+LoadCredentialEncrypted=keystore-pass:%h/.config/scramblesync/keystore.cred
+# ADR-0007 (a GUI on another tailnet device) also needs a bearer token. Same mechanism — the token
+# must never be an ExecStart argument, because argv is world-readable via /proc/<pid>/cmdline.
+#LoadCredentialEncrypted=control-token:%h/.config/scramblesync/control-token.cred
+#ExecStart=%h/git/LowScramble/packages/daemon/systemd/launch.sh --tailscale
+
+Restart=on-failure
+RestartSec=5
+# Five failures inside a minute means the problem is not transient (missing keystore passphrase, a
+# socket that cannot be bound); stop hammering and leave the unit failed where the operator sees it.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+# SIGTERM triggers the ordered shutdown in index.ts (scheduler → control server → in-flight jobs →
+# rclone → bridge → flush). That path allows itself 20 s, so systemd must allow more — otherwise a
+# slow rclone exit becomes a SIGKILL and an orphaned child holding vault keys in memory.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=45
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=scramblesync
+
+# ── hardening (only what actually applies to a user unit) ────────────────────────────────────
+# Everything the daemon writes is already 0600/0700; this makes anything a *child* writes match.
+UMask=0077
+NoNewPrivileges=true
+# Seccomp — verified effective in a user unit on this host.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+# AF_NETLINK is NOT optional: Go's resolver (rclone) and glibc's getifaddrs() enumerate interfaces
+# over netlink, so dropping it breaks name resolution in a way that looks like a network outage.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+# ── deliberately NOT set, with reasons ───────────────────────────────────────────────────────
+# ProtectHome=read-only   — flatly wrong here: the whole job is reading AND WRITING the user's
+#                           synced folders. `read-only` would make every sync fail on write.
+# ProtectSystem=strict    — would make the config root read-only too, and it is a no-op in this
+#                           user manager anyway (see the header).
+# PrivateTmp=yes          — no-op here (verified), and a footgun: with no $XDG_RUNTIME_DIR the
+#                           control socket falls back to the temp dir, and a private /tmp would
+#                           hide it from every client.
+# PrivateDevices=yes      — no-op here, and Phase-2 imaging (partclone/dd) needs raw block devices.
+# MemoryDenyWriteExecute  — would break V8's JIT: the daemon would not start at all.
+
+[Install]
+WantedBy=default.target

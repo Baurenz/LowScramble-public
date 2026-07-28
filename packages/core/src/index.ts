@@ -1,0 +1,31 @@
+/**
+ * @lowscramble/core — the shared engine.
+ *
+ * Consumed by @lowscramble/daemon (headless), @lowscramble/cli, and (in-process on desktop)
+ * the Electron app. Contains no UI and no transport-specific server code.
+ */
+
+// Domain model
+export * from './vaults/types.js';
+export * from './settings/types.js';
+
+// Settings persistence + the vault/folder-pair model
+export * from './settings/paths.js';
+export * from './settings/atomicWrite.js';
+export * from './settings/guards.js';
+export * from './settings/migrations.js';
+export * from './settings/SettingsStore.js';
+export * from './vaults/validation.js';
+export * from './vaults/VaultManager.js';
+
+// Capabilities (interfaces now; implementations land in Phase 1/2)
+export * from './secrets/SecretStore.js';
+export * from './secrets/EncryptedFileStore.js';
+export * from './secrets/OsKeychainStore.js';
+export * from './secrets/factory.js';
+export * as transport from './transport/index.js';
+export * as sync from './sync/index.js';
+export * as process from './process/index.js';
+export * as rclone from './rclone/index.js';
+export * as imaging from './imaging/index.js';
+export * as diag from './diag/index.js';

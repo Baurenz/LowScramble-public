@@ -1,0 +1,17 @@
+{
+  "name": "@lowscramble/daemon",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "tsc -b && node --test \"dist/**/*.test.js\"",
+    "start": "node ./dist/index.js"
+  },
+  "dependencies": {
+    "@lowscramble/core": "*",
+    "@lowscramble/ipc": "*"
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "name": "lowscramble",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Cross-platform, end-to-end-encrypted sync & backup client for Scramble Cloud. Orchestrates rclone + scramble-cli; per-vault client-side keys; headless-first with an Electron desktop shell.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "daemon": "npm run start --workspace @lowscramble/daemon",
+    "cli": "npm run start --workspace @lowscramble/cli",
+    "predesktop": "npm run build --workspace @lowscramble/core --workspace @lowscramble/ipc --workspace @lowscramble/daemon",
+    "desktop": "npm run dev --workspace @lowscramble/desktop",
+    "desktop:build": "npm run build --workspace @lowscramble/desktop",
+    "desktop:package": "npm run package --workspace @lowscramble/desktop"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.7.3"
+  }
+}

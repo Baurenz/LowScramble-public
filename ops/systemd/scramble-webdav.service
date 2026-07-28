@@ -1,0 +1,16 @@
+[Unit]
+Description=Scramble Cloud local WebDAV bridge (scramble-cli)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lowry
+Group=lowry
+Environment=HOME=/home/lowry
+ExecStart=/usr/local/bin/scramble-cli webdav --host 127.0.0.1 -p 1901
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

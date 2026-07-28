@@ -1,0 +1,344 @@
+/**
+ * Electron main process — the thin desktop shell.
+ *
+ * SECURITY (SECURITY.md rule 6 + ADR-0001): the renderer is hardened — contextIsolation ON,
+ * nodeIntegration OFF, sandbox ON — and every privileged action goes through a minimal, explicitly
+ * enumerated preload bridge into THIS process, which is the only one that ever holds a
+ * `ControlClient`, the bearer token, or a socket.
+ *
+ * The daemon may live on this machine (Unix socket / named pipe, ADR-0004) or on another tailnet
+ * device (TCP to a `100.64.0.0/10` address + mandatory bearer token, ADR-0007). Which one is a
+ * user setting; the renderer never learns the token either way.
+ */
+import { BrowserWindow, app, session } from 'electron';
+import { join } from 'node:path';
+import { PUSH_CHANNELS, type ConnectionStatus, type NavigateTarget } from './bridge-api.js';
+import { ConnectionStore } from './connection.js';
+import { DaemonBridge } from './daemon.js';
+import { registerIpcHandlers, unregisterIpcHandlers } from './handlers.js';
+import { LocalDaemonSupervisor } from './localDaemon.js';
+import { assetPath, rendererIndexHtml } from './paths.js';
+import {
+  applyCspHeader,
+  hardenWebContents,
+  hardenWindow,
+  lockDownSession,
+  makeAppUrlPredicate,
+} from './security.js';
+import { TrayController, type TrayState } from './tray.js';
+
+/**
+ * The renderer's privilege envelope. Exported so it is testable and so any future window creation
+ * has exactly one place to copy from.
+ */
+export const HARDENED_WEB_PREFERENCES = {
+  contextIsolation: true,
+  nodeIntegration: false,
+  sandbox: true,
+  /** Belt-and-braces: `<webview>` is also refused at `will-attach-webview`. */
+  webviewTag: false,
+  /** No Node privileges leaking into an iframe either. */
+  nodeIntegrationInSubFrames: false,
+  spellcheck: false,
+} as const;
+
+const APP_ID = 'link.mycel.lowscramble';
+
+/** Set by electron-vite in dev; undefined in a production build. */
+const devServerUrl = process.env['ELECTRON_RENDERER_URL'];
+
+const PROD_CSP = [
+  `default-src 'none'`,
+  `script-src 'self'`,
+  `style-src 'self' 'unsafe-inline'`,
+  `img-src 'self' data:`,
+  `font-src 'self' data:`,
+  `connect-src 'none'`,
+  `object-src 'none'`,
+  `frame-src 'none'`,
+  `frame-ancestors 'none'`,
+  `base-uri 'none'`,
+  `form-action 'none'`,
+].join('; ');
+
+// ── single-instance lock ─────────────────────────────────────────────────────
+// A second launch must focus the running window, not start a second tray icon and a second
+// daemon connection.
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) {
+  app.quit();
+}
+
+let mainWindow: BrowserWindow | undefined;
+let tray: TrayController | undefined;
+let isQuitting = false;
+let shutdownStarted = false;
+let paused = false;
+
+const connections = new ConnectionStore();
+const bridge = new DaemonBridge(connections);
+const localDaemon = new LocalDaemonSupervisor();
+
+const isAppUrl = makeAppUrlPredicate(devServerUrl, join(import.meta.dirname, '..', 'renderer'));
+
+function startedHidden(): boolean {
+  return process.argv.includes('--hidden');
+}
+
+function createWindow(): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 1100,
+    height: 760,
+    minWidth: 880,
+    minHeight: 600,
+    show: false,
+    backgroundColor: '#08060f',
+    autoHideMenuBar: true,
+    title: 'LowScramble',
+    icon: assetPath('icons', '256x256.png'),
+    // No OS chrome: components/shell/Titlebar.tsx is the whole titlebar, drawn in the same glass
+    // language as the rest of the app rather than a mismatched native strip on top of it.
+    frame: false,
+    webPreferences: {
+      ...HARDENED_WEB_PREFERENCES,
+      preload: join(import.meta.dirname, '..', 'preload', 'index.cjs'),
+    },
+  });
+
+  hardenWindow(win);
+
+  win.once('ready-to-show', () => {
+    if (!startedHidden()) win.show();
+  });
+
+  // Closing the window hides to the tray. A real quit only happens from the tray menu or an
+  // explicit `app.quit()` — `isQuitting` is the single source of truth for that.
+  win.on('close', (event) => {
+    if (isQuitting) return;
+    event.preventDefault();
+    win.hide();
+  });
+
+  win.on('closed', () => {
+    mainWindow = undefined;
+  });
+
+  // The custom titlebar's maximize/restore icon needs to reflect the real state, including
+  // reaching it another way (a snap gesture, a double-click on the drag region).
+  win.on('maximize', () => pushToRenderer(PUSH_CHANNELS.windowMaximized, true));
+  win.on('unmaximize', () => pushToRenderer(PUSH_CHANNELS.windowMaximized, false));
+
+  if (devServerUrl !== undefined) {
+    void win.loadURL(devServerUrl);
+  } else {
+    void win.loadFile(rendererIndexHtml());
+  }
+
+  return win;
+}
+
+function showWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = createWindow();
+    mainWindow.once('ready-to-show', () => mainWindow?.show());
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function toggleWindow(): void {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindow.isFocused()) {
+    mainWindow.hide();
+    return;
+  }
+  showWindow();
+}
+
+function pushToRenderer(channel: string, payload: unknown): void {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) win.webContents.send(channel, payload);
+  }
+}
+
+function navigate(target: NavigateTarget): void {
+  showWindow();
+  pushToRenderer(PUSH_CHANNELS.navigate, target);
+}
+
+function setPaused(next: boolean): void {
+  paused = next;
+  tray?.setPaused(next);
+  pushToRenderer(PUSH_CHANNELS.pauseState, next);
+}
+
+/** Map the connection state onto the tray's four visual states. */
+function trayStateFor(status: ConnectionStatus): TrayState {
+  switch (status.state) {
+    case 'connected':
+      return 'idle';
+    case 'error':
+      return 'error';
+    default:
+      return 'disconnected';
+  }
+}
+
+async function syncEverything(): Promise<void> {
+  if (paused) return;
+  const res = await bridge.request<{ vaults: { id: string }[] }>({ op: 'vault.list' });
+  if (!res.ok || !res.data) return;
+  for (const vault of res.data.vaults) {
+    await bridge.request({ op: 'sync.now', vaultId: vault.id });
+  }
+}
+
+function wireBridgeToUi(): void {
+  bridge.onStateChange((status) => {
+    tray?.setState(trayStateFor(status), status.lastError ?? '');
+    pushToRenderer(PUSH_CHANNELS.connectionState, status);
+  });
+
+  bridge.onEvent((event) => {
+    pushToRenderer(PUSH_CHANNELS.daemonEvent, event);
+    switch (event.type) {
+      case 'sync.progress': {
+        const phase = event.progress.phase;
+        if (phase === 'transferring' || phase === 'checking' || phase === 'queued') {
+          tray?.setState('syncing', event.progress.currentFile ?? '');
+        } else if (phase === 'error') {
+          tray?.setState('error', 'A sync job failed');
+        } else if (phase === 'conflict') {
+          // ADR-0005: a conflict is terminal-until-resolved and must be visible, never auto-picked.
+          tray?.setState('error', 'Conflicts need your decision');
+        } else if (phase === 'blocked') {
+          // Was falling into the `else` below, so the tray said "Idle — everything in sync" while
+          // the dashboard said "Waiting on you". Reported from a screenshot, 2026-07-27.
+          tray?.setState('attention', 'A folder needs an upload-allowance decision');
+        } else {
+          tray?.setState('idle');
+        }
+        break;
+      }
+      case 'conflict.new':
+        tray?.setState('error', 'Conflicts need your decision');
+        break;
+      case 'status': {
+        tray?.setConflicts(event.status.vaults.reduce((sum, vlt) => sum + vlt.totalConflicts, 0));
+        // Driven from `status`, not from `sync.progress`, because this has to be DURABLE: the
+        // progress stream is transient and a reconnect would drop the tray back to "idle" while a
+        // folder is still held. `status` carries the hold itself and repeats on a heartbeat.
+        const pending = event.status.vaults.reduce(
+          (sum, vlt) =>
+            sum +
+            vlt.folders.filter(
+              (f) => f.hold?.kind === 'needs-decision' && f.hold.acknowledgedAt === undefined,
+            ).length,
+          0,
+        );
+        if (pending > 0) {
+          tray?.setState(
+            'attention',
+            pending === 1
+              ? 'A folder needs an upload-allowance decision'
+              : `${String(pending)} folders need an upload-allowance decision`,
+          );
+        }
+        break;
+      }
+      case 'bridge.status':
+        if (!event.bridge.healthy) tray?.setState('error', event.bridge.lastError ?? 'Bridge unhealthy');
+        break;
+      default:
+        break;
+    }
+  });
+}
+
+if (gotTheLock) {
+  app.setAppUserModelId(APP_ID);
+
+  app.on('second-instance', () => {
+    showWindow();
+  });
+
+  // Applied to EVERY WebContents the app ever creates, not just the main window.
+  app.on('web-contents-created', (_event, contents) => {
+    hardenWebContents(contents, isAppUrl);
+  });
+
+  void app.whenReady().then(async () => {
+    lockDownSession(session.defaultSession);
+    if (devServerUrl === undefined) {
+      // In dev the CSP comes from the `<meta>` tag the Vite plugin injects (it has to allow the dev
+      // server + HMR websocket); in production it is additionally a real response header.
+      applyCspHeader(session.defaultSession, PROD_CSP);
+    }
+
+    tray = new TrayController({
+      openDashboard: () => navigate('dashboard'),
+      openSettings: () => navigate('settings'),
+      openConflicts: () => navigate('conflicts'),
+      syncNow: () => void syncEverything(),
+      setPaused,
+      toggleWindow,
+      quit: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    });
+    tray.create();
+
+    registerIpcHandlers({
+      bridge,
+      connections,
+      isPaused: () => paused,
+      setPaused,
+      reconnect: () => bridge.connect(),
+      ensureLocalDaemon: () => localDaemon.start(),
+    });
+
+    wireBridgeToUi();
+
+    // Own a local daemon child when configured for "this device" — the desktop-user counterpart
+    // to the systemd `--user` unit (see localDaemon.ts). `false` means dev-mode couldn't find a
+    // built `packages/daemon/dist` (or this is a packaged build, not supported yet); `bridge.
+    // connect()` below still runs and reports "Unreachable" honestly rather than hanging.
+    if (connections.load().mode === 'local') {
+      const started = await localDaemon.start();
+      if (!started) console.warn('[local-daemon] no local daemon running and none could be started');
+    }
+
+    mainWindow = createWindow();
+    await bridge.connect();
+
+    app.on('activate', () => {
+      // macOS: clicking the dock icon with no windows open brings the dashboard back.
+      if (BrowserWindow.getAllWindows().length === 0) showWindow();
+    });
+  });
+
+  // The tray is the app: closing the last window must NOT quit, on any platform.
+  app.on('window-all-closed', () => {
+    /* intentionally empty */
+  });
+
+  app.on('before-quit', () => {
+    isQuitting = true;
+  });
+
+  app.on('will-quit', (event) => {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
+    event.preventDefault();
+    void (async () => {
+      unregisterIpcHandlers();
+      bridge.dispose();
+      tray?.destroy();
+      tray = undefined;
+      await localDaemon.stop();
+      app.exit(0);
+    })();
+  });
+}
