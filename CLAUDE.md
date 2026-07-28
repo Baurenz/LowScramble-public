@@ -41,11 +41,11 @@ see vault `DECISIONS.md` ADR-0008), `README.md` (setup/prereqs).
 - **Typecheck + test before every commit that touches `packages/*` or `apps/*`:**
   `npx tsc -b --force packages/core packages/ipc packages/daemon packages/cli` then
   `node --test "packages/{core,ipc}/dist/**/*.test.js"`.
-- **esprimo has no display.** Interactive Electron GUI dev/QA happens on the Windows laptop
-  ("lauzen") or any machine with a real display — esprimo's role for `apps/desktop` stays
+- **A headless Linux daemon host has no display.** Interactive Electron GUI dev/QA happens on a
+  machine with a real display — a headless host's role for `apps/desktop` stays
   build/typecheck/tests only.
 - **Ground external-tool integration in live verification, not assumption.** This project runs
-  real spikes against the live Scramble account / real Tailscale interface / real NAS rather than
+  real spikes against a live Scramble account / a real Tailscale interface / a real NAS rather than
   trusting documentation alone — e.g. the ADR-0005 conflict policy and the ADR-0007 hardening
   rounds both came from things that only showed up when actually run for real. Keep doing this.
 - **Don't guess at the user's home-network topology** (NAS hostnames, LAN IPs, DSM credentials) —
