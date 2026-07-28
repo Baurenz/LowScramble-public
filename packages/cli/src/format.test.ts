@@ -147,7 +147,7 @@ const folder: FolderPairStatus = {
 const status: DaemonStatus = {
   version: '0.1.0',
   health: 'ready',
-  host: 'esprimo',
+  host: 'example-host',
   platform: 'linux',
   loggedIn: true,
   account: { email: 'me@example.com', plan: 'premium', usedBytes: 1024 ** 3, quotaBytes: 20 * 1024 ** 4 },

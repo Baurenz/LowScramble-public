@@ -5,9 +5,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=lowry
-Group=lowry
-Environment=HOME=/home/lowry
+# System unit: User=/Group= must be a concrete, resolvable username, so it cannot itself
+# be a specifier. Replace <your-username> with the account that should run the bridge —
+# HOME then resolves off it automatically via the %h (home directory) specifier.
+User=<your-username>
+Group=<your-username>
+Environment=HOME=%h
 ExecStart=/usr/local/bin/scramble-cli webdav --host 127.0.0.1 -p 1901
 Restart=always
 RestartSec=10

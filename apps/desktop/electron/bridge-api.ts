@@ -179,7 +179,7 @@ export interface DeviceCandidate {
   role: DeviceRole;
   /** Set for a `storage` device the user has bound to a host daemon. Absent = not set up yet. */
   via?: StorageBinding;
-  /** Tailscale hostname, e.g. `esprimo`, `lauzen`, `LowryCloud`. */
+  /** Tailscale hostname, e.g. `home-server`, `laptop`, `nas`. */
   hostname: string;
   /** Lower-cased OS from `tailscale status` (`linux`/`windows`/…). Absent for the local entry. */
   os?: string;

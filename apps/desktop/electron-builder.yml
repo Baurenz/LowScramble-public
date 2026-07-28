@@ -10,15 +10,15 @@ electronVersion: 43.2.0
 directories:
   buildResources: build
   output: release/${version}
-# ⚠ On lauzen the default output path FAILS, every time, with
+# ⚠ On Windows, when the repo lives under a cloud-synced folder (OneDrive, Google Drive,
+# Synology Drive Client, etc.), the default output path FAILS, every time, with
 #   EPERM: operation not permitted, rename 'win-unpacked.tmp' -> 'win-unpacked'
-# The repo lives under %USERPROFILE%\Documents, which OneDrive, Google Drive and Synology Drive
-# Client are all watching; one of them holds handles on the freshly-extracted Electron dist long
-# enough to break the directory rename. (Symptom reproduced 3/3; the specific culprit is INFERRED —
+# One of the sync clients holds handles on the freshly-extracted Electron dist long enough to
+# break the directory rename. (Symptom reproduced 3/3; the specific culprit is INFERRED —
 # Controlled Folder Access was checked and is off, and no Defender block events were logged.)
-# Build outside that tree instead — verified working 2026-07-28:
+# Build outside that tree instead:
 #   npx electron-builder --publish never -c.directories.output="$LOCALAPPDATA/LowScramble-build"
-# Left as-is here because the path is correct and portable; only this machine needs the override.
+# Left as-is here because the path is correct and portable; only affected setups need the override.
 
 # The main + preload bundles already contain @lowscramble/core and @lowscramble/ipc (electron-vite
 # is configured to bundle the workspace packages), so the packaged app does not need the monorepo's

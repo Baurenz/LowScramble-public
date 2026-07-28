@@ -22,9 +22,9 @@ import {
 } from './args.js';
 import { DEFAULT_EXCLUDES } from '../vaults/types.js';
 
-const LOCAL = '/home/lowry/Photos';
+const LOCAL = '/home/user/Photos';
 const REMOTE = 'v_9f1c:photos';
-const WORKDIR = '/home/lowry/.config/scramblesync/state/vault-1/pair-1';
+const WORKDIR = '/home/user/.config/scramblesync/state/vault-1/pair-1';
 
 /** `--exclude a --exclude b …` for the merged default set, so the tests stay readable. */
 function defaultExcludeArgs(extra: readonly string[] = []): string[] {

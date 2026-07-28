@@ -261,7 +261,7 @@ apps/
   `listen EINVAL` naming neither the limit nor the length. `--socket` is length-checked up front for
   that reason (hit for real while smoke-testing from a deep temp directory).
 - **systemd *user* units: seccomp hardening applies, mount-namespace hardening silently does not.**
-  Verified on esprimo (systemd 259): `RestrictAddressFamilies=` really blocked `AF_INET`, while
+  Verified on Ubuntu with systemd 259: `RestrictAddressFamilies=` really blocked `AF_INET`, while
   `PrivateTmp=`/`ProtectProc=`/`ProtectSystem=` were accepted and had no effect at all. The unit in
   `packages/daemon/systemd/` therefore lists only the former and documents why each of the latter is
   absent — `ProtectHome=read-only` in particular is *wrong* for a daemon whose job is writing the

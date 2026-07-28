@@ -33,7 +33,7 @@ import type { DeviceCandidate, StorageBinding } from './bridge-api.js';
 /**
  * Mount points to try, in order of how conventional they are.
  *
- * `{host}` expands to the storage device's hostname, lower-cased — `/mnt/lowrycloud` and friends
+ * `{host}` expands to the storage device's hostname, lower-cased — `/mnt/mynas` and friends
  * are what you get from following almost any NAS-mount tutorial. Deliberately a short list: this
  * runs against every daemon device, so each extra entry costs a round-trip per host, and a wrong
  * guess is worse than no guess. When none match, the user tells us the path once and we remember.

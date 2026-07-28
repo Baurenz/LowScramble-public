@@ -210,7 +210,7 @@ void test('an unrecognised error never leaks its message, only a reference', asy
   const handle = createControlHandler({
     ports: fakePorts({
       listVaults: () => {
-        throw new Error('ENOENT: /home/lowry/.config/scramblesync/keystore.enc is unreadable');
+        throw new Error('ENOENT: /home/user/.config/scramblesync/keystore.enc is unreadable');
       },
     }),
     logger: spy,
@@ -225,7 +225,7 @@ void test('an unrecognised error never leaks its message, only a reference', asy
 });
 
 void test('an errno error does not echo the path it failed on', async () => {
-  const err = Object.assign(new Error("ENOENT: no such file or directory, open '/home/lowry/secret'"), {
+  const err = Object.assign(new Error("ENOENT: no such file or directory, open '/home/user/secret'"), {
     code: 'ENOENT',
   });
   const handle = createControlHandler({
@@ -237,7 +237,7 @@ void test('an errno error does not echo the path it failed on', async () => {
   });
   const response = await handle({ op: 'vault.list' });
   assert.equal(response.error?.code, 'not_found');
-  assert.ok(!(response.error?.message ?? '').includes('/home/lowry/secret'));
+  assert.ok(!(response.error?.message ?? '').includes('/home/user/secret'));
 });
 
 // ── validation ───────────────────────────────────────────────────────────────

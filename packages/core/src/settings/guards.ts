@@ -54,7 +54,7 @@ const FORBIDDEN_KEY_PATTERNS = [
  *
  * Note what is NOT here: a bare leading `/`. `GlobalVaultDef.scrambleRemotePath` is a path *inside
  * the Scramble account*, and the natural way to write it is `/vaults/photos`. Rather than carve
- * out an exception (which is exactly the hole a leaked `/home/lowry/photos` would slip through),
+ * out an exception (which is exactly the hole a leaked `/home/user/photos` would slip through),
  * {@link assertGlobalIsSyncSafe} requires remote paths to be stored in their normalised,
  * leading-slash-free form — so a leading `/` anywhere in the document is itself a violation.
  */

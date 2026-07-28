@@ -26,7 +26,7 @@ const VAULT = 'vault-1';
 function pair(overrides: Partial<FolderPair> = {}): FolderPair {
   return {
     id: 'pair-1',
-    localPath: '/home/lowry/Photos',
+    localPath: '/home/user/Photos',
     remoteSubpath: 'photos',
     mode: 'sync',
     enabled: true,
@@ -170,7 +170,7 @@ describe('SyncEngine', () => {
     await engine.run({ vaultId: VAULT, pair: pair() });
     await engine.run({
       vaultId: VAULT,
-      pair: pair({ id: 'pair-2', mode: 'backup', localPath: '/home/lowry/Docs' }),
+      pair: pair({ id: 'pair-2', mode: 'backup', localPath: '/home/user/Docs' }),
     });
     assert.equal(fake.calls[0]?.args[0], 'bisync');
     assert.equal(fake.calls[0]?.args.includes('--conflict-resolve'), true);

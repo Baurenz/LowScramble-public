@@ -2,8 +2,8 @@
 #
 # Install and operate: see README.md next to this file.
 #
-# Everything below is chosen for a *user* unit specifically. Two facts, verified on esprimo
-# (systemd 259, Ubuntu, 2026-07-22), shaped it:
+# Everything below is chosen for a *user* unit specifically. Two facts, verified on Ubuntu
+# with systemd 259, shaped it:
 #
 #  * **Seccomp-based hardening works.** `RestrictAddressFamilies=AF_UNIX` in a `systemd-run --user`
 #    unit really did make `socket(AF_INET)` fail with EAFNOSUPPORT.

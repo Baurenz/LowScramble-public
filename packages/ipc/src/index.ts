@@ -6,8 +6,8 @@
  *  - **Unix domain socket (Linux/macOS) / named pipe (Windows)** — the default, same-host only,
  *    kernel-enforced access control, no TCP port (ADR-0004).
  *  - **TCP bound to a Tailscale tailnet IPv4 address** — for a GUI on a different tailnet device
- *    to reach a daemon elsewhere (e.g. esprimo). Never `0.0.0.0`, never a plain LAN/loopback
- *    address; a bearer token is mandatory on this transport (ADR-0007).
+ *    to reach a daemon elsewhere (e.g. a headless home server). Never `0.0.0.0`, never a plain
+ *    LAN/loopback address; a bearer token is mandatory on this transport (ADR-0007).
  *
  * Pure types + a thin client; holds no secrets.
  *

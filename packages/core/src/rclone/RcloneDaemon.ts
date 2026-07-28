@@ -14,7 +14,7 @@
  *   work exactly like `--rc-user` / `--rc-pass` (verified: correct creds → 200, wrong → 401). The
  *   brief in this track said to pass `--rc-user`/`--rc-pass` flags; we deliberately do not,
  *   because argv is world-readable via `/proc/<pid>/cmdline` and `ps aux` — every local user on
- *   esprimo could otherwise read the live rc password and drive the daemon's rclone.
+ *   a shared multi-user host could otherwise read the live rc password and drive the daemon's rclone.
  *
  * ## Restarting on unlock/lock
  *

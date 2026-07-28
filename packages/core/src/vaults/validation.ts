@@ -156,8 +156,8 @@ export function normaliseVaultRemotePath(input: unknown, field = 'scrambleRemote
  * overlap check is what stops a root pair from coexisting with any other pair.
  *
  * A leading `/` is **rejected** rather than stripped: it is nearly always someone pasting a local
- * absolute path into the remote field, and silently reinterpreting `/home/lowry/x` as
- * `home/lowry/x` inside the vault would create a confusing remote tree instead of an error.
+ * absolute path into the remote field, and silently reinterpreting `/home/user/x` as
+ * `home/user/x` inside the vault would create a confusing remote tree instead of an error.
  */
 export function normaliseRemoteSubpath(input: unknown, field = 'remoteSubpath'): string {
   if (typeof input !== 'string') {

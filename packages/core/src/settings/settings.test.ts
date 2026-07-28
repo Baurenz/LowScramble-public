@@ -157,11 +157,11 @@ test('the global-settings guard rejects local paths', () => {
   assert.equal(globalSyncSafetyViolation(base), undefined);
 
   const withPosixPath = structuredClone(base);
-  (withPosixPath.vaults[0] as Record<string, unknown>)['scrambleRemotePath'] = '/home/lowry/photos';
+  (withPosixPath.vaults[0] as Record<string, unknown>)['scrambleRemotePath'] = '/home/user/photos';
   assert.throws(() => assertGlobalIsSyncSafe(withPosixPath), SyncSafetyError);
 
   const withWindowsPath = structuredClone(base);
-  (withWindowsPath.vaults[0] as Record<string, unknown>)['scrambleRemotePath'] = 'C:\\Users\\lowry';
+  (withWindowsPath.vaults[0] as Record<string, unknown>)['scrambleRemotePath'] = 'C:\\Users\\user';
   assert.throws(() => assertGlobalIsSyncSafe(withWindowsPath), SyncSafetyError);
 
   const withUnc = structuredClone(base);
@@ -316,7 +316,7 @@ test('a v1 device document migrates folderMappings → folderPairs, inheriting t
   let n = 0;
   const v1 = {
     deviceId: 'device-1',
-    deviceName: 'esprimo',
+    deviceName: 'example-host',
     folderMappings: {
       'vault-a': [
         { localPath: IS_WINDOWS ? 'C:\\data\\photos' : '/data/photos', remoteSubpath: 'photos' },
@@ -395,7 +395,7 @@ test('an id that is not a safe path segment is repaired AT LOAD, not left to poi
       schemaVersion: 2,
       vaults: [
         {
-          id: '../../../../home/lowry/.ssh',
+          id: '../../../../home/user/.ssh',
           name: 'Evil',
           scrambleRemotePath: 'vaults/evil',
           defaultMode: 'sync',
@@ -535,14 +535,14 @@ test('updateGlobal refuses to persist a local path, and disk keeps the last good
   await assert.rejects(
     () =>
       store.updateGlobal((draft) => {
-        (draft.vaults[0] as unknown as Record<string, unknown>)['localPath'] = '/home/lowry/photos';
+        (draft.vaults[0] as unknown as Record<string, unknown>)['localPath'] = '/home/user/photos';
       }),
     SyncSafetyError,
   );
 
   const raw = await readFile(join(root, 'global.json'), 'utf8');
   assert.ok(!raw.includes('localPath'), 'the rejected document must never reach disk');
-  assert.ok(!raw.includes('/home/lowry'));
+  assert.ok(!raw.includes('/home/user'));
 });
 
 test('concurrent updates do not lose writes', async () => {

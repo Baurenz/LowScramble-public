@@ -77,7 +77,8 @@ export function DeviceSwitcher(): React.JSX.Element {
       const via = reachVia(d);
       if (via === undefined) return false;
       // A storage device is only "active" when its host is connected AND it is the device the user
-      // picked — otherwise driving esprimo directly would light up LowryCloud too.
+      // picked — otherwise driving a NAS's host daemon directly would light up the NAS's storage
+      // entry too.
       if (d.role === 'storage') return activeDeviceId === d.id;
       if (activeDeviceId !== undefined && activeDeviceId !== d.id) return false;
       return via.host === undefined ? !remote : remote && via.host === activeHost;

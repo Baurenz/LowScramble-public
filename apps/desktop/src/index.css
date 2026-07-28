@@ -12,7 +12,7 @@
  * dividers, status LEDs — not like a web dashboard of floating rounded cards.
  *
  * Colour discipline:
- *   • surfaces carry lowbrain's Aether 2 violet hue (~277) instead of the original neutral 265 —
+ *   • surfaces carry Aether 2's violet hue (~277) instead of the original neutral 265 —
  *     ported hue/accent only, kept OPAQUE (not Aether 2's translucent rgba glass values), so the
  *     ~40 components that assume a solid surface stay legible until they're individually reskinned.
  *   • ONE accent, `--signal` (now Aether 2's violet #a78bfa/#6d3fe0). It means exactly one thing:
@@ -351,8 +351,9 @@
   }
 
   /*
-   * Aether 2 glass panel, ported from lowbrain/aether2/aether2.css's `.glass`. Opt-in: apply where
-   * a container should read as frosted glass instead of a flat instrument-panel surface. The
+   * Aether 2 glass panel, ported from an internal design-system project's `aether2.css`'s `.glass`.
+   * Opt-in: apply where a container should read as frosted glass instead of a flat
+   * instrument-panel surface. The
    * top light-edge (`--panel-highlight`) is what makes this read as glass rather than flat milk —
    * never drop it.
    */

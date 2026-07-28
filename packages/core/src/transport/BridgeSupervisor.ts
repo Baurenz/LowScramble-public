@@ -2,7 +2,7 @@
  * Supervisor for `scramble-cli webdav` — the local WebDAV bridge that every rclone operation in
  * this project ultimately talks to.
  *
- * ## Verified live against scramble-cli 0.0.13 on esprimo (2026-07-22)
+ * ## Verified live against scramble-cli 0.0.13 on a reference Linux install
  *
  * Everything below was observed against the real binary and the real (logged-in) Scramble account,
  * not read out of documentation:

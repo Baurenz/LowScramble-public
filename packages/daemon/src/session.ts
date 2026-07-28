@@ -1,7 +1,7 @@
 /**
  * The Scramble Cloud session — `login` / `login.verify` / `logout` / "are we logged in".
  *
- * ## What `scramble-cli` actually does (verified against 0.0.13 on esprimo, 2026-07-22)
+ * ## What `scramble-cli` actually does (verified against 0.0.13 on a reference Linux install)
  *
  * `scramble-cli login` has **no password flag and no password environment variable**. It prints
  * `Password: ` and reads the answer, then — when the account has it enabled — prints `2FA Code: `
@@ -467,7 +467,7 @@ export function firstMeaningfulLine(text: string): string | undefined {
  *
  * ```
  * Logged in:
- *   User: lowry
+ *   User: someuser
  *   Email: someone@example.org
  *   User ID: 4861
  *   Session Key: present

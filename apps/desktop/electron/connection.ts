@@ -72,7 +72,7 @@ export class ConnectionStore {
   /**
    * Persist. **Storage bindings are carried over unless explicitly replaced** — they describe
    * *devices*, not the current connection, so switching which daemon you drive must not silently
-   * forget that LowryCloud lives behind esprimo.
+   * forget that a given NAS lives behind a given host daemon.
    */
   private persist(next: PersistedConnection): void {
     const carried = next.storage ?? this.load().storage;

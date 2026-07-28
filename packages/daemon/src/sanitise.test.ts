@@ -5,13 +5,13 @@ import { parseDriveUsage, parseSessionStatus, parseUploadQuota } from './session
 
 void test('secret-shaped keys are replaced, everywhere in the tree', () => {
   const stripped = stripSecrets({
-    deviceName: 'esprimo',
+    deviceName: 'example-host',
     rclonePath: '/usr/bin/rclone',
     nested: { apiToken: 'tok', inner: { password: 'p', passphrase: 'q' } },
     list: [{ secret: 's' }, { keep: 'me' }],
   }) as Record<string, unknown>;
 
-  assert.equal(stripped['deviceName'], 'esprimo');
+  assert.equal(stripped['deviceName'], 'example-host');
   assert.equal(stripped['rclonePath'], '/usr/bin/rclone');
   const nested = stripped['nested'] as Record<string, unknown>;
   assert.equal(nested['apiToken'], REDACTED);
@@ -39,9 +39,9 @@ void test('a key reference is not a key, and survives', () => {
 
 void test('session status parsing distinguishes logged in from logged out', () => {
   const loggedIn = parseSessionStatus(
-    ['Logged in:', '  User: lowry', '  Email: someone@example.org', '  Session Key: present'].join('\n'),
+    ['Logged in:', '  User: user', '  Email: someone@example.org', '  Session Key: present'].join('\n'),
   );
-  assert.deepEqual(loggedIn, { loggedIn: true, user: 'lowry', email: 'someone@example.org' });
+  assert.deepEqual(loggedIn, { loggedIn: true, user: 'user', email: 'someone@example.org' });
   assert.deepEqual(parseSessionStatus('Not logged in. Use "scramble-cli login" first.'), {
     loggedIn: false,
   });

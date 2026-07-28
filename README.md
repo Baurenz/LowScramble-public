@@ -84,4 +84,4 @@ npm run cli -- status  # run the CLI
 
 ## License
 
-Private / UNLICENSED — personal project.
+MIT — see [LICENSE](LICENSE).

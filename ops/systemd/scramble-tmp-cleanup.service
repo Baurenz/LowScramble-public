@@ -4,8 +4,8 @@ Description=Purge stale scramble-cli WebDAV upload staging files (leak guardrail
 [Service]
 Type=oneshot
 # scramble-cli/rclone can orphan full-size upload staging copies here on abort
-# (root cause: 2026-07-26 disk-full incident, 46G leaked over ~5 days from two
-# permanently-failing VFS uploads). Anything older than 30min never finished
-# legitimately -- a few-hundred-MB upload completes in minutes even on a slow
-# link -- so it is safe to remove.
+# (observed in production: tens of GB leaked over several days from a couple of
+# permanently-failing VFS uploads, eventually filling the disk). Anything older
+# than 30min never finished legitimately -- a few-hundred-MB upload completes in
+# minutes even on a slow link -- so it is safe to remove.
 ExecStart=/usr/bin/find /var/tmp/scramble -maxdepth 1 -name 'scramble-webdav-upload-*' -mmin +30 -delete

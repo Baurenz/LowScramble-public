@@ -6,9 +6,10 @@
  *
  * The backend is chosen per environment:
  *  - `os-keychain`    : desktop — Windows Credential Manager / macOS Keychain / Linux Secret Service.
- *  - `encrypted-file` : HEADLESS servers with no Secret Service (e.g. esprimo). argon2id-derived
- *                       key + XChaCha20-Poly1305 at rest; the unlock passphrase is delivered at
- *                       service start via systemd `LoadCredentialEncrypted` — never on disk plain.
+ *  - `encrypted-file` : HEADLESS servers with no Secret Service (e.g. a headless Linux server).
+ *                       argon2id-derived key + XChaCha20-Poly1305 at rest; the unlock passphrase
+ *                       is delivered at service start via systemd `LoadCredentialEncrypted` —
+ *                       never on disk plain.
  *  - `kernel-keyring` : optional, non-persistent Linux keyutils session keyring.
  *
  * See the vault DECISIONS.md ADR-0003 and repo SECURITY.md.

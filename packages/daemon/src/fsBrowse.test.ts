@@ -156,8 +156,8 @@ void test('isUncOrDevicePath detects UNC/device syntax and passes ordinary drive
   assert.equal(isUncOrDevicePath('//host/share'), true);
   assert.equal(isUncOrDevicePath('\\\\?\\C:\\x'), true);
   assert.equal(isUncOrDevicePath('\\\\.\\pipe\\x'), true);
-  assert.equal(isUncOrDevicePath('C:\\Users\\lowry'), false);
-  assert.equal(isUncOrDevicePath('/home/lowry/Photos'), false);
+  assert.equal(isUncOrDevicePath('C:\\Users\\user'), false);
+  assert.equal(isUncOrDevicePath('/home/user/Photos'), false);
 });
 
 void test('isInside is a prefix test on path components, not on strings', () => {

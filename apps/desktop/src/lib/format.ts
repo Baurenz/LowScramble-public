@@ -201,7 +201,7 @@ export function normaliseRemoteSubpath(input: string): string {
     .join('/');
 }
 
-/** `esprimo · linux` style joiner that drops unknown parts instead of printing `undefined`. */
+/** `device-name · linux` style joiner that drops unknown parts instead of printing `undefined`. */
 export function joinMeta(...parts: (string | undefined | null | false)[]): string {
   const kept = parts.filter((p): p is string => typeof p === 'string' && p.trim() !== '');
   return kept.length === 0 ? UNKNOWN : kept.join(' · ');
