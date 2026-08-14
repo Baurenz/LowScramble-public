@@ -22,7 +22,12 @@
  *    download.
  */
 import { app } from 'electron';
-import { autoUpdater } from 'electron-updater';
+// electron-updater ships as CommonJS with no statically-analyzable named exports, so Node's
+// ESM loader can't provide `autoUpdater` as a named import (this project is `"type": "module"`) —
+// it type-checks fine (the .d.ts declares named exports) but throws at actual runtime, caught only
+// by launching the packaged app for real. Default-import + destructure is electron-updater's own
+// documented workaround for ESM consumers.
+import electronUpdater from 'electron-updater';
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { UpdateState, UpdateStatus } from './bridge-api.js';
@@ -30,6 +35,8 @@ import type { ConnectionStore } from './connection.js';
 import type { DaemonBridge } from './daemon.js';
 import { openExternalSafely } from './security.js';
 import { userDataPath } from './paths.js';
+
+const { autoUpdater } = electronUpdater;
 
 const PREFS_FILE = 'update-prefs.json';
 const RELEASES_URL = 'https://github.com/Baurenz/LowScramble-public/releases/latest';
