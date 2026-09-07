@@ -33,8 +33,13 @@ is the code map only.
 | Install / run the daemon as a service | `packages/daemon/systemd/README.md`, `scramblesync.service`, `launch.sh` (resolves node + puts its bin dir on PATH for `scramble-cli`) |
 | Work on the CLI | `packages/cli/src/` — **fully implemented**, ~3k lines: `args.ts` (parsing), `run.ts` (every command incl. `--follow`), `format.ts` (tables, `isTerminalPhase`), `connect.ts`, `help.ts`. Not a stub |
 | Work on the daily-upload allowance | `packages/core/src/sync/UploadLedger.ts` (rolling-24 h counter + reservations + `headroom()`), `QuotaHoldStore.ts` (why a pair is held, persisted), `SyncEngine.ts` `#checkQuota` (the `--dry-run` estimate + the ceiling), `daemon.ts` `#choicesFor`/`decideQuotaPlan`/`#holdFor`. Wire shapes: `PairHold`, `SyncPlanInfo`, `UploadQuotaStatus`, `QuotaChoice` in `packages/ipc/src/index.ts` |
+| Work on machine backups (restic restore points) | `packages/core/src/backup/` — `types.ts` (`MachineBackup`, the settled constants, `mergeMachineExcludes`), `ResticRunner.ts` (**every restic argv + the `--json` protocol + exit-code verdicts; read this first**), `MachineBackupManager.ts` (CRUD in `DeviceSettings`, `recordRun` is the only writer of `firstSnapshotAt`). Vault spec: `features/Machine-Restore-Points.md` |
+| Work on the machine-backup executor / the quota brake | `packages/daemon/src/machineBackups.ts` (**the decisions, pure and tested**: `decideQuotaBrake`/`shouldStopForQuota`, `nextMachineRunAt`, `machineHold`, `seedProgressFor`, `captureRestic`), then `daemon.ts` `#startMachineRun`/`#pollQuotaBrake`/`#settleMachineRun`/`#machineTick`. The brake reads Scramble's **account-wide** figure via `#uploadStatus()` and REFUSES to run without it |
 | Auto-detect which daemon mounts a storage device (NAS) | `apps/desktop/electron/storageProbe.ts` — probes conventional mount points via `fs.list`; **an existing-but-empty directory is rejected** (an unmounted mount point looks identical otherwise). ⚠ `apps/desktop` has no `test` script, so nothing under `apps/desktop/electron/*.test.ts` runs under `npm test` |
+| Work on auto-update, or cut a release | `apps/desktop/electron/autoUpdate.ts` (**read the module doc first** — why the feed is the PUBLIC MIRROR and not this repo, and the drain-then-swap sequencing), `apps/desktop/electron-builder.yml`'s `publish` block, `scripts/release.sh` (`npm run release -- <version>`). This repo has **no** release workflow on purpose: it structurally cannot publish |
+| Make a device setting settable over the control API | `DeviceSettingsPatch` in `packages/ipc/src/index.ts`, then `SETTINGS_PATCH_FIELDS` + `settingsPatch()` in `packages/daemon/src/handler.ts`, `Daemon.patchSettings` in `daemon.ts`, `DEVICE_SETTINGS_FIELDS` + `deviceSettingsPatch()` in `apps/desktop/electron/validate.ts`, and `SETTINGS_KEYS` in `packages/cli/src/args.ts`. **All five, or the field is not settable** — see the invariant below |
 | Work on the desktop GUI (stub) | `apps/desktop/electron/main.ts` (hardened `webPreferences`), `preload.ts` (contextBridge — currently commented-out TODO). No build tooling wired up yet |
+| Understand what a version number means here | `scripts/build-stamp.mjs` (writes the gitignored `build-stamp.json`: commit sha + build time), `packages/daemon/src/version.ts` (reads version + stamp off the artefact at runtime — **never a literal**), `BuildStamp`/`DaemonStatus.build` in `packages/ipc/src/index.ts`, `parseBuildStamp`/`shortCommit` in `packages/ipc/src/guards.ts`, `apps/desktop/electron/buildStamp.ts` (the app's OWN stamp), `apps/desktop/src/components/primitives/VersionTag.tsx` (the hover) |
 | Change TS compiler settings | `tsconfig.base.json` (strict, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`) — every package's `tsconfig.json` extends this |
 | Run the test suite | `npx tsc -b --force packages/core packages/ipc packages/daemon packages/cli` then `node --test "packages/{core,ipc,daemon}/dist/**/*.test.js"`. ⚠ **`apps/desktop` is NOT in that `tsc -b` chain** — it has its own project refs and must be checked separately with `npm run typecheck -w @lowscramble/desktop`. Any change to `packages/ipc`'s wire types can break the renderer while the command above prints nothing (it did, for `SyncPhase`'s `blocked` arm) |
 
@@ -49,6 +54,8 @@ packages/
       settings/  types + paths + atomic writes + migrations + SettingsStore    ← implemented
       transport/ BridgeSupervisor + RcloneRemotes (vault→env)  ← implemented
       sync/      SyncEngine + ConflictStore + Scheduler + args/logParse   ← implemented
+      direct/    SSH/SFTP targets that never touch Scramble Cloud       ← implemented
+      backup/    machine restore points: restic argv/env + manager      ← implemented
       process/   SupervisedProcess: spawn, health, backoff, kill-tree   ← implemented
       rclone/    rc client + supervised `rclone rcd` + env builders     ← implemented
       imaging/   Phase-2 interfaces — STUB
@@ -61,6 +68,20 @@ apps/
 
 ## Key invariants (don't violate without reading the ADR first)
 
+- **`settings.set` never accepts a write it will not perform.** Both gates (`settingsPatch()` in
+  the daemon, `deviceSettingsPatch()` in the desktop main process) rebuild the patch field by field
+  from an explicit allowlist, so a field missing from that list is *silently dropped* and the caller
+  is told `ok`. Both therefore REFUSE an unknown field by name (`bad_request`) instead. This was not
+  hypothetical: `patch: {device: {resticPath: …}}` answered `ok` and wrote nothing while the daemon
+  reported "restic could not be started", and the desktop gate dropped `quotaCeilingFraction`, so
+  the Settings screen's "size of a day" slider saved successfully and changed nothing. A field that
+  is saved but not yet live comes back as `restartRequired` — "saved" and "in effect" are different
+  facts and the API states which one it means.
+- **Releases are published from the PUBLIC MIRROR, never from this private repo.** A private-repo
+  update feed needs a GitHub token inside the shipped app, which is a published credential rather
+  than a secret; and building from the mirror makes "nothing personal ships" a property of the
+  pipeline (`scripts/sync-to-public.sh` runs first) rather than of somebody remembering. Hence no
+  `.github/workflows/` here and no publish token here. See `apps/desktop/electron/autoUpdate.ts`.
 - **Secrets never in `rclone.conf`, never committed.** `packages/core/src/secrets/` is the only
   place they're allowed to live at rest. See vault `DECISIONS.md` ADR-0002/0003.
 - **Our own crypt layer is opt-in; a vault defaults to Scramble's E2E alone** (ADR-0014).
@@ -94,6 +115,17 @@ apps/
   *before* spawning rclone, because with `--resilient` rclone itself reports the missing baseline as
   "retryable", which would have the scheduler retry forever. Resync is a separate method the
   scheduler cannot reach.
+- **Every workspace ships ONE version, and no file hard-codes it.** `packages/{core,ipc,daemon,cli}`
+  and `apps/desktop` are bumped together — one release, one number — so a mismatch between two of
+  them is real news rather than the old accident where a 0.3.0 app reported a 0.0.0 daemon.
+  `DAEMON_VERSION` is read from `package.json` at runtime (`packages/daemon/src/version.ts`), and a
+  test asserts there is no semver literal in that file at all: matching today proves nothing, since
+  a hand-copied literal also matches until the next release. Because one number no longer
+  identifies a build, each artefact also carries a **build stamp** (commit sha + ISO build time)
+  written by `scripts/build-stamp.mjs` from the package's `prebuild`, sent on the wire as
+  `DaemonStatus.build`, and shown in the GUI as the tooltip on the version. ⚠ The stamp is written
+  by `npm run build`, NOT by a bare `tsc -b` — a dev tree recompiled that way keeps the previous
+  stamp; a missing or malformed stamp is always "unstamped", never an error.
 - **Security-critical code (crypto, secrets, IPC) gets an adversarial multi-agent review before
   push**, not just a self-review. Caught 19 real defects across two rounds in this project's first
   day. See `CLAUDE.md`.
@@ -114,6 +146,18 @@ apps/
   path. See ADR-0011.
 
 ## Gotchas
+
+- **The local daemon supervisor respawns a *voluntary* `daemon.shutdown` exit within ~500 ms** — it
+  cannot tell one from a crash, and that respawn is exactly what makes "Restart daemon (safe)"
+  restart something. Any code that drains the daemon in order to then do something else (the
+  updater) must latch the supervisor's explicit-stop flag **after** the drain completes, never
+  before: `LocalDaemonSupervisor.stop()` terminates the child, which on Windows is unconditionally
+  forceful. It also has to poll for the exit faster than that backoff, or a perfectly good drain
+  reads as "still draining" (`DRAIN_POLL_MS` in `autoUpdate.ts`).
+- **`import { autoUpdater } from 'electron-updater'` type-checks and then throws in the packaged app
+  only.** The package is CommonJS with no statically analysable named exports and this workspace is
+  `"type": "module"`, so Node's ESM loader cannot provide the named binding — `tsc` and
+  `electron-vite build` both stay green. Default-import + destructure.
 
 - A vault's crypt `password2` (salt) is **derived from the vault id**, not random — so a
   `ciphertext-only` device can be unlocked with the passphrase alone. Consequence: on such a
@@ -207,6 +251,39 @@ apps/
   from the same bridge. It gets its own `file-too-large` signal and `SyncFailureKind` and takes the
   ordinary back-off-then-park path — waiting does not shrink a file, so the quota's pause-and-never-
   park handling would retry an impossible upload once a day forever without telling anyone.
+- **A machine backup's brake is Scramble's OWN daily figure, and no figure means no run.** restic
+  uploads through its own rclone child and never touches `UploadLedger`, and `--json` reports
+  `data_added_packed` only in the FINAL summary — so nothing local can stop a run mid-flight. The
+  daemon polls `#uploadStatus()` (source `'account'`) every 60 s and stops restic at
+  `cap - used - reserved <= reserveBytes`; when the source degrades to `device-estimate` the run is
+  **refused** (`hold: quota-unreadable`) rather than run unbraked into the non-retryable 403. The
+  budget works off the **cap**, never `remainingBytes` — that field is the 80 % planning ceiling, and
+  this feature was deliberately set at ~97 % (vault spec §0).
+- **That figure carries its own age, and every excuse built on it is bounded.** Three rules that only
+  make sense together: (1) a failed `scramble-cli info` **keeps** the numbers but never re-stamps
+  `AccountInfo.observedAt`, so `#uploadStatus()` degrades `source` to `device-estimate` past
+  `ACCOUNT_FIGURE_MAX_AGE_MS` instead of quoting an hours-old number as the account's own; (2)
+  mid-run, `decideBrakeTick` counts a tick as readable only when `observedAt` actually **moved**, and
+  stops the run after `MAX_UNREADABLE_QUOTA_TICKS` (3) — the same shape as `BridgeSupervisor`'s
+  `maxConsecutiveSaturatedProbes`, tighter because stopping restic is free while uploading blind
+  costs the account its day. A tick that **throws** is counted as unreadable too (`#pollQuotaBrake`
+  wraps `#brakeTick`): `setInterval` keeps firing, so an uncounted exception would poll for ever,
+  stop nothing, and never reach the ceiling that exists to stop it; (3) `dailyBudgetBytes` is per
+  quota **window**, so the counter carries what a machine already spent into the next run's
+  `decideQuotaBrake` — without it a night braked at the budget and resumed 5 min later (a restart
+  drops the pause, a manual "Back up now" never had one) spent it twice. It lives in **two** places
+  on purpose and is always read through `currentWindowSpend`: `MachineRunState.windowSpend` is the
+  live copy, `MachineBackup.windowSpend` the persisted one written on `recordRun`'s own settings
+  write — a fresh daemon's map is empty, and a restart is exactly what a braked seed lives through.
+  `reserveBytes`/`dailyBudgetBytes` have floors (`MIN_RESERVE_BYTES`/`MIN_DAILY_BUDGET_BYTES`)
+  enforced at the control API, in core, **and** at load: a below-floor reserve cannot be enforced by
+  a brake that samples once a minute.
+- **Stopping a machine backup is free, and it is the pause mechanism.** An interrupted `restic
+  backup` commits no snapshot but keeps and indexes every pack it uploaded, so the next run re-walks
+  and sends only what is new. Hence: `enabled: false` stops the run in flight, the quota brake stops
+  it nightly, and none of them is a failure. The corollary is the hard one — **no snapshot exists
+  until a run COMPLETES**, so `MachineBackupStatus.protection` is `firstSnapshotAt`-based and never a
+  byte percentage. `seed` is the estimate, labelled as one.
 - **The daemon computes a hold's `choices`; a client renders exactly that list.** `decideQuotaPlan`
   re-runs `#choicesFor` before acting, so what is advertised and what is enforced are one function
   call and cannot drift. A CLI hard-coding `--choice daily` against a two-way pair gets
@@ -261,7 +338,7 @@ apps/
   `listen EINVAL` naming neither the limit nor the length. `--socket` is length-checked up front for
   that reason (hit for real while smoke-testing from a deep temp directory).
 - **systemd *user* units: seccomp hardening applies, mount-namespace hardening silently does not.**
-  Verified on Ubuntu with systemd 259: `RestrictAddressFamilies=` really blocked `AF_INET`, while
+  Verified on a reference Linux install (systemd 259): `RestrictAddressFamilies=` really blocked `AF_INET`, while
   `PrivateTmp=`/`ProtectProc=`/`ProtectSystem=` were accepted and had no effect at all. The unit in
   `packages/daemon/systemd/` therefore lists only the former and documents why each of the latter is
   absent — `ProtectHome=read-only` in particular is *wrong* for a daemon whose job is writing the
@@ -270,6 +347,38 @@ apps/
   global of that node) are invisible to `ExecStart=/usr/bin/env node …`, which fails as a bare
   203/EXEC. `systemd/launch.sh` resolves node explicitly and prepends its bin dir to PATH.
 
+- **restic emits NO progress at all off a terminal unless `RESTIC_PROGRESS_FPS` is set** (verified
+  0.19.1): `--json` yields exactly one line, the final summary, and a GUI sits at 0 % for hours.
+  `buildResticEnv` always sets it. Three more from the same session: **exit 3 means the snapshot WAS
+  created** (some files unreadable — the ordinary non-elevated Windows outcome, never a failure);
+  **`--use-fs-snapshot` unelevated is FATAL, not a warning**, so elevation is decided before spawning
+  (`windowsRunsElevated`, via `fltmc`) and a VSS-less run is tagged `no-vss`; and **a hard kill
+  leaves the repository lock behind** (next run → exit 11), which is why the stop grace is 30 s and
+  why `#settleMachineRun` runs `restic unlock` — never `--remove-all`, which would remove a live
+  writer's lock too.
+- **`restic` is not necessarily on a service manager's PATH.** Set `resticPath` in `device.json` (or
+  `$SCRAMBLESYNC_RESTIC_PATH`) — same trap `systemd/launch.sh` exists for with node/scramble-cli.
+  The repository passphrase lives at `<configRoot>/restic-password.env` and is passed as
+  `RESTIC_PASSWORD_FILE`; **no code in this repo ever reads it**, and a missing file is checked with
+  `stat` up front because restic reports it as exit 12, whose message says "wrong passphrase".
+- **A machine run must SEND the frame that says it settled.** `ResticRunner` only ever emits
+  `scanning`/`uploading`, so without `Daemon.#settleProgress` the last `uploading` frame is the newest
+  word a client ever hears and the machine renders as backing up for ever. That one method both
+  clears `#machineProgress` and emits the terminal frame, and the renderer **deletes** a settled
+  frame from `backupProgress` rather than storing it — same rule as `engine.jobFor()` returning
+  `undefined` for a settled job. Everything that outlives a run (`lastRun`, `hold`, `protection`) is
+  read from `status`, never from that map: it is wiped on every reconnect.
+- **A quota-braked run prints NO summary, so `data_added_packed` never arrives.** Every night of a
+  paced seed is an interrupted run, which is why `MachineSeedProgress.uploadedBytes` sat at 0 B for a
+  fortnight while ~200 GB was already stored. The seed reading is therefore `capturedBytes` — restic's
+  own `bytes_done` high-water mark, persisted through `MachineBackupRun.processedBytes` (which falls
+  back to the last progress frame). Everything walked before a stop **is** in the repository, and it
+  is source bytes, i.e. the same unit as `estimatedTotalBytes`; `uploadedBytes` against a source total
+  is a ratio of two different units that could not reach 100 % even when the seed finished. Show it as
+  "captured", never "uploaded". Two more traps in the same function: a *stopped* run's `processedBytes`
+  is the prefix it reached and must never be used as the machine's size, and the scan total is the
+  LARGEST seen rather than the newest (restic discovers the tree as it walks, so `total_bytes` climbs
+  from near zero every run).
 - **A drive-letter mount created by a background service/Task Scheduler never attaches to the
   interactive desktop** (Windows, verified). rclone `mount ... X:` from a non-interactive token makes
   the WinFsp share (`\\server\X` in `net use`) but Explorer sees no `X:`, exit 0, no error — a

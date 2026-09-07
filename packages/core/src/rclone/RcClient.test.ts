@@ -192,8 +192,8 @@ test('remote builders refuse a raw (un-obscured) password', () => {
 test('buildRcloneEnv drops every inherited RCLONE_* variable', () => {
   const base = {
     PATH: '/usr/bin',
-    HOME: '/home/user',
-    RCLONE_CONFIG: '/home/user/.config/rclone/rclone.conf',
+    HOME: '/home/sam',
+    RCLONE_CONFIG: '/home/sam/.config/rclone/rclone.conf',
     RCLONE_CONFIG_BASE_TYPE: 'drive',
     rclone_lowercase_is_not_a_real_var: 'kept-as-is-only-if-not-prefixed',
     UNDEFINED_ONE: undefined,

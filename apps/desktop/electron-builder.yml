@@ -10,15 +10,15 @@ electronVersion: 43.2.0
 directories:
   buildResources: build
   output: release/${version}
-# ⚠ On Windows, when the repo lives under a cloud-synced folder (OneDrive, Google Drive,
-# Synology Drive Client, etc.), the default output path FAILS, every time, with
+# ⚠ On workstation the default output path FAILS, every time, with
 #   EPERM: operation not permitted, rename 'win-unpacked.tmp' -> 'win-unpacked'
-# One of the sync clients holds handles on the freshly-extracted Electron dist long enough to
-# break the directory rename. (Symptom reproduced 3/3; the specific culprit is INFERRED —
+# The repo lives under %USERPROFILE%\Documents, which OneDrive, Google Drive and Synology Drive
+# Client are all watching; one of them holds handles on the freshly-extracted Electron dist long
+# enough to break the directory rename. (Symptom reproduced 3/3; the specific culprit is INFERRED —
 # Controlled Folder Access was checked and is off, and no Defender block events were logged.)
-# Build outside that tree instead:
+# Build outside that tree instead — verified working 2026-07-28:
 #   npx electron-builder --publish never -c.directories.output="$LOCALAPPDATA/LowScramble-build"
-# Left as-is here because the path is correct and portable; only affected setups need the override.
+# Left as-is here because the path is correct and portable; only this machine needs the override.
 
 # The main + preload bundles already contain @lowscramble/core and @lowscramble/ipc (electron-vite
 # is configured to bundle the workspace packages), so the packaged app does not need the monorepo's
@@ -32,6 +32,10 @@ directories:
 files:
   - out/**/*
   - package.json
+  # Written by `prebuild` (scripts/build-stamp.mjs); read back at runtime by electron/buildStamp.ts
+  # from `<app>/build-stamp.json` — the same relative path in dev and inside the asar. Without this
+  # line the installed app is the ONE build that cannot say which commit it is.
+  - build-stamp.json
   - '!**/*.map'
   - '!**/*.ts'
   - '!**/node_modules/@lowscramble/*/dist/**/*.test.js'
@@ -50,9 +54,25 @@ extraResources:
 asarUnpack:
   - '**/node_modules/@napi-rs/**'
 
-# GitHub Releases on the public repo — electron-updater's GitHub provider reads this with no
-# token needed client-side (public release assets are anonymously readable); only the CI job that
-# *creates* a release needs a token, and GitHub Actions supplies that automatically.
+# ── Update feed ────────────────────────────────────────────────────────────────────────────────
+# GitHub Releases on the PUBLIC MIRROR, never on this private repo. Two reasons, both structural:
+#
+#  1. **No token in the client.** electron-updater reads this feed from inside the shipped app, so a
+#     private-repo feed would need a GitHub token embedded in every installed copy — a credential
+#     with `repo` scope handed to anyone who has the app, which is not a secret at all. Public
+#     release assets are anonymously readable and need none.
+#  2. **The mirror is the audited surface.** `scripts/sync-to-public.sh` strips this repo's personal
+#     references before anything reaches it, so building installers there makes "nothing personal
+#     ships" a property of the pipeline rather than of somebody remembering.
+#
+# Releasing therefore does NOT happen from this repo: `npm run release -- <version>` bumps the
+# workspaces, syncs to the mirror and stops at the mirror's review gate; the tag goes on the MIRROR,
+# whose `.github/workflows/release.yml` builds the three-OS matrix and publishes. This repo has no
+# release workflow on purpose — it structurally cannot publish.
+#
+# ⚠ `Baurenz/LowScramble-public` must actually BE public for the feed to resolve. While it is
+# private, an anonymous read of its releases API is a 404, which the app reports as an update error
+# (`describeFeedError` in electron/autoUpdate.ts names the real cause rather than the status code).
 publish:
   provider: github
   owner: Baurenz
@@ -100,8 +120,8 @@ win:
 
 nsis:
   # electron-builder's own NSIS default is "${productName} Setup ${version}.${ext}" — WITH spaces.
-  # Every other target here already avoids them (see appImage's artifactName below); this is the
-  # one electron-builder itself defaults away from that convention, so it needs an explicit override.
+  # Every other target here already avoids them (see appImage's artifactName above); NSIS is the one
+  # electron-builder itself defaults away from that convention, so it needs an explicit override.
   artifactName: ${productName}-Setup-${version}.${ext}
   oneClick: false
   perMachine: false
@@ -116,16 +136,18 @@ mac:
       arch:
         - arm64
         - x64
-    # electron-updater's macOS mechanism (Squirrel.Mac) only knows how to apply a .zip, not a
-    # .dmg — the dmg stays the human-facing manual download, the zip is the auto-update artifact.
+    # electron-updater's macOS mechanism (Squirrel.Mac) only knows how to apply a .zip, not a .dmg —
+    # the dmg stays the human-facing manual download, the zip is what an auto-update would consume.
+    # Published even though macOS auto-install is off today, so turning it on later needs a signing
+    # identity and nothing else.
     - target: zip
       arch:
         - arm64
         - x64
   category: public.app-category.utilities
   icon: build/icon.png
-  # Code signing / notarisation are deliberately deferred (ROADMAP Phase 1 task 9). This isn't just
-  # missing polish: Gatekeeper and Squirrel.Mac both refuse to apply an update to an unsigned app,
-  # so auto-install stays disabled on macOS (apps/desktop/electron/autoUpdate.ts) until this exists
-  # — the app only checks and links to a manual download there. Revisit together.
+  # Code signing / notarisation are deliberately deferred (ROADMAP Phase 1 task 9). This is not just
+  # missing polish: Gatekeeper and Squirrel.Mac BOTH refuse to apply an update to an unsigned app, so
+  # auto-install stays disabled on macOS (electron/autoUpdate.ts's `installCapability`) until an
+  # identity exists — the app only checks there and links to a manual download. Revisit together.
   identity: null

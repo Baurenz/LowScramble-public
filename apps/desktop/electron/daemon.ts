@@ -7,6 +7,7 @@ import {
   type ControlRequest,
   type ControlResponse,
   type ControlSocketTarget,
+  type DaemonStatus,
 } from '@lowscramble/ipc';
 import type { ConnectionInput, ConnectionStatus, DaemonConnectionState } from './bridge-api.js';
 import type { ConnectionStore } from './connection.js';
@@ -24,6 +25,8 @@ const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
 /** Upper bound on the initial health probe of a new target — see doConnect(). */
 const CONNECT_HEALTH_TIMEOUT_MS = 8_000;
+/** Upper bound on one overview-screen status fetch — see fetchStatusFor(). */
+const OVERVIEW_STATUS_TIMEOUT_MS = 8_000;
 
 type EventListener = (event: ControlEvent) => void;
 type StateListener = (status: ConnectionStatus) => void;
@@ -214,6 +217,68 @@ export class DaemonBridge {
       info: await this.connections.info(),
       ...(healthy ? {} : { lastError: 'Daemon did not answer a health check.' }),
     };
+  }
+
+  /**
+   * One-shot `status` fetch against a device the connection switcher already knows about — the
+   * overview screen's building block. Same shape as {@link testValues}: a fresh, disposable
+   * `ControlClient` that never touches `this.client`/`this.state`, so probing every known device in
+   * parallel can never step on the connection this window is actually driving, and never starts an
+   * event stream or health-poll timer for a device the window isn't driving.
+   *
+   * Deliberately does not require a token from the caller — the renderer never holds one (ADR-0007),
+   * so this resolves it itself from the OS keychain exactly like `testValues` does, keyed by host+
+   * port. A device with no saved token comes back as an explicit "no token" result rather than an
+   * opaque connection failure, so the overview screen can say "needs a token" instead of "offline".
+   */
+  async fetchStatusFor(input: ConnectionInput): Promise<ControlResponse<DaemonStatus>> {
+    let target: ControlSocketTarget;
+    let token: string | undefined;
+    try {
+      if (input.mode === 'tailscale') {
+        const host = input.host?.trim() ?? '';
+        const port = input.port ?? DEFAULT_TAILSCALE_PORT;
+        assertTailscaleRange(host);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) {
+          throw new Error(`Invalid port: ${String(input.port)}`);
+        }
+        target = { kind: 'tcp', host, port };
+        token = input.token && input.token !== '' ? input.token : await this.connections.tokenFor(host, port);
+        if (token === undefined) {
+          return { ok: false, error: { code: 'unauthorized', message: 'No saved token for this device.' } };
+        }
+      } else {
+        target = controlSocketPath();
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error: { code: 'bad_request', message: err instanceof Error ? err.message : String(err) },
+      };
+    }
+
+    const client = new ControlClient({ target, ...(token !== undefined ? { token } : {}) });
+    try {
+      // Bounded for the same reason `doConnect` bounds its health probe: `ControlClient.request`
+      // sets no timeout on the underlying http.request, so a peer that ACCEPTS a connection and
+      // then never answers would leave this pending for ever. The overview screen fires one of
+      // these per device on every visit and every Refresh click, so an unbounded version would
+      // strand a dangling request per attempt and leave that card reading "Checking…" permanently.
+      return await Promise.race([
+        client.request<DaemonStatus>({ op: 'status' }),
+        new Promise<ControlResponse<DaemonStatus>>((resolve) =>
+          setTimeout(
+            () => resolve({ ok: false, error: { code: 'bridge_down', message: 'Timed out.' } }),
+            OVERVIEW_STATUS_TIMEOUT_MS,
+          ).unref?.(),
+        ),
+      ]);
+    } catch (err) {
+      return {
+        ok: false,
+        error: { code: 'bridge_down', message: err instanceof Error ? err.message : String(err) },
+      };
+    }
   }
 
   // ── internals ─────────────────────────────────────────────────────────────

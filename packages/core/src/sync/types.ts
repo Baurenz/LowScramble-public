@@ -68,6 +68,15 @@ export interface SyncProgressSnapshot {
   etaSeconds?: number;
   speedBps?: number;
   currentFile?: string;
+  /**
+   * Total size of the local folder, when it could be measured. Everything else here is per-RUN;
+   * this is the only figure that lets a client say how much of the folder is stored overall. See
+   * the wire type's `sourceTotalBytes` for the derivation, and `folderSize.ts` for why it can be
+   * absent or incomplete.
+   */
+  sourceTotalBytes?: number;
+  /** `false` when the measuring walk was cut short — the total is a lower bound. */
+  sourceTotalComplete?: boolean;
 }
 
 /**
@@ -234,4 +243,17 @@ export interface SyncTarget {
   remoteName: string;
   /** Complete child environment. Never log. */
   env: Record<string, string>;
+  /**
+   * Folder on this remote under which backup-mode deletions are parked. Omit for the remote root.
+   *
+   * Only a target whose remote is NOT already scoped to what LowScramble manages needs to set this
+   * — see `BackupArgsInput.trashRoot` for why a direct SSH target does and a vault does not.
+   */
+  trashRoot?: string;
+  /**
+   * How many files this destination can usefully take at once. Omit for rclone's default.
+   *
+   * A property of the far end's disk, not of the engine — see `CommonArgsInput.transfers`.
+   */
+  transfers?: number;
 }

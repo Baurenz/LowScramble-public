@@ -401,9 +401,17 @@ export async function execute(plan: CommandPlan, ctx: RunContext): Promise<numbe
     }
 
     case 'settings.set': {
-      await call<'settings.set'>(ctx, { op: 'settings.set', patch: plan.patch });
+      const res = await call<'settings.set'>(ctx, { op: 'settings.set', patch: plan.patch });
       const [key, value] = Object.entries(plan.patch)[0] ?? ['', ''];
-      ok(ctx, { ok: true, patch: plan.patch }, `${key} = ${String(value)}`);
+      // A field that is stored but not yet in effect must say so. Reporting only "key = value"
+      // would tell the user the daemon is now using a binary it will not pick up until it restarts.
+      const pending = res.restartRequired ?? [];
+      const note =
+        pending.length > 0
+          ? ` (takes effect when the daemon restarts: ${pending.join(', ')})`
+          : '';
+      ok(ctx, { ok: true, patch: plan.patch, ...(pending.length > 0 ? { restartRequired: pending } : {}) },
+        `${key} = ${value === null ? '(resolve via PATH)' : String(value)}${note}`);
       return EXIT_OK;
     }
   }

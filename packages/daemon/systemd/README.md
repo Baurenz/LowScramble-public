@@ -10,7 +10,19 @@ process that can read every home directory on the box.
 ```sh
 cd ~/git/LowScramble
 npm install
-npx tsc -b packages/core packages/ipc packages/daemon packages/cli
+npm run build -w @lowscramble/core -w @lowscramble/ipc -w @lowscramble/daemon -w @lowscramble/cli
+```
+
+**`npm run build`, not a bare `npx tsc -b`.** The daemon package's `prebuild` writes
+`build-stamp.json` — the commit sha and build time this deployment was made from — which the daemon
+reports in `status` and which the desktop app shows when you hover its version. `tsc -b` compiles
+the same code but skips that step, and the machine then cannot say when it was deployed. Confirm it
+before enabling the unit:
+
+```sh
+node packages/daemon/dist/index.js --version
+# 0.3.0
+# built 2026-08-21T01:07:39.252Z from 4454c3f75a1f2beedfaaf9576f865610eaae045f
 ```
 
 `systemd/launch.sh` finds `../dist/index.js` relative to itself, so the unit needs no other paths.

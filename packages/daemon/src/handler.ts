@@ -20,19 +20,31 @@
  */
 
 import type {
+  BackupRetention,
   ControlErrorCode,
   ControlHandler,
   ControlOp,
   ControlRequest,
   ControlResponse,
   DeviceSettingsPatch,
+  DirectFolderAddInput,
+  DirectFolderPatch,
+  DirectTargetCreateInput,
+  DirectTargetPatch,
   FolderAddInput,
   FolderPatch,
+  MachineBackupCreateInput,
+  MachineBackupExecutor,
+  MachineBackupPatch,
+  MachineOs,
   QuotaChoice,
   VaultCreateInput,
   VaultPatch,
 } from '@lowscramble/ipc';
 import type { CryptOptions, UploadPriority, VaultMode } from '@lowscramble/core';
+// Values, not types: the two brake floors are re-checked here so a bad number is refused at the
+// wire before it ever reaches core's own validation — and there is exactly one definition of them.
+import { MIN_DAILY_BUDGET_BYTES, MIN_RESERVE_BYTES, normaliseLocalPath } from '@lowscramble/core';
 import { ControlError, toControlError } from './errors.js';
 import { nullLogger, type LoggerLike } from './logging.js';
 import type { DaemonPorts } from './ports.js';
@@ -60,6 +72,25 @@ export const CONTROL_OPS = [
   'sync.resync',
   'sync.decide',
   'sync.unstage',
+  'direct.target.list',
+  'direct.target.create',
+  'direct.target.update',
+  'direct.target.remove',
+  'direct.folder.add',
+  'direct.folder.update',
+  'direct.folder.remove',
+  'direct.sync.now',
+  'direct.sync.cancel',
+  'backup.list',
+  'backup.create',
+  'backup.update',
+  'backup.remove',
+  'backup.now',
+  'backup.cancel',
+  'backup.restorePoints',
+  'backup.browse',
+  'backup.restore',
+  'backup.restore.cancel',
   'conflict.list',
   'conflict.resolve',
   'settings.get',
@@ -99,6 +130,25 @@ const MUTATING_OPS = new Set<ControlOp>([
   'sync.decide',
   // Writes the hold file too — and must not interleave with the `sync.decide` that set the staging.
   'sync.unstage',
+  'direct.target.create',
+  'direct.target.update',
+  'direct.target.remove',
+  'direct.folder.add',
+  'direct.folder.update',
+  'direct.folder.remove',
+  'backup.create',
+  'backup.update',
+  'backup.remove',
+  // `backup.now` writes the run record and spends real upload allowance; `backup.cancel` must not
+  // interleave with the `backup.now` that started the run it is trying to stop.
+  'backup.now',
+  'backup.cancel',
+  // A restore writes to the filesystem and monopolises the repository connection, so it is
+  // serialised exactly like `backup.now` — two concurrent restores into overlapping targets would
+  // race each other file by file, and `backup.restore.cancel` must not interleave with the
+  // `backup.restore` that started the run it is trying to stop.
+  'backup.restore',
+  'backup.restore.cancel',
   'conflict.resolve',
   'settings.set',
   'bridge.restart',
@@ -117,6 +167,24 @@ const MAX_PASSPHRASE_CHARS = 4_096;
 const MAX_EXCLUDES = 200;
 const MAX_EXCLUDE_CHARS = 1_024;
 const MAX_ACTIVITY_LIMIT = 500;
+/** A retention window of five points needs nothing like this; the cap is only anti-abuse. */
+const MAX_RESTORE_POINT_LIMIT = 1_000;
+/**
+ * Entries one `backup.browse` may return.
+ *
+ * A directory listing, not a tree walk: `C:\Windows\System32` alone holds tens of thousands of
+ * files, and every entry crosses the control API and then the renderer. A client pages by browsing
+ * into a subdirectory, which is also the only shape `restic ls` answers cheaply.
+ */
+const MAX_SNAPSHOT_ENTRIES = 5_000;
+/** Paths one restore may name. Each becomes an `--include` on a command line. */
+const MAX_RESTORE_INCLUDES = 200;
+/** Source paths for one machine. A whole-machine backup normally has exactly one. */
+const MAX_SOURCE_PATHS = 64;
+/** 1 TB — far beyond any daily account cap, so anything larger is a typo, not a budget. */
+const MAX_BACKUP_BYTES = 1024 ** 4;
+/** restic's retention counters. Ten years of dailies is already absurd. */
+const MAX_RETENTION_COUNT = 3_650;
 /** One year — an interval beyond this is a typo, not a schedule. */
 const MAX_INTERVAL_SECONDS = 31_536_000;
 const MAX_BANDWIDTH_KIBPS = 10 ** 9;
@@ -324,6 +392,126 @@ async function dispatch(ports: DaemonPorts, request: ControlRequest): Promise<un
       );
       return { ok: true } as const;
 
+    case 'direct.target.list':
+      return { targets: await ports.listDirectTargets() };
+
+    case 'direct.target.create':
+      return { target: await ports.createDirectTarget(directTargetCreateInput(request.input)) };
+
+    case 'direct.target.update':
+      return {
+        target: await ports.updateDirectTarget(
+          str(request.targetId, 'targetId', MAX_ID_CHARS),
+          directTargetPatch(request.patch),
+        ),
+      };
+
+    case 'direct.target.remove':
+      await ports.removeDirectTarget(str(request.targetId, 'targetId', MAX_ID_CHARS));
+      return { ok: true } as const;
+
+    case 'direct.folder.add':
+      return { pair: await ports.addDirectFolder(directFolderAddInput(request.input)) };
+
+    case 'direct.folder.update':
+      return {
+        pair: await ports.updateDirectFolder(
+          str(request.targetId, 'targetId', MAX_ID_CHARS),
+          str(request.pairId, 'pairId', MAX_ID_CHARS),
+          directFolderPatch(request.patch),
+        ),
+      };
+
+    case 'direct.folder.remove':
+      await ports.removeDirectFolder(
+        str(request.targetId, 'targetId', MAX_ID_CHARS),
+        str(request.pairId, 'pairId', MAX_ID_CHARS),
+      );
+      return { ok: true } as const;
+
+    case 'direct.sync.now':
+      return {
+        jobIds: await ports.directSyncNow(
+          str(request.targetId, 'targetId', MAX_ID_CHARS),
+          optStr(request.pairId, 'pairId', MAX_ID_CHARS),
+        ),
+      };
+
+    case 'direct.sync.cancel':
+      return {
+        cancelled: await ports.directCancelSync(
+          str(request.targetId, 'targetId', MAX_ID_CHARS),
+          optStr(request.pairId, 'pairId', MAX_ID_CHARS),
+        ),
+      };
+
+    case 'backup.list':
+      return { machines: await ports.listMachineBackups() };
+
+    case 'backup.create':
+      return { machine: await ports.createMachineBackup(machineBackupCreateInput(request.input)) };
+
+    case 'backup.update':
+      return {
+        machine: await ports.updateMachineBackup(
+          str(request.machineId, 'machineId', MAX_ID_CHARS),
+          machineBackupPatch(request.patch),
+        ),
+      };
+
+    case 'backup.remove':
+      await ports.removeMachineBackup(str(request.machineId, 'machineId', MAX_ID_CHARS));
+      return { ok: true } as const;
+
+    case 'backup.now':
+      return { runId: await ports.runMachineBackup(str(request.machineId, 'machineId', MAX_ID_CHARS)) };
+
+    case 'backup.cancel':
+      return {
+        cancelled: await ports.cancelMachineBackup(str(request.machineId, 'machineId', MAX_ID_CHARS)),
+      };
+
+    case 'backup.restorePoints': {
+      const machineId = str(request.machineId, 'machineId', MAX_ID_CHARS);
+      return {
+        machineId,
+        restorePoints: await ports.listRestorePoints(
+          machineId,
+          optInt(request.limit, 'limit', 1, MAX_RESTORE_POINT_LIMIT),
+        ),
+      };
+    }
+
+    case 'backup.browse': {
+      const machineId = str(request.machineId, 'machineId', MAX_ID_CHARS);
+      return ports.browseRestorePoint({
+        machineId,
+        snapshotId: str(request.snapshotId, 'snapshotId', MAX_ID_CHARS),
+        ...(request.path !== undefined ? { path: str(request.path, 'path', MAX_PATH_CHARS) } : {}),
+        ...(optInt(request.limit, 'limit', 1, MAX_SNAPSHOT_ENTRIES) !== undefined
+          ? { limit: optInt(request.limit, 'limit', 1, MAX_SNAPSHOT_ENTRIES) as number }
+          : {}),
+      });
+    }
+
+    case 'backup.restore': {
+      const include = optRestorePaths(request.include, 'include');
+      return ports.restoreFromBackup({
+        machineId: str(request.machineId, 'machineId', MAX_ID_CHARS),
+        snapshotId: str(request.snapshotId, 'snapshotId', MAX_ID_CHARS),
+        target: absolutePath(request.target, 'target'),
+        ...(include !== undefined ? { include } : {}),
+        ...(optBool(request.dryRun, 'dryRun') !== undefined ? { dryRun: request.dryRun as boolean } : {}),
+        ...(optBool(request.verify, 'verify') !== undefined ? { verify: request.verify as boolean } : {}),
+        ...(optBool(request.allowNonEmpty, 'allowNonEmpty') !== undefined
+          ? { allowNonEmpty: request.allowNonEmpty as boolean }
+          : {}),
+      });
+    }
+
+    case 'backup.restore.cancel':
+      return { cancelled: await ports.cancelRestore(str(request.machineId, 'machineId', MAX_ID_CHARS)) };
+
     case 'conflict.list':
       return { conflicts: ports.listConflicts(optStr(request.vaultId, 'vaultId', MAX_ID_CHARS)) };
 
@@ -345,8 +533,7 @@ async function dispatch(ports: DaemonPorts, request: ControlRequest): Promise<un
       return ports.getSettings();
 
     case 'settings.set':
-      await ports.patchSettings(settingsPatch(request.patch));
-      return { ok: true } as const;
+      return ports.patchSettings(settingsPatch(request.patch));
 
     case 'fs.list':
       return ports.listDirectory(str(request.path, 'path', MAX_PATH_CHARS));
@@ -489,6 +676,52 @@ function optExcludes(value: unknown, field: string): string[] | undefined {
   return value.map((entry, index) => str(entry, `${field}[${String(index)}]`, MAX_EXCLUDE_CHARS));
 }
 
+/**
+ * The `include` list of a restore: absolute paths, bounded in both count and length.
+ *
+ * Bounded in count because each one becomes an `--include` on a command line, and an unbounded list
+ * from the wire is an unbounded argv. The paths themselves are only *shape*-checked here — the
+ * translation into restic's own `/C/...` snapshot form, and the refusal of anything that is not a
+ * path at all, is `snapshotPathFor`'s job in core, which is where the one definition of that rule
+ * lives.
+ */
+/**
+ * An absolute filesystem path on the DAEMON's machine.
+ *
+ * Checked here as well as in `Daemon.restoreFromBackup`, and it is not belt-and-braces: the daemon
+ * calls `resolve()` on this value, which silently anchors a relative path to whatever directory the
+ * daemon started in. Under the systemd unit that is the checked-out source tree, so a `target` of
+ * `recovered` — an easy typo, and the GUI's field is free text — would restore a whole-machine
+ * snapshot into the repository. Refusing at the wire is the only place the caller is told which of
+ * the two things they meant.
+ *
+ * Both separator styles are accepted because the daemon may be on either OS (`/srv/x`, `C:\x`,
+ * `C:/x`, a UNC path); which of those is actually *usable* is the daemon's own further check.
+ */
+function absolutePath(value: unknown, field: string): string {
+  const raw = str(value, field, MAX_PATH_CHARS).trim();
+  const isAbsolute = raw.startsWith('/') || /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('\\\\');
+  if (!isAbsolute) {
+    throw new ControlError(
+      'bad_request',
+      `${field} must be an absolute path on the machine running the daemon, got ${JSON.stringify(raw)}`,
+    );
+  }
+  return raw;
+}
+
+function optRestorePaths(value: unknown, field: string): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new ControlError('bad_request', `${field} must be an array of strings`);
+  if (value.length > MAX_RESTORE_INCLUDES) {
+    throw new ControlError(
+      'bad_request',
+      `${field} may hold at most ${String(MAX_RESTORE_INCLUDES)} paths`,
+    );
+  }
+  return value.map((entry, index) => str(entry, `${field}[${String(index)}]`, MAX_PATH_CHARS));
+}
+
 function obj(value: unknown, field: string): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     throw new ControlError('bad_request', `${field} must be an object`);
@@ -587,6 +820,189 @@ function folderPatch(value: unknown): FolderPatch {
   };
 }
 
+function directTargetCreateInput(value: unknown): DirectTargetCreateInput {
+  const raw = obj(value, 'input');
+  const port = optInt(raw['port'], 'input.port', 1, 65535);
+  const knownHostsFile = optStr(raw['knownHostsFile'], 'input.knownHostsFile', MAX_PATH_CHARS);
+  const remoteBasePath = optStr(raw['defaultRemoteBasePath'], 'input.defaultRemoteBasePath', MAX_PATH_CHARS);
+  const transfers = optInt(raw['transfers'], 'input.transfers', 1, 32);
+  const localMirrorUnc = optStr(raw['localMirrorUnc'], 'input.localMirrorUnc', MAX_PATH_CHARS);
+  return {
+    displayName: str(raw['displayName'], 'input.displayName', MAX_NAME_CHARS),
+    host: str(raw['host'], 'input.host', MAX_NAME_CHARS),
+    sshUser: str(raw['sshUser'], 'input.sshUser', MAX_NAME_CHARS),
+    ...(port !== undefined ? { port } : {}),
+    sshKeyPath: str(raw['sshKeyPath'], 'input.sshKeyPath', MAX_PATH_CHARS),
+    ...(knownHostsFile !== undefined ? { knownHostsFile } : {}),
+    ...(remoteBasePath !== undefined ? { defaultRemoteBasePath: remoteBasePath } : {}),
+    ...(transfers !== undefined ? { transfers } : {}),
+    ...(localMirrorUnc !== undefined ? { localMirrorUnc } : {}),
+  };
+}
+
+function directTargetPatch(value: unknown): DirectTargetPatch {
+  const raw = obj(value, 'patch');
+  const displayName = optStr(raw['displayName'], 'patch.displayName', MAX_NAME_CHARS);
+  const host = optStr(raw['host'], 'patch.host', MAX_NAME_CHARS);
+  const sshUser = optStr(raw['sshUser'], 'patch.sshUser', MAX_NAME_CHARS);
+  // `null` clears the field back to its default; only validate a real port number.
+  const port = raw['port'] === null ? null : optInt(raw['port'], 'patch.port', 1, 65535);
+  const sshKeyPath = optStr(raw['sshKeyPath'], 'patch.sshKeyPath', MAX_PATH_CHARS);
+  const knownHostsFile =
+    raw['knownHostsFile'] === null
+      ? null
+      : optStr(raw['knownHostsFile'], 'patch.knownHostsFile', MAX_PATH_CHARS);
+  const remoteBasePath = optStr(raw['defaultRemoteBasePath'], 'patch.defaultRemoteBasePath', MAX_PATH_CHARS);
+  const transfers = raw['transfers'] === null ? null : optInt(raw['transfers'], 'patch.transfers', 1, 32);
+  const localMirrorUnc =
+    raw['localMirrorUnc'] === null ? null : optStr(raw['localMirrorUnc'], 'patch.localMirrorUnc', MAX_PATH_CHARS);
+  return {
+    ...(displayName !== undefined ? { displayName } : {}),
+    ...(host !== undefined ? { host } : {}),
+    ...(sshUser !== undefined ? { sshUser } : {}),
+    ...(port !== undefined ? { port } : {}),
+    ...(sshKeyPath !== undefined ? { sshKeyPath } : {}),
+    ...(knownHostsFile !== undefined ? { knownHostsFile } : {}),
+    ...(remoteBasePath !== undefined ? { defaultRemoteBasePath: remoteBasePath } : {}),
+    ...(transfers !== undefined ? { transfers } : {}),
+    ...(localMirrorUnc !== undefined ? { localMirrorUnc } : {}),
+  };
+}
+
+function directFolderAddInput(value: unknown): DirectFolderAddInput {
+  const raw = obj(value, 'input');
+  const remoteSubpath = optStr(raw['remoteSubpath'], 'input.remoteSubpath', MAX_PATH_CHARS);
+  const excludes = optExcludes(raw['excludes'], 'input.excludes');
+  const enabled = optBool(raw['enabled'], 'input.enabled');
+  return {
+    targetId: str(raw['targetId'], 'input.targetId', MAX_ID_CHARS),
+    localPath: str(raw['localPath'], 'input.localPath', MAX_PATH_CHARS),
+    ...(remoteSubpath !== undefined ? { remoteSubpath } : {}),
+    ...(excludes !== undefined ? { excludes } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+  };
+}
+
+function directFolderPatch(value: unknown): DirectFolderPatch {
+  const raw = obj(value, 'patch');
+  const enabled = optBool(raw['enabled'], 'patch.enabled');
+  const excludes = optExcludes(raw['excludes'], 'patch.excludes');
+  const remoteSubpath = optStr(raw['remoteSubpath'], 'patch.remoteSubpath', MAX_PATH_CHARS);
+  return {
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(excludes !== undefined ? { excludes } : {}),
+    ...(remoteSubpath !== undefined ? { remoteSubpath } : {}),
+  };
+}
+
+// ── machine backups ────────────────────────────────────────────────────────────
+
+function machineBackupCreateInput(value: unknown): MachineBackupCreateInput {
+  const raw = obj(value, 'input');
+  const repoPath = optStr(raw['repoPath'], 'input.repoPath', MAX_PATH_CHARS);
+  const excludes = optExcludes(raw['excludes'], 'input.excludes');
+  const enabled = optBool(raw['enabled'], 'input.enabled');
+  // Floors, not zero: `reserveBytes: 0` is what an empty form posts, and it silently deletes the
+  // 2 GB hard stop that keeps a whole-machine seed out of the non-retryable quota 403. Refused
+  // rather than clamped, like every other bound in this file.
+  const dailyBudgetBytes = optInt(
+    raw['dailyBudgetBytes'],
+    'input.dailyBudgetBytes',
+    MIN_DAILY_BUDGET_BYTES,
+    MAX_BACKUP_BYTES,
+  );
+  const reserveBytes = optInt(raw['reserveBytes'], 'input.reserveBytes', MIN_RESERVE_BYTES, MAX_BACKUP_BYTES);
+  const retention = optRetention(raw['retention'], 'input.retention');
+  const executor = optExecutor(raw['executor'], 'input.executor');
+  return {
+    displayName: str(raw['displayName'], 'input.displayName', MAX_NAME_CHARS),
+    os: machineOs(raw['os'], 'input.os'),
+    ...(repoPath !== undefined ? { repoPath } : {}),
+    sourcePaths: sourcePaths(raw['sourcePaths'], 'input.sourcePaths'),
+    ...(excludes !== undefined ? { excludes } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(dailyBudgetBytes !== undefined ? { dailyBudgetBytes } : {}),
+    ...(reserveBytes !== undefined ? { reserveBytes } : {}),
+    ...(retention !== undefined ? { retention } : {}),
+    ...(executor !== undefined ? { executor } : {}),
+  };
+}
+
+function machineBackupPatch(value: unknown): MachineBackupPatch {
+  const raw = obj(value, 'patch');
+  const displayName = optStr(raw['displayName'], 'patch.displayName', MAX_NAME_CHARS);
+  const paths = raw['sourcePaths'] === undefined ? undefined : sourcePaths(raw['sourcePaths'], 'patch.sourcePaths');
+  const excludes = optExcludes(raw['excludes'], 'patch.excludes');
+  const enabled = optBool(raw['enabled'], 'patch.enabled');
+  // Same floors as on create — an edit is the likelier way to zero the reserve by accident.
+  const dailyBudgetBytes = optInt(
+    raw['dailyBudgetBytes'],
+    'patch.dailyBudgetBytes',
+    MIN_DAILY_BUDGET_BYTES,
+    MAX_BACKUP_BYTES,
+  );
+  const reserveBytes = optInt(raw['reserveBytes'], 'patch.reserveBytes', MIN_RESERVE_BYTES, MAX_BACKUP_BYTES);
+  const retention = optRetention(raw['retention'], 'patch.retention');
+  const executor = optExecutor(raw['executor'], 'patch.executor');
+  return {
+    ...(displayName !== undefined ? { displayName } : {}),
+    ...(paths !== undefined ? { sourcePaths: paths } : {}),
+    ...(excludes !== undefined ? { excludes } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(dailyBudgetBytes !== undefined ? { dailyBudgetBytes } : {}),
+    ...(reserveBytes !== undefined ? { reserveBytes } : {}),
+    ...(retention !== undefined ? { retention } : {}),
+    ...(executor !== undefined ? { executor } : {}),
+  };
+}
+
+function machineOs(value: unknown, field: string): MachineOs {
+  if (value !== 'windows' && value !== 'linux' && value !== 'macos' && value !== 'other') {
+    throw new ControlError('bad_request', `${field} must be windows|linux|macos|other`);
+  }
+  return value;
+}
+
+function sourcePaths(value: unknown, field: string): string[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new ControlError('bad_request', `${field} must be a non-empty array of absolute paths`);
+  }
+  if (value.length > MAX_SOURCE_PATHS) {
+    throw new ControlError('bad_request', `${field} may hold at most ${String(MAX_SOURCE_PATHS)} paths`);
+  }
+  return value.map((entry, index) => str(entry, `${field}[${String(index)}]`, MAX_PATH_CHARS));
+}
+
+function optRetention(value: unknown, field: string): BackupRetention | undefined {
+  if (value === undefined) return undefined;
+  const raw = obj(value, field);
+  const keepDaily = optInt(raw['keepDaily'], `${field}.keepDaily`, 0, MAX_RETENTION_COUNT);
+  const keepWeekly = optInt(raw['keepWeekly'], `${field}.keepWeekly`, 0, MAX_RETENTION_COUNT);
+  if (keepDaily === undefined || keepWeekly === undefined) {
+    throw new ControlError('bad_request', `${field} needs both keepDaily and keepWeekly`);
+  }
+  // Refused here as well as in core: a policy that keeps nothing deletes every restore point the
+  // machine has on the next retention run, and "0/0" is exactly what an empty form posts.
+  if (keepDaily + keepWeekly < 1) {
+    throw new ControlError('bad_request', `${field} must keep at least one snapshot`);
+  }
+  return { keepDaily, keepWeekly };
+}
+
+function optExecutor(value: unknown, field: string): MachineBackupExecutor | undefined {
+  if (value === undefined) return undefined;
+  const raw = obj(value, field);
+  if (raw['kind'] === 'self') return { kind: 'self' };
+  if (raw['kind'] !== 'mounted') {
+    throw new ControlError('bad_request', `${field}.kind must be self|mounted`);
+  }
+  return {
+    kind: 'mounted',
+    snapshotHost: str(raw['snapshotHost'], `${field}.snapshotHost`, MAX_NAME_CHARS),
+    mountPath: str(raw['mountPath'], `${field}.mountPath`, MAX_PATH_CHARS),
+  };
+}
+
 function optPriority(value: unknown, field: string): UploadPriority | undefined {
   if (value === undefined) return undefined;
   if (value !== 'first' && value !== 'normal' && value !== 'last') {
@@ -595,8 +1011,46 @@ function optPriority(value: unknown, field: string): UploadPriority | undefined 
   return value;
 }
 
+/**
+ * Every field `settings.set` will persist. Anything else in the patch is REFUSED by name.
+ *
+ * This function rebuilds the patch field by field, so a field missing from this list is silently
+ * discarded — `{patch: {resticPath: "…"}}` answered `ok` and wrote nothing, verified live. An
+ * accepted-but-ignored write is worse than a rejected one: the caller cannot tell it apart from a
+ * successful one, and the setting it was trying to fix stays broken with no error to look up. The
+ * `satisfies` clause makes the list unable to name a field the contract does not have; the
+ * exhaustive destructure in `Daemon.patchSettings` covers the other direction.
+ */
+const SETTINGS_PATCH_FIELDS = [
+  'deviceName',
+  'bandwidthKiBps',
+  'autoSyncEnabled',
+  'launchAtLogin',
+  'quotaCeilingFraction',
+  'rclonePath',
+  'scrambleCliPath',
+  'resticPath',
+] as const satisfies readonly (keyof DeviceSettingsPatch)[];
+
 function settingsPatch(value: unknown): DeviceSettingsPatch {
   const raw = obj(value, 'patch');
+  const unknown = Object.keys(raw).filter(
+    (key) => !(SETTINGS_PATCH_FIELDS as readonly string[]).includes(key),
+  );
+  if (unknown.length > 0) {
+    // Named, not just counted: the whole point is that the caller learns *which* field did not
+    // land. Keys are attacker-shaped, so they go through the same control-character check as any
+    // other string that reaches a message (CWE-150) and are capped in number.
+    const listed = unknown
+      .slice(0, 8)
+      .map((key) => JSON.stringify(str(key, 'patch key', MAX_NAME_CHARS)))
+      .join(', ');
+    throw new ControlError(
+      'bad_request',
+      `patch has ${String(unknown.length)} field(s) this daemon cannot set: ${listed}. ` +
+        `Settable: ${SETTINGS_PATCH_FIELDS.join(', ')}.`,
+    );
+  }
   const deviceName = optStr(raw['deviceName'], 'patch.deviceName', MAX_NAME_CHARS);
   const autoSyncEnabled = optBool(raw['autoSyncEnabled'], 'patch.autoSyncEnabled');
   const launchAtLogin = optBool(raw['launchAtLogin'], 'patch.launchAtLogin');
@@ -605,13 +1059,46 @@ function settingsPatch(value: unknown): DeviceSettingsPatch {
   const bandwidth =
     rawBandwidth === null ? null : optInt(rawBandwidth, 'patch.bandwidthKiBps', 0, MAX_BANDWIDTH_KIBPS);
   const ceiling = optCeilingFraction(raw['quotaCeilingFraction']);
+  const rclonePath = optBinaryPath(raw['rclonePath'], 'patch.rclonePath');
+  const scrambleCliPath = optBinaryPath(raw['scrambleCliPath'], 'patch.scrambleCliPath');
+  const resticPath = optBinaryPath(raw['resticPath'], 'patch.resticPath');
   return {
     ...(deviceName !== undefined ? { deviceName } : {}),
     ...(bandwidth !== undefined ? { bandwidthKiBps: bandwidth } : {}),
     ...(autoSyncEnabled !== undefined ? { autoSyncEnabled } : {}),
     ...(launchAtLogin !== undefined ? { launchAtLogin } : {}),
     ...(ceiling !== undefined ? { quotaCeilingFraction: ceiling } : {}),
+    ...(rclonePath !== undefined ? { rclonePath } : {}),
+    ...(scrambleCliPath !== undefined ? { scrambleCliPath } : {}),
+    ...(resticPath !== undefined ? { resticPath } : {}),
   };
+}
+
+/**
+ * An absolute path to an external binary, or `null` for "resolve it via `PATH`".
+ *
+ * `''` normalises to `null` so a GUI clearing a text field and a CLI saying `none` mean the same
+ * stored state. Normalised through core's own `normaliseLocalPath` — the exact function the
+ * settings loader applies to these three fields (`absolutePathOrDrop`) — so a `settings.get`
+ * straight after a `settings.set` reads back the same string, and a relative path is refused here
+ * instead of being resolved against whatever directory the daemon happens to have started in.
+ *
+ * Deliberately NOT checked for existence: the daemon must stay settable while the binary is being
+ * installed, and a path that is wrong surfaces as a named spawn failure on first use.
+ */
+function optBinaryPath(value: unknown, field: string): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  const text = str(value, field, MAX_PATH_CHARS);
+  if (text.trim().length === 0) return null;
+  try {
+    return normaliseLocalPath(text, field);
+  } catch {
+    throw new ControlError(
+      'bad_request',
+      `${field} must be an absolute path to the binary, or null to resolve it via PATH`,
+    );
+  }
 }
 
 /**

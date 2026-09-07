@@ -1,10 +1,12 @@
 import type {
   CryptOptions,
-  FolderPair,
   VaultEncryption,
   VaultMode,
   VaultSchedule,
 } from '../vaults/types.js';
+import type { DirectTarget } from '../direct/types.js';
+import type { MachineBackup } from '../backup/types.js';
+import type { SyncFolder } from '../folders/types.js';
 
 /**
  * Settings split into two disjoint shapes so that **secrets and device-local paths cannot leak
@@ -58,8 +60,27 @@ export interface DeviceSettings {
   schemaVersion: number;
   deviceId: string;
   deviceName: string;
-  /** Per-vault folder pairs on THIS device, keyed by vault id. */
-  folderPairs: Record<string, FolderPair[]>;
+  /**
+   * Every folder synced from this device, to however many destinations it has — see
+   * `folders/types.ts`. Device-local, same reasoning as the `FolderPair`/`DirectFolderPair` this
+   * replaced: `localPath` is an absolute path on THIS machine, and `global.json` may never carry
+   * one (`assertGlobalIsSyncSafe`).
+   */
+  folders: SyncFolder[];
+  /**
+   * SSH-reachable machines this device syncs straight to — no Scramble Cloud involved. Device-local
+   * only, same reasoning as `folders`: a target's host/SSH-key path describes this machine's own
+   * access to its own hardware, never something to hand to another device via the synced channel.
+   */
+  directTargets: DirectTarget[];
+  /**
+   * Whole machines this daemon captures into a restic repository on Scramble Cloud.
+   *
+   * Device-local for the same reason as everything above it, and one more: a machine backup says
+   * *which daemon runs it*. "Every daemon backs up itself" is only true if the configuration cannot
+   * travel — a synced list would have three daemons each trying to back up `C:/`.
+   */
+  machineBackups: MachineBackup[];
   bandwidthKiBps?: number;
   /**
    * Fraction of the daily upload cap a *planned* run may consume. Default 0.8.
@@ -78,11 +99,21 @@ export interface DeviceSettings {
   rclonePath?: string;
   /** Absolute path to the scramble-cli binary. Empty = resolve via PATH. */
   scrambleCliPath?: string;
+  /**
+   * Absolute path to the restic binary, for machine backups. Empty = resolve via PATH.
+   *
+   * Worth its own setting rather than assuming PATH: restic is usually installed by a package
+   * manager whose shim directory a *service* manager's PATH does not include — the same trap
+   * `systemd/launch.sh` exists for with node and scramble-cli.
+   */
+  resticPath?: string;
   updatedAt: string;
 }
 
 export const GLOBAL_SETTINGS_SCHEMA_VERSION = 3;
-export const DEVICE_SETTINGS_SCHEMA_VERSION = 2;
+/** v5 replaced `folderPairs`/`directFolderPairs` with `folders` (see `folders/types.ts` and the
+ * v4→v5 module docs in `migrations.ts`). `global.json` is unaffected and stays at v3. */
+export const DEVICE_SETTINGS_SCHEMA_VERSION = 5;
 
 /**
  * Location of the synced control area on Scramble.

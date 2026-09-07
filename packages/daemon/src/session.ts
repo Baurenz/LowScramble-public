@@ -1,7 +1,7 @@
 /**
  * The Scramble Cloud session — `login` / `login.verify` / `logout` / "are we logged in".
  *
- * ## What `scramble-cli` actually does (verified against 0.0.13 on a reference Linux install)
+ * ## What `scramble-cli` actually does (verified against 0.0.13 on a reference Linux install, 2026-07-22)
  *
  * `scramble-cli login` has **no password flag and no password environment variable**. It prints
  * `Password: ` and reads the answer, then — when the account has it enabled — prints `2FA Code: `
@@ -37,11 +37,53 @@ export interface AccountInfo {
   usedBytes?: number;
   quotaBytes?: number;
   /**
+   * Epoch ms at which THIS figure came back from Scramble — not when it was last asked for.
+   *
+   * The distinction is the whole point. `scramble-cli info` fails for ordinary reasons (`Error:
+   * fetch failed`, observed twice in one night), and a failed refresh deliberately **keeps** the
+   * previous numbers — a five-minute-old storage bar still beats an empty one. What it must never do
+   * is re-stamp them: the machine-backup brake decides whether to spend 68 GB against this figure,
+   * and an hours-old number carrying a fresh timestamp is not a stale reading, it is a wrong one.
+   * Callers judge usability with {@link accountFigureIsFresh} and nothing else.
+   */
+  observedAt: number;
+  /**
    * The account's daily upload quota **as the server reports it** — every device, plus Scramble's
    * own apps. This is the figure `UploadLedger` was only ever approximating from what this daemon
    * happened to move.
    */
   upload?: { capBytes?: number; usedBytes?: number; remainingBytes?: number; resetAt?: number };
+}
+
+/**
+ * How old the account snapshot may get before it stops counting as the ACCOUNT's own figure.
+ *
+ * Twice the refresh interval ({@link ScrambleSessionOptions.accountTtlMs}, 5 min): a figure this old
+ * has outlived a whole refresh cycle *and* the shortened retry after it, so `info` is not merely
+ * slow, it is failing. Past that line a caller must treat the number as `device-estimate` — a lower
+ * bound — which is what makes a machine backup refuse to start rather than run with no brake.
+ *
+ * Deliberately **not** tight enough to be the in-run brake: at the bridge's measured peak this is
+ * still ~5 GB of uploading. Bounding a run that has gone blind is a separate, much tighter
+ * mechanism (`machineBackups.ts`'s `MAX_UNREADABLE_QUOTA_TICKS`), because the two answer different
+ * questions — "may this figure be quoted as fact" vs. "may this run keep going without one".
+ */
+export const ACCOUNT_FIGURE_MAX_AGE_MS = 600_000;
+
+/**
+ * Whether an account snapshot is recent enough to be stated as the account's own truth.
+ *
+ * A figure stamped in the *future* is a clock that moved, not a fresh reading, and is refused for
+ * the same reason a stale one is: nothing that follows may be worth a non-retryable 403.
+ */
+export function accountFigureIsFresh(
+  info: Pick<AccountInfo, 'observedAt'> | undefined,
+  now: number,
+  maxAgeMs: number = ACCOUNT_FIGURE_MAX_AGE_MS,
+): boolean {
+  if (info === undefined) return false;
+  const age = now - info.observedAt;
+  return age >= 0 && age <= maxAgeMs;
 }
 
 /** Injectable so tests never spawn anything. */
@@ -70,6 +112,15 @@ export interface ScrambleSessionOptions {
   statusTtlMs?: number;
   /** Account/quota cache lifetime — `info` is a network round trip. Default 5 min. */
   accountTtlMs?: number;
+  /**
+   * How long to wait before retrying after a FAILED `info`. Default 1 min, capped at the TTL.
+   *
+   * Shorter than the TTL on purpose: a failed refresh no longer merely leaves the numbers as they
+   * were, it starts them ageing towards {@link ACCOUNT_FIGURE_MAX_AGE_MS}, past which machine
+   * backups refuse to run. Waiting the full five minutes to discover a one-off `fetch failed` has
+   * healed would extend a hiccup into a refusal.
+   */
+  accountRetryMs?: number;
   env?: NodeJS.ProcessEnv;
   spawnImpl?: SessionSpawn;
   now?: () => number;
@@ -98,13 +149,22 @@ export class ScrambleSession {
   readonly #loginTimeoutMs: number;
   readonly #statusTtlMs: number;
   readonly #accountTtlMs: number;
+  readonly #accountRetryMs: number;
   readonly #env: NodeJS.ProcessEnv;
   readonly #spawn: SessionSpawn;
   readonly #now: () => number;
 
   #pending: PendingLogin | undefined;
   #status: { value: SessionInfo; at: number } | undefined;
-  #account: { value: AccountInfo | undefined; at: number } | undefined;
+  /**
+   * The account snapshot and when the NEXT refresh is due.
+   *
+   * `dueAt` is a schedule, never an age: the age of the figure lives in `AccountInfo.observedAt`,
+   * which a failed refresh does not touch. Keeping the two in one field is exactly the defect this
+   * shape exists to prevent — a failing `info` re-stamped the cache entry and an arbitrarily old
+   * number went on being served as the account's own.
+   */
+  #account: { value: AccountInfo | undefined; dueAt: number } | undefined;
   #accountInFlight = false;
 
   constructor(options: ScrambleSessionOptions = {}) {
@@ -116,6 +176,7 @@ export class ScrambleSession {
     this.#loginTimeoutMs = options.loginTimeoutMs ?? 180_000;
     this.#statusTtlMs = options.statusTtlMs ?? 15_000;
     this.#accountTtlMs = options.accountTtlMs ?? 300_000;
+    this.#accountRetryMs = Math.min(options.accountRetryMs ?? 60_000, this.#accountTtlMs);
     this.#env = options.env ?? process.env;
     this.#spawn = options.spawnImpl ?? defaultSpawn;
     this.#now = options.now ?? ((): number => Date.now());
@@ -142,14 +203,17 @@ export class ScrambleSession {
   }
 
   /**
-   * Last known account/quota snapshot, refreshed in the background when stale.
+   * Last known account/quota snapshot, refreshed in the background when due.
    *
    * Deliberately non-blocking: `info` is a network call to Scramble, and `status` (the control op)
    * must stay fast enough to poll.
+   *
+   * **What comes back may be old.** It carries its own `observedAt`; every caller that turns it into
+   * a decision must ask {@link accountFigureIsFresh} first.
    */
   account(): AccountInfo | undefined {
     const cached = this.#account;
-    if (cached === undefined || this.#now() - cached.at >= this.#accountTtlMs) {
+    if (cached === undefined || this.#now() >= cached.dueAt) {
       void this.refreshAccount();
     }
     return cached?.value;
@@ -162,28 +226,45 @@ export class ScrambleSession {
     try {
       const session = await this.status();
       if (!session.loggedIn || session.email === undefined) {
-        this.#account = { value: undefined, at: this.#now() };
+        this.#account = { value: undefined, dueAt: this.#now() + this.#accountTtlMs };
         return undefined;
       }
       const result = await this.#run(['info']);
+      const observedAt = this.#now();
       const usage = parseDriveUsage(result.stdout);
       // Same one `info` call already being made — the daily quota block sits right below the drive
       // usage block, so the authoritative number costs nothing extra.
-      const upload = parseUploadQuota(result.stdout, this.#now());
+      const upload = parseUploadQuota(result.stdout, observedAt);
       const value: AccountInfo = {
         email: session.email,
+        observedAt,
         ...(usage.usedBytes !== undefined ? { usedBytes: usage.usedBytes } : {}),
         ...(usage.quotaBytes !== undefined ? { quotaBytes: usage.quotaBytes } : {}),
         ...(Object.keys(upload).length > 0 ? { upload } : {}),
       };
-      this.#account = { value, at: this.#now() };
+      this.#account = { value, dueAt: observedAt + this.#accountTtlMs };
       return value;
     } catch (err) {
-      this.#log.debug('account refresh failed', {
+      const now = this.#now();
+      const previous = this.#account?.value;
+      // The numbers are KEPT — an old storage figure still beats none — but `observedAt` travels
+      // with them untouched, so the next caller sees a stale reading for what it is instead of a
+      // freshly-stamped lie. Only the retry clock moves.
+      this.#account = { value: previous, dueAt: now + this.#accountRetryMs };
+      const ageMs = previous === undefined ? undefined : now - previous.observedAt;
+      const context = {
         error: err instanceof Error ? err.message : String(err),
-      });
-      this.#account = { value: this.#account?.value, at: this.#now() };
-      return this.#account.value;
+        ...(ageMs !== undefined ? { figureAgeMs: ageMs } : {}),
+      };
+      // Loud once the figure has aged past usable: from here on machine backups refuse to start and
+      // the upload allowance is only a lower bound, and an operator reading the journal should be
+      // able to see why without correlating two files.
+      if (ageMs === undefined || ageMs <= ACCOUNT_FIGURE_MAX_AGE_MS) {
+        this.#log.debug('account refresh failed', context);
+      } else {
+        this.#log.warn('the account upload figure is stale — treating it as unreadable', context);
+      }
+      return previous;
     } finally {
       this.#accountInFlight = false;
     }
@@ -467,7 +548,7 @@ export function firstMeaningfulLine(text: string): string | undefined {
  *
  * ```
  * Logged in:
- *   User: someuser
+ *   User: user
  *   Email: someone@example.org
  *   User ID: 4861
  *   Session Key: present

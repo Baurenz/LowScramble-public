@@ -160,6 +160,80 @@ export function aliasRemote(remote: string): RcloneRemoteDef {
   return { type: 'alias', parameters: { remote } };
 }
 
+export interface SftpRemoteInput {
+  host: string;
+  user: string;
+  /** Default 22. */
+  port?: number;
+  /**
+   * Absolute path to an SSH private key file. rclone's `sftp` backend authenticates explicitly with
+   * this — it does not do OpenSSH's own default-key or agent discovery.
+   */
+  keyFile: string;
+  /**
+   * Absolute path to a `known_hosts`-format file pinning this host's key(s). Set this explicitly
+   * rather than rely on rclone's own default host-key handling.
+   *
+   * **Must contain every host-key algorithm the server offers, not just one it happens to have
+   * used with a different SSH client.** Verified live 2026-08-15: a file with only the `ed25519`
+   * entry OpenSSH had already trusted for a host still failed rclone's sftp connection with
+   * `knownhosts: key mismatch`, because rclone's Go SSH client negotiated a different algorithm.
+   * Capture with `ssh-keyscan -t rsa,ecdsa,ed25519 <host>`, not a single-algorithm scan.
+   */
+  knownHostsFile?: string;
+}
+
+/**
+ * A direct SSH/SFTP remote — no Scramble Cloud involved, no bridge. Used for syncing straight to
+ * the user's own hardware (a NAS, a home server) over Tailscale.
+ *
+ * Unlike {@link webdavRemote}'s password, the key file is a plain path on disk, not a secret value
+ * injected through the environment — so no obscuring applies here.
+ *
+ * ## `disable_hashcheck` is mandatory here, and it is a DATA-LOSS guard, not a tuning knob
+ *
+ * rclone's sftp backend verifies an upload by running `md5sum <path>` **as an SSH shell command**.
+ * That silently assumes the shell sees the same filesystem at the same path the SFTP subsystem does
+ * — and on a Synology DSM (the canonical target for this feature) it does not: SFTP is rooted at the
+ * volume root and exposes shares as top-level entries (`Laurenz/x`), while the shell sees the real
+ * tree (`/volume1/Laurenz/x`). So `md5sum` reports *No such file or directory*, rclone reads the
+ * empty result back as the destination hash, compares it against the source's real md5, and
+ * concludes:
+ *
+ * ```
+ * ERROR : <file>.partial: corrupted on transfer: md5 hashes differ src(…) "438b1cad…" vs dst(…) ""
+ * INFO  : <file>.partial: Removing failed copy
+ * ```
+ *
+ * **It then deletes the file it just uploaded.** Every file, every run, for ever — and because
+ * rclone reports it as a per-file transfer error rather than a connection failure, the run keeps
+ * going and looks busy the whole time. Found live 2026-08-26 after `C:\PRIMARY_SHARE` had been
+ * "syncing" to the NAS for days: 2.9 GB transferred, **352 errors, 0 files completed**, and a
+ * destination holding nothing but an empty directory skeleton and a churn of `.partial` files.
+ * Reproduced in one command with a 47-byte file, and fixed by this parameter alone.
+ *
+ * Unconditional rather than a per-target option, because a target where it *would* be safe cannot be
+ * detected without already knowing the server's shell-vs-SFTP path mapping — the very thing that
+ * differs. What is given up is small and what it buys is large: rclone falls back to size+modtime,
+ * which is the same comparison this codebase already relies on to decide what to skip (see
+ * `sync/args.ts` — no `--checksum`/`--size-only` is ever emitted), and SSH already MACs every packet,
+ * so transport corruption is not what this check was protecting against.
+ */
+export function sftpRemote(input: SftpRemoteInput): RcloneRemoteDef {
+  return {
+    type: 'sftp',
+    parameters: {
+      host: input.host,
+      user: input.user,
+      ...(input.port !== undefined ? { port: String(input.port) } : {}),
+      key_file: input.keyFile,
+      ...(input.knownHostsFile !== undefined ? { known_hosts_file: input.knownHostsFile } : {}),
+      // Never remove without reading the block above — this is what stops rclone deleting uploads.
+      disable_hashcheck: 'true',
+    },
+  };
+}
+
 /**
  * Compose the complete child environment for `rclone rcd`.
  *

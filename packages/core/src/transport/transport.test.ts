@@ -402,6 +402,21 @@ test('classifyBridgeLogLine recognises the two non-restartable startup failures'
   assert.equal(classifyBridgeLogLine('WebDAV server is running.'), null);
 });
 
+test('classifyBridgeLogLine recognises a stale session key as logged-out, mid-run and not just at startup', () => {
+  // Verified live 2026-08-23: PROPFIND/GET answer with an empty-body 500 (no signal to classify on
+  // there at all), but the bridge child logs this on stderr for *every* failed request while it
+  // keeps running — never exits, never stops answering OPTIONS. Only the log line carries the signal.
+  assert.equal(
+    classifyBridgeLogLine('Handle propfind request failed Error: SessionKeyNotValid'),
+    'logged-out',
+  );
+  assert.equal(
+    classifyBridgeLogLine('Failed to refresh daily upload quota info Error: SessionKeyNotValid'),
+    'logged-out',
+  );
+  assert.equal(classifyBridgeLogLine('Handle get request failed Error: SessionKeyNotValid'), 'logged-out');
+});
+
 // ── health probe: the 401-vs-crash distinction ───────────────────────────────
 
 test('probeBridge treats an authenticated 207 as healthy and sends basic auth', async () => {
@@ -786,6 +801,58 @@ test(
       assert.equal(sup.isRunning, false);
       assert.equal(loggedOut.length, 1, 'reported once, not once per restart attempt');
       assert.match(sup.status().lastError ?? '', /Not logged in/);
+      assert.equal(sup.status().healthy, false);
+    } finally {
+      await sup.stop();
+    }
+  },
+);
+
+const SESSION_EXPIRES_MIDRUN = `
+console.log('Starting WebDAV server on http://127.0.0.1:1911');
+console.log('WebDAV server is running. Press Ctrl+C to stop.');
+setTimeout(() => {
+  console.error('Handle propfind request failed Error: SessionKeyNotValid');
+}, 150);
+setInterval(() => {}, 1000);
+`;
+
+test(
+  'a session key that goes stale mid-run is not clobbered by an in-flight probe (regression, 2026-08-23)',
+  { skip: IS_WINDOWS ? 'POSIX shebang fake binary' : false },
+  async () => {
+    const sup = new BridgeSupervisor({
+      secrets: new FakeSecretStore({ [BRIDGE_SECRET_REF.key]: 'pw' }),
+      binary: fakeScrambleCli(SESSION_EXPIRES_MIDRUN),
+      port: 1911,
+      healthCheckGraceMs: 20,
+      healthCheckIntervalMs: 2_000,
+      probeTimeoutMs: 5_000,
+      // Slow and unhealthy: resolves well AFTER the mid-run stderr line below has already moved
+      // the condition to `logged-out`, with a status that would map to `degraded` if it were ever
+      // allowed to apply. The real incident (2026-08-23): PROPFIND/GET answered an empty-body 500
+      // while the bridge kept running; a probe queues behind real traffic on the bridge's one core
+      // (ADR-0011), so an in-flight probe outliving a fresh stderr line is not a corner case.
+      fetchImpl: (async () => {
+        await delay(400);
+        return new Response('', { status: 500 });
+      }) as unknown as typeof fetch,
+    });
+    const loggedOut: string[] = [];
+    sup.on('logged-out', (e) => loggedOut.push(e.detail));
+
+    try {
+      await sup.start();
+      await waitFor(() => sup.condition === 'logged-out', 'condition logged-out from the mid-run stderr line');
+      // The slow probe above is in flight right now — started during the healthy-looking grace
+      // window, resolving only after the stderr line already flipped the condition. Wait past when
+      // it resolves (400ms) and confirm it did not undo the classification.
+      await delay(700);
+
+      assert.equal(sup.condition, 'logged-out', 'an in-flight probe must not clobber a live logged-out signal');
+      assert.equal(sup.isRunning, false);
+      assert.equal(loggedOut.length, 1, 'reported once, not once per probe race');
+      assert.match(sup.status().lastError ?? '', /SessionKeyNotValid/);
       assert.equal(sup.status().healthy, false);
     } finally {
       await sup.stop();

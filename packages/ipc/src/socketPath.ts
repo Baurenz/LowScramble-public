@@ -1,12 +1,27 @@
-import { execFile } from 'node:child_process';
 import { lstatSync, mkdirSync } from 'node:fs';
 import { isIPv4 } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { promisify } from 'node:util';
 
 const APP = 'scramblesync';
-const execFileAsync = promisify(execFile);
+
+/**
+ * `node:child_process` + `node:util`, loaded only when a Tailscale IP is actually asked for.
+ *
+ * They are imported lazily because `index.ts` re-exports this module, so ANY value import from
+ * `@lowscramble/ipc` in the Electron renderer drags them into the browser bundle — where Vite
+ * externalises them and the build then dies on `"promisify" is not exported by
+ * "__vite-browser-external"`. A dynamic import inside the one function that needs them is never
+ * reached in a renderer, so the bundle no longer has to resolve them at all. (The fs/net/os/path
+ * imports above only warn — Vite fails the build on a named export it cannot provide.)
+ */
+async function execFileAsync(file: string, args: string[]): Promise<{ stdout: string }> {
+  const [{ execFile }, { promisify }] = await Promise.all([
+    import('node:child_process'),
+    import('node:util'),
+  ]);
+  return promisify(execFile)(file, args);
+}
 
 /** Same-host transport: a Unix domain socket (POSIX) or a named pipe (Windows). */
 export interface UnixControlTarget {

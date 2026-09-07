@@ -3,11 +3,10 @@
 #
 # Why this exists at all: a systemd **user** manager does not run a login shell, so its PATH is the
 # stock `/usr/local/bin:/usr/bin:/bin` — it never sees anything nvm (or fnm, or volta) puts on the
-# interactive PATH. On a machine using nvm, that means both `node` AND `scramble-cli` (an npm
-# global installed under the nvm-managed node) are invisible to `ExecStart=/usr/bin/env node …`,
-# and the unit fails with a bare 203/EXEC. Verified on such a host: `systemctl --user
-# show-environment` reports PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:…
-# and nothing else.
+# interactive PATH. On homeserver that means both `node` AND `scramble-cli` (an npm global installed
+# under the nvm-managed node) are invisible to `ExecStart=/usr/bin/env node …`, and the unit fails
+# with a bare 203/EXEC. Verified on this host: `systemctl --user show-environment` reports
+# PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:… and nothing else.
 #
 # So: resolve node explicitly, then put its bin directory on PATH before exec'ing the daemon, so
 # the tools installed alongside it (`scramble-cli`) resolve too.

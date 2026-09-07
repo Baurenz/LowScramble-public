@@ -45,10 +45,15 @@ const BY_NAME: Record<string, ControlErrorCode> = {
   VaultNotFoundError: 'not_found',
   FolderPairNotFoundError: 'not_found',
   ConflictNotFoundError: 'not_found',
+  MachineBackupNotFoundError: 'not_found',
   // ── caller's input ─────────────────────────────────────────────────────────
   VaultValidationError: 'bad_request',
   SyncArgsError: 'bad_request',
   DaemonUsageError: 'bad_request',
+  // Carries a field name and a message written for a user ("Repository path … must sit under
+  // machine-backups/"). Without an entry it would collapse to `internal` + a log reference, which
+  // turns "you typed the wrong thing" into "look in the daemon log".
+  MachineBackupError: 'bad_request',
   // ── key state ──────────────────────────────────────────────────────────────
   VaultLockedError: 'locked',
   VaultKeyMissingError: 'locked',
@@ -78,6 +83,30 @@ const BY_SYNC_FAILURE: Record<string, ControlErrorCode> = {
   'file-too-large': 'rclone_failed',
   cancelled: 'busy',
 };
+
+/**
+ * `ResticFailureKind` → wire code, for the machine-backup ops that surface a restic failure to the
+ * caller synchronously (listing restore points, a refused `backup.now`).
+ *
+ * A *backup run's* failure never comes through here — it is recorded on the machine and rendered as
+ * a hold, because by then the request that started it is long answered.
+ */
+const BY_RESTIC_FAILURE: Record<string, ControlErrorCode> = {
+  // No repository yet. `not_found` rather than `internal`: the remedy is to let the first run
+  // create it, and the message says so.
+  'repo-missing': 'not_found',
+  // Someone (or a killed run) holds the lock. It clears by itself, so `busy` is the honest code.
+  'repo-locked': 'busy',
+  'wrong-password': 'unauthorized',
+  'vss-denied': 'unsupported',
+  'spawn-failed': 'internal',
+  fatal: 'internal',
+};
+
+/** Wire code for a restic failure kind, defaulting to `internal` for anything unrecognised. */
+export function controlCodeForResticFailure(kind: string | undefined): ControlErrorCode {
+  return (kind !== undefined ? BY_RESTIC_FAILURE[kind] : undefined) ?? 'internal';
+}
 
 /** POSIX errno → wire code, for errors raised by our own filesystem calls. */
 const BY_ERRNO: Record<string, ControlErrorCode> = {

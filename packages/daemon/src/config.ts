@@ -204,7 +204,7 @@ Options:
   --log-level <level>    debug | info | warn | error   (default info)
   --bootstrap-keystore   create the encrypted keystore if it does not exist yet (first run)
   -h, --help             show this help
-  -V, --version          print the daemon version
+  -V, --version          print the daemon version, then its build stamp on a second line
 
 Environment:
   SCRAMBLESYNC_CONFIG_DIR, SCRAMBLESYNC_SOCKET, SCRAMBLESYNC_TAILSCALE,

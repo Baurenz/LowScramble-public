@@ -2,7 +2,7 @@
  * Supervisor for `scramble-cli webdav` — the local WebDAV bridge that every rclone operation in
  * this project ultimately talks to.
  *
- * ## Verified live against scramble-cli 0.0.13 on a reference Linux install
+ * ## Verified live against scramble-cli 0.0.13 on a reference Linux install (2026-07-22)
  *
  * Everything below was observed against the real binary and the real (logged-in) Scramble account,
  * not read out of documentation:
@@ -198,12 +198,29 @@ export function bridgeUrl(host: string, port: number): string {
 }
 
 /**
- * Startup failures the bridge reports by *printing and exiting* rather than by answering an HTTP
- * status. Both are terminal until the user acts, so both suppress the restart machinery.
+ * Failures the bridge reports by *printing*, rather than by an HTTP status a probe can see.
+ *
+ * `logged-out` (via "not logged in") and `no-password` are startup failures — the bridge prints and
+ * exits immediately, so these are found by scanning the last log lines after an unexpected exit.
+ *
+ * `SessionKeyNotValid` is different: the bridge keeps running and keeps *answering* — with an empty
+ * 500 body, because the webdav layer swallows the underlying error before writing a response.
+ * Verified live 2026-08-23: the account session (`scramble-cli info`, a *different* login) was fine
+ * the whole time; only this bridge's own isolated session key had gone stale server-side. With no
+ * body to classify on, {@link verdictForProbe} could only ever see "5xx, no detail" and treated it as
+ * `degraded` — tolerating a burst, then restarting past `serverErrorRestartThreshold`. A fresh child
+ * reads the exact same stale session file and fails the exact same way, so this looped for 40+
+ * minutes (3 restarts, every scheduled backup skipped) with no actionable message, because a restart
+ * can never fix a credential problem. The child logs the real error on **every** failed request
+ * though (stderr, not just at startup), and `proc.on('log', ...)` already scans every line live — so
+ * catching it here, mapped onto the *existing* `logged-out` handling (same remedy: log in again;
+ * same non-restartable treatment; same GUI wording, "Signed out"), fixes this without a new bridge
+ * condition or any GUI change.
  */
 export function classifyBridgeLogLine(line: string): 'logged-out' | 'no-password' | null {
   if (/not logged in/i.test(line)) return 'logged-out';
   if (/no webdav password provided/i.test(line)) return 'no-password';
+  if (/SessionKeyNotValid/i.test(line)) return 'logged-out';
   return null;
 }
 
@@ -774,6 +791,19 @@ export class BridgeSupervisor extends EventEmitter<BridgeSupervisorEvents> {
    * *appropriate*, which is deliberately not the same question as whether the bridge is usable.
    */
   #applyProbe(probe: BridgeProbe): boolean {
+    // A probe is async (`fetch`, up to `busyProbeTimeoutMs` — 30s by default, deliberately long
+    // because a probe queues behind real transfers on the bridge's one core) and races the *other*
+    // way `#condition` can change: a live stderr line (`classifyBridgeLogLine`, e.g.
+    // `SessionKeyNotValid`) can land via `proc.on('log', ...)` while a probe from *before* that line
+    // is still in flight. Without this guard, a probe that resolves afterward unconditionally calls
+    // `#fail(...)` below and clobbers the just-set `logged-out`/`auth-failed` back to `degraded` or
+    // `unreachable` — losing `lastError`, re-arming restarts, and undoing the one thing that made
+    // this failure diagnosable. `stop()` and the `exit` handler already carry this same guard for
+    // the same reason; verified live 2026-08-23 that an in-flight slow probe reproduces exactly this
+    // clobber without it. Both conditions are terminal until the user acts (see the class doc), so
+    // reporting "healthy" here (no restart) is correct regardless of what this particular probe saw.
+    if (this.#condition === 'logged-out' || this.#condition === 'auth-failed') return true;
+
     const transferring = this.#transferring();
     const verdict = verdictForProbe(probe, transferring);
 
@@ -804,9 +834,10 @@ export class BridgeSupervisor extends EventEmitter<BridgeSupervisorEvents> {
     if (probe.kind === 'auth-failed') {
       this.#consecutiveServerErrors = 0;
       this.#consecutiveSaturated = 0;
-      if (this.#condition !== 'auth-failed') {
-        this.emit('auth-failed', { status: probe.status, detail: probe.detail });
-      }
+      // Fires once, not once per probe: the guard at the top of this method already returns early
+      // once `#condition` IS 'auth-failed', so this line is only ever reached on the transition
+      // into it, never on a repeat.
+      this.emit('auth-failed', { status: probe.status, detail: probe.detail });
       this.#fail('auth-failed', probe.detail);
       return true;
     }
@@ -832,8 +863,30 @@ export class BridgeSupervisor extends EventEmitter<BridgeSupervisorEvents> {
     // server-error / unexpected: tolerate a burst, restart a persistent one.
     this.#consecutiveSaturated = 0;
     this.#consecutiveServerErrors += 1;
+    const tolerated = this.#consecutiveServerErrors < this.#opts.serverErrorRestartThreshold;
+
+    /*
+     * A tolerated burst must not be REPORTED either.
+     *
+     * The restart decision has always had this hysteresis (`serverErrorRestartThreshold`, "a single
+     * 5xx is usually Scramble's API having a bad minute"), but the reported condition had none: the
+     * first 5xx called `#fail`, so `status().healthy` went false, `lastError` was set, and the daemon
+     * filed an issue. Measured live 2026-08-16 while uploading at 1.94 MiB/s with `restarts: 0` and
+     * transferred bytes climbing the whole time — the dashboard flapped between "Healthy" and
+     * "Unhealthy · HTTP 500", showed a problem banner and offered a *Restart the bridge* button, all
+     * about a bridge that was moving the user's data correctly.
+     *
+     * Same principle as `saturated` above: do not tell the user something is wrong until it is
+     * established, because the remedy the UI then offers (restart) would abort live transfers and
+     * burn the upload quota they already spent. Only a bridge that was demonstrably working keeps its
+     * condition — from `starting`, or after a real failure, a 5xx is reported at once.
+     */
+    if (tolerated && (this.#condition === 'healthy' || this.#condition === 'saturated')) {
+      return true;
+    }
+
     this.#fail(verdict.condition, probe.detail);
-    return this.#consecutiveServerErrors < this.#opts.serverErrorRestartThreshold;
+    return tolerated;
   }
 
   #onStartupFailure(kind: 'logged-out' | 'no-password', line: string): void {

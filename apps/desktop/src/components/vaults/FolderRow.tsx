@@ -33,6 +33,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Chip, ModeChip } from '@/components/primitives/Chip';
 import { Lane, ProgressHairline, type LaneState } from '@/components/primitives/Lane';
+import { OverallBar } from '@/components/primitives/OverallBar';
 import { Led } from '@/components/primitives/Led';
 import { PathText, RemotePath } from '@/components/primitives/PathText';
 import { api } from '@/lib/api';
@@ -163,14 +164,19 @@ export function FolderRow({
     if (!pair.enabled) return 'Paused — this folder is skipped by scheduled and manual runs.';
 
     if (running && live !== undefined) {
+      // Same wording as `DirectFolderRow` and for the same reason — see the fuller note there.
+      // `totalBytes` is this RUN's whole workload (never the remainder), and rclone does not count
+      // what it skips, so "this run" is load-bearing: Y is not the folder's size.
       return joinMeta(
         PHASE_LABEL[live.phase],
         live.totalBytes === undefined
-          ? formatBytes(live.transferredBytes)
-          : `${formatBytes(live.transferredBytes)} of ${formatBytes(live.totalBytes)}`,
+          ? `${formatBytes(live.transferredBytes)} sent`
+          : `${formatBytes(live.transferredBytes)} of ${formatBytes(live.totalBytes)} this run`,
         live.speedBps !== undefined ? formatRate(live.speedBps) : undefined,
         formatEta(live.etaSeconds),
-        live.totalFiles !== undefined ? `${formatCount(live.files)}/${formatCount(live.totalFiles)} files` : undefined,
+        live.totalFiles !== undefined
+          ? `${formatCount(live.files)} of ${formatCount(live.totalFiles)} files this run`
+          : undefined,
       );
     }
     if (queued) return 'Queued — waiting for the daemon to pick it up.';
@@ -372,6 +378,10 @@ export function FolderRow({
           {live.currentFile}
         </p>
       ) : null}
+
+      {/* How much of this folder is on the far end overall — see OverallBar. Distinct from the
+          hairline below, which is only this run's slice of work. */}
+      <OverallBar live={live} />
 
       {/* ── progress lives on the row's own edge ──────────────────────────── */}
       {running ? (

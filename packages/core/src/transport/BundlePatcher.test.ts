@@ -137,7 +137,7 @@ describe('equivalence proofs', () => {
 // as `scrambleCli.test.ts`. Using `win32`-shaped paths + `;`-joined PATH sidesteps a POSIX host
 // splitting `C:\...` on the drive-letter colon, so these run correctly on any host.
 describe('resolveBundleJsPath', () => {
-  const BIN_DIR = 'C:\\Users\\user\\AppData\\Roaming\\npm';
+  const BIN_DIR = 'C:\\Users\\sam\\AppData\\Roaming\\npm';
   const CANDIDATE = join(BIN_DIR, 'scramble-cli');
   const REAL_JS = join(BIN_DIR, 'node_modules', '@scramble-cloud', 'cli', 'dist', 'npm', 'scramble-cli.js');
   const deps = { platform: 'win32' as NodeJS.Platform, env: { PATH: `C:\\Windows\\system32;${BIN_DIR}` } };

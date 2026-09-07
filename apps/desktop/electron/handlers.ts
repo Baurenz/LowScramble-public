@@ -4,8 +4,9 @@ import { CHANNELS, type AppInfo, type ConnectionInput, type ConnectionStatus } f
 import type { AutoUpdateController } from './autoUpdate.js';
 import type { ConnectionStore } from './connection.js';
 import type { DaemonBridge } from './daemon.js';
+import { appBuildStamp } from './buildStamp.js';
 import { getAutostart, setAutostart } from './autostart.js';
-import { openExternalSafely } from './security.js';
+import { isUncPath, openDirectorySafely, openExternalSafely } from './security.js';
 import { discoverDevices } from './devices.js';
 import { findStorageHost } from './storageProbe.js';
 import * as v from './validate.js';
@@ -60,19 +61,63 @@ export function registerIpcHandlers(ctx: HandlerContext): void {
   const send = <T>(req: ControlRequest): Promise<ControlResponse<T>> => ctx.bridge.request<T>(req);
 
   // ── app ────────────────────────────────────────────────────────────────────
-  ipcMain.handle(CHANNELS.appInfo, async (): Promise<AppInfo> => ({
-    name: 'LowScramble',
-    version: app.getVersion(),
-    electron: process.versions['electron'] ?? 'unknown',
-    chrome: process.versions['chrome'] ?? 'unknown',
-    node: process.versions.node,
-    platform: process.platform,
-    packaged: app.isPackaged,
-  }));
+  ipcMain.handle(CHANNELS.appInfo, async (): Promise<AppInfo> => {
+    const build = appBuildStamp();
+    return {
+      name: 'LowScramble',
+      // Electron reads this straight out of package.json, so it cannot drift from the shipped
+      // artefact — the same property the daemon's version now has, for the same reason.
+      version: app.getVersion(),
+      // Omitted rather than `undefined` on an unstamped build, so it looks exactly like the
+      // daemon's optional `build` field and gets handled by the same one branch in the renderer.
+      ...(build !== undefined ? { build } : {}),
+      electron: process.versions['electron'] ?? 'unknown',
+      chrome: process.versions['chrome'] ?? 'unknown',
+      node: process.versions.node,
+      platform: process.platform,
+      packaged: app.isPackaged,
+    };
+  });
 
   ipcMain.handle(CHANNELS.openExternal, async (_e, url: unknown) => {
     if (typeof url !== 'string') return false;
     return openExternalSafely(url);
+  });
+
+  // Two independent gates, because the two path shapes fail in different ways:
+  //
+  //  - A DRIVE-LETTER path is only meaningful on the machine the daemon runs on. Driving a tailnet
+  //    daemon, `C:\…` names a folder on THAT machine, and opening it here would silently open
+  //    whatever happens to sit at the same path locally — so it is refused unless the daemon is this
+  //    machine's own (same reasoning as `pickLocalFolder` below).
+  //  - A UNC path names a network host chosen by the CALLER, which is a far sharper edge: opening
+  //    one makes Windows dial that host and authenticate as the logged-in user. It is therefore
+  //    checked against the `localMirrorUnc` values the user actually configured, not against the
+  //    connection mode — a configured share stays reachable while driving a remote daemon (which is
+  //    the point of the feature), and an unconfigured host is refused in every mode.
+  //
+  // `openDirectorySafely` re-validates both, and additionally refuses anything that is not a
+  // directory — see its doc comment for why that matters.
+  ipcMain.handle(CHANNELS.openLocalPath, async (_e, path: unknown) => {
+    if (typeof path !== 'string') return { ok: false, error: 'Invalid path.' };
+
+    if (isUncPath(path)) {
+      const targets = await ctx.bridge.request<{ targets: { localMirrorUnc?: string }[] }>({
+        op: 'direct.target.list',
+      });
+      const mirrors = targets.ok
+        ? (targets.data?.targets ?? [])
+            .map((t) => t.localMirrorUnc)
+            .filter((m): m is string => typeof m === 'string' && m.length > 0)
+        : [];
+      return openDirectorySafely(path, mirrors);
+    }
+
+    const status = await ctx.bridge.status();
+    if (status.info.mode !== 'local') {
+      return { ok: false, error: 'This device is not the one running the daemon.' };
+    }
+    return openDirectorySafely(path);
   });
 
   // ── connection (main-process-owned; the token never crosses back) ───────────
@@ -128,8 +173,10 @@ export function registerIpcHandlers(ctx: HandlerContext): void {
   ipcMain.handle(CHANNELS.autostartGet, async () => getAutostart());
   ipcMain.handle(CHANNELS.autostartSet, async (_e, enabled: unknown) => setAutostart(v.bool(enabled, 'enabled')));
 
-  // ── auto-update — a desktop-shell concern, not a daemon control op, so these return raw
-  // values rather than going through `send`/`guarded` like the daemon-facing handlers below ──────
+  // ── auto-update ────────────────────────────────────────────────────────────
+  // A desktop-shell concern, not a daemon control op, so these return raw values rather than going
+  // through `send`/`guarded` like the daemon-facing handlers below. `install()` is the one that
+  // matters: it drains this device's daemon before swapping the binary (ADR-0013, autoUpdate.ts).
   ipcMain.handle(CHANNELS.updateStateGet, async () => ctx.updates.state);
   ipcMain.handle(CHANNELS.updateCheckNow, async () => {
     await ctx.updates.checkNow();
@@ -205,6 +252,23 @@ export function registerIpcHandlers(ctx: HandlerContext): void {
         ctx.connections.storageBindings(),
       ),
     };
+  });
+
+  // One-shot status fetch for the multi-device overview screen. Same validation as connectionTest's
+  // "args given" branch, but `input` is mandatory here — there is no persisted-connection fallback
+  // because this is always fetching status for a SPECIFIC other device, never "the" connection.
+  ipcMain.handle(CHANNELS.overviewFetchStatus, async (_e, raw: unknown) => {
+    const obj = v.record(raw, 'connection');
+    const mode = obj['mode'];
+    if (mode !== 'local' && mode !== 'tailscale') throw new v.ValidationError('connection.mode is invalid');
+    const host = obj['host'] === undefined ? undefined : v.str(obj['host'], 'connection.host', 64);
+    const port = v.optInt(obj['port'], 'connection.port', 1, 65535);
+    const input: ConnectionInput = {
+      mode,
+      ...(host !== undefined ? { host } : {}),
+      ...(port !== undefined ? { port } : {}),
+    };
+    return ctx.bridge.fetchStatusFor(input);
   });
 
   ipcMain.handle(CHANNELS.devicesBind, async (_e, deviceId: unknown, binding: unknown) => {
@@ -422,6 +486,197 @@ export function registerIpcHandlers(ctx: HandlerContext): void {
     CHANNELS.syncUnstage,
     guarded(async (vaultId, pairId) =>
       send({ op: 'sync.unstage', vaultId: v.id(vaultId, 'vaultId'), pairId: v.id(pairId, 'pairId') }),
+    ),
+  );
+
+  // ── direct sync targets (own hardware over SSH; no Scramble Cloud in the path) ───
+  ipcMain.handle(CHANNELS.directTargetList, guarded(async () => send({ op: 'direct.target.list' })));
+
+  ipcMain.handle(
+    CHANNELS.directTargetCreate,
+    guarded(async (raw) => send({ op: 'direct.target.create', input: v.directTargetCreateInput(raw, 'input') })),
+  );
+
+  ipcMain.handle(
+    CHANNELS.directTargetUpdate,
+    guarded(async (targetId, patch) =>
+      send({
+        op: 'direct.target.update',
+        targetId: v.id(targetId, 'targetId'),
+        patch: v.directTargetPatch(patch, 'patch'),
+      }),
+    ),
+  );
+
+  ipcMain.handle(
+    CHANNELS.directTargetRemove,
+    guarded(async (targetId) => send({ op: 'direct.target.remove', targetId: v.id(targetId, 'targetId') })),
+  );
+
+  ipcMain.handle(
+    CHANNELS.directFolderAdd,
+    guarded(async (raw) => send({ op: 'direct.folder.add', input: v.directFolderAddInput(raw, 'input') })),
+  );
+
+  ipcMain.handle(
+    CHANNELS.directFolderUpdate,
+    guarded(async (targetId, pairId, patch) =>
+      send({
+        op: 'direct.folder.update',
+        targetId: v.id(targetId, 'targetId'),
+        pairId: v.id(pairId, 'pairId'),
+        patch: v.directFolderPatch(patch, 'patch'),
+      }),
+    ),
+  );
+
+  ipcMain.handle(
+    CHANNELS.directFolderRemove,
+    guarded(async (targetId, pairId) =>
+      send({
+        op: 'direct.folder.remove',
+        targetId: v.id(targetId, 'targetId'),
+        pairId: v.id(pairId, 'pairId'),
+      }),
+    ),
+  );
+
+  // Behind the same "Pause all syncing" latch as `sync.now`: the latch means "this device should
+  // not start transfers right now", which is just as true of a NAS transfer as a cloud one.
+  ipcMain.handle(
+    CHANNELS.directSyncNow,
+    guarded(async (targetId, pairId) => {
+      if (ctx.isPaused()) {
+        return { ok: false, error: { code: 'busy', message: 'Syncing is paused on this device.' } };
+      }
+      const pair = v.optId(pairId, 'pairId');
+      return send({
+        op: 'direct.sync.now',
+        targetId: v.id(targetId, 'targetId'),
+        ...(pair !== undefined ? { pairId: pair } : {}),
+      });
+    }),
+  );
+
+  ipcMain.handle(
+    CHANNELS.directSyncCancel,
+    guarded(async (targetId, pairId) => {
+      const pair = v.optId(pairId, 'pairId');
+      return send({
+        op: 'direct.sync.cancel',
+        targetId: v.id(targetId, 'targetId'),
+        ...(pair !== undefined ? { pairId: pair } : {}),
+      });
+    }),
+  );
+
+  // ── machine backups (restic restore points for a whole machine) ────────────
+  ipcMain.handle(CHANNELS.backupList, guarded(async () => send({ op: 'backup.list' })));
+
+  ipcMain.handle(
+    CHANNELS.backupCreate,
+    guarded(async (raw) => send({ op: 'backup.create', input: v.machineBackupCreateInput(raw, 'input') })),
+  );
+
+  ipcMain.handle(
+    CHANNELS.backupUpdate,
+    guarded(async (machineId, patch) =>
+      send({
+        op: 'backup.update',
+        machineId: v.id(machineId, 'machineId'),
+        patch: v.machineBackupPatch(patch, 'patch'),
+      }),
+    ),
+  );
+
+  ipcMain.handle(
+    CHANNELS.backupRemove,
+    guarded(async (machineId) => send({ op: 'backup.remove', machineId: v.id(machineId, 'machineId') })),
+  );
+
+  // Behind the same "Pause all syncing" latch as `sync.now` and `direct.sync.now`: the latch means
+  // "this device should not start transfers right now", and a machine backup is the largest
+  // transfer the app can start. The machine's OWN pause switch is a separate, longer-lived thing
+  // (travel on mobile data) and lives on `backup.update`, which is deliberately not gated here.
+  ipcMain.handle(
+    CHANNELS.backupNow,
+    guarded(async (machineId) => {
+      if (ctx.isPaused()) {
+        return { ok: false, error: { code: 'busy', message: 'Syncing is paused on this device.' } };
+      }
+      return send({ op: 'backup.now', machineId: v.id(machineId, 'machineId') });
+    }),
+  );
+
+  // Never gated by the pause latch: stopping a run asks for LESS work, and interrupting a restic
+  // run is free — it commits no snapshot but keeps every pack it already uploaded.
+  ipcMain.handle(
+    CHANNELS.backupCancel,
+    guarded(async (machineId) => send({ op: 'backup.cancel', machineId: v.id(machineId, 'machineId') })),
+  );
+
+  ipcMain.handle(
+    CHANNELS.backupRestorePoints,
+    guarded(async (machineId, limit) => {
+      const max = v.optInt(limit, 'limit', 1, 1000);
+      return send({
+        op: 'backup.restorePoints',
+        machineId: v.id(machineId, 'machineId'),
+        ...(max !== undefined ? { limit: max } : {}),
+      });
+    }),
+  );
+
+  ipcMain.handle(
+    CHANNELS.backupBrowse,
+    guarded(async (machineId, snapshotId, path) =>
+      send({
+        op: 'backup.browse',
+        machineId: v.id(machineId, 'machineId'),
+        snapshotId: v.id(snapshotId, 'snapshotId'),
+        ...(v.optStr(path, 'path', 4096) !== undefined
+          ? { path: v.optStr(path, 'path', 4096) as string }
+          : {}),
+      }),
+    ),
+  );
+
+  // A restore WRITES to the filesystem, so it is gated by the pause latch exactly like `backup.now`
+  // and `sync.now`: "Pause on this device" has to mean no new work, not just no new uploads.
+  ipcMain.handle(
+    CHANNELS.backupRestore,
+    guarded(async (input) => {
+      if (ctx.isPaused()) {
+        return { ok: false, error: { code: 'busy', message: 'Syncing is paused on this device.' } };
+      }
+      const raw = v.record(input, 'input');
+      const include = v.optStrArray(raw['include'], 'input.include');
+      return send({
+        op: 'backup.restore',
+        machineId: v.id(raw['machineId'], 'input.machineId'),
+        snapshotId: v.id(raw['snapshotId'], 'input.snapshotId'),
+        // `fsPath` rather than `str`: the target is a real directory on the daemon's machine, and
+        // this is the same gate every other user-supplied path in this process goes through.
+        target: v.fsPath(raw['target'], 'input.target'),
+        ...(include !== undefined ? { include } : {}),
+        ...(v.optBool(raw['dryRun'], 'input.dryRun') !== undefined
+          ? { dryRun: raw['dryRun'] as boolean }
+          : {}),
+        ...(v.optBool(raw['verify'], 'input.verify') !== undefined
+          ? { verify: raw['verify'] as boolean }
+          : {}),
+        ...(v.optBool(raw['allowNonEmpty'], 'input.allowNonEmpty') !== undefined
+          ? { allowNonEmpty: raw['allowNonEmpty'] as boolean }
+          : {}),
+      });
+    }),
+  );
+
+  // Never gated by the pause latch, same reasoning as `backup.cancel`: stopping asks for LESS work.
+  ipcMain.handle(
+    CHANNELS.backupRestoreCancel,
+    guarded(async (machineId) =>
+      send({ op: 'backup.restore.cancel', machineId: v.id(machineId, 'machineId') }),
     ),
   );
 

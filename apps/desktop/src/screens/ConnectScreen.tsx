@@ -53,15 +53,56 @@ export function ConnectScreen(): React.JSX.Element {
           </div>
         </Panel>
 
-        <Panel className="p-5">
-          <h2 className="text-ink text-xs font-semibold">Which daemon should this window drive?</h2>
-          <p className="text-ink-3 mt-1 mb-4 text-2xs leading-relaxed">
-            The window does no syncing itself. It drives a LowScramble daemon — on this machine, or on
-            another device in your tailnet such as a home server.
-          </p>
-          <ConnectionForm compact />
-        </Panel>
+        {/* Offered only once we have STOPPED trying. Asking "which daemon should this window
+            drive?" while a connection attempt is still in flight offers a choice at the one moment
+            the app is already acting on the last one — and it is the panel that made a routine
+            device switch look like the app had reset itself. See SwitchingScreen. */}
+        {connecting ? null : (
+          <Panel className="p-5">
+            <h2 className="text-ink text-xs font-semibold">Which daemon should this window drive?</h2>
+            <p className="text-ink-3 mt-1 mb-4 text-2xs leading-relaxed">
+              The window does no syncing itself. It drives a LowScramble daemon — on this machine, or on
+              another device in your tailnet such as a home server.
+            </p>
+            <ConnectionForm compact />
+          </Panel>
+        )}
       </div>
+    </div>
+  );
+}
+
+/**
+ * A connection attempt is in flight — a TRANSIENT, not a configuration problem.
+ *
+ * Deliberately **not** {@link ConnectScreen}. That screen carries the "Which daemon should this
+ * window drive?" setup form, which is exactly right for someone who has no daemon and exactly wrong
+ * to flash at someone who just picked a different device in the switcher. Reported 2026-08-24: every
+ * device switch showed the initial-setup screen for a moment and then vanished, which reads as a
+ * glitch rather than as progress — and worse, it offers a *choice* at the one moment the app is
+ * already acting on the choice just made.
+ *
+ * Two consecutive states both used to land on `ConnectScreen` during one switch: the connection
+ * dropping to `connecting`, and then landing `connected` with `status` still undefined for one more
+ * round-trip (which `summariseDaemon` renders as "No status", complete with a "Try again" button for
+ * a thing that was not failing).
+ */
+export function SwitchingScreen({ target }: { target?: string }): React.JSX.Element {
+  return (
+    <div className="grid min-h-full place-items-center p-8">
+      <Panel className="w-full max-w-md p-6">
+        <div className="flex items-start gap-3">
+          <Loader2 className="text-signal mt-0.5 size-4 shrink-0 animate-spin" />
+          <div>
+            <h1 className="text-ink text-md font-semibold tracking-tight">
+              Connecting to {target ?? 'the daemon'}
+            </h1>
+            <p className="text-ink-2 mt-1 text-xs leading-relaxed">
+              Reading its vaults, folders and machines. Nothing needs doing here.
+            </p>
+          </div>
+        </div>
+      </Panel>
     </div>
   );
 }

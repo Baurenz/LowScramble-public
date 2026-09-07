@@ -1,4 +1,4 @@
-import { Activity, GitCompareArrows, LayoutGrid, Settings2 } from 'lucide-react';
+import { Activity, GitCompareArrows, HardDrive, LayoutGrid, Settings2 } from 'lucide-react';
 import { StorageMeter, UploadAllowanceMeter } from '@/components/primitives/Readout';
 import { Switch } from '@/components/ui/switch';
 import { Label } from '@/components/ui/label';
@@ -17,6 +17,7 @@ import { aggregate, useAppStore, type Route } from '@/store/useAppStore';
 
 const NAV: { route: Route; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { route: 'dashboard', label: 'Dashboard', icon: LayoutGrid },
+  { route: 'direct', label: 'My machines', icon: HardDrive },
   { route: 'conflicts', label: 'Conflicts', icon: GitCompareArrows },
   { route: 'activity', label: 'Activity', icon: Activity },
   { route: 'settings', label: 'Settings', icon: Settings2 },
@@ -27,10 +28,12 @@ export function Rail(): React.JSX.Element {
   const setRoute = useAppStore((s) => s.setRoute);
   const status = useAppStore((s) => s.status);
   const progress = useAppStore((s) => s.progress);
+  const backupProgress = useAppStore((s) => s.backupProgress);
+  const backupSpeedBps = useAppStore((s) => s.backupSpeedBps);
   const paused = useAppStore((s) => s.paused);
   const setPaused = useAppStore((s) => s.setPaused);
 
-  const totals = aggregate(status, progress);
+  const totals = aggregate(status, progress, backupProgress, backupSpeedBps);
 
   return (
     <nav

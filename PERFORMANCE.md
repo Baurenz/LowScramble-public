@@ -1,11 +1,11 @@
 # PERFORMANCE — how LowScramble moves bytes fast (and reliably)
 
 *Engineering foundation for throughput. Derived from CPU profiling, static analysis of the vendor
-`@scramble-cloud/cli` bundle, a 5-agent research workflow, and live measurement on a Windows dev
-laptop (Ryzen 7 PRO 5875U). Narrative + full measurement tables live in the project's own docs;
-this file is the actionable, version-controlled engineering spec that
+`@scramble-cloud/cli` bundle, a 5-agent research workflow, and live measurement on 2026-07-23
+(Windows/"Workstation", Ryzen 7 PRO 5875U). Narrative + full measurement tables live in the Obsidian vault
+`features/Throughput-and-Quota.md`; this file is the actionable, version-controlled engineering spec that
 travels with the code. Re-verify against the exact CLI version each finding was derived from
-(dev laptop 0.0.12 / headless Linux server 0.0.13); diff the npm tarball on every vendor bump.*
+(Workstation 0.0.12 / homeserver-latest 0.0.13); diff the npm tarball on every vendor bump.*
 
 ## The one fact everything descends from
 
@@ -67,7 +67,7 @@ file shards, with **completion defined by a verify pass, never an exit code.** S
 | Device | Binding limit | Download N | Upload N | Notes |
 |---|---|---|---|---|
 | Ryzen 7 PRO 5875U (8c/16t, 15 W) | thermal envelope | 4–5 (test 6) | 4 | 15 W can't sustain 8 hot cores |
-| i5-6500T (4c/4t, 35 W) | cores | 3–4 | 3 | 35 W holds clocks; leave 1 core for rclone/OS |
+| homeserver i5-6500T (4c/4t, 35 W) | cores | 3–4 | 3 | 35 W holds clocks; leave 1 core for rclone/OS |
 | DS220j (ARM A53, 512 MB) | **RAM** | 2 | 1–2 | `--max-old-space-size=128` per bridge; an OOM-killed bridge is how a file goes missing |
 
 ## The vendor-bundle patches (managed prerequisite, never committed)
@@ -84,7 +84,7 @@ back to stock on any mismatch. **NEVER commit any copy of the vendor bundle (pat
 | base64 | `bytesToBase64`/`base64ToBytes` → native `Buffer` | 1398 cases, ciphertext-agnostic | single-file **download 13→41 MB/s**; no upload help |
 | Upload cipher-input | skip the identity `stringToBytes(bytesToString(chunk))` round-trip, feed chunk bytes straight to AES-GCM (2 edits: an `instanceof Uint8Array` guard in `encrypt` + drop `bytesToString` at the call site) | 60 cases / 4.5 MB, AES ciphertext+tag bit-identical | ~1.5–3× single-bridge **upload** (largest on weak CPUs) |
 
-Reference implementation of the patcher on the dev laptop: `~/.scramble-cli/patch-bundle.ps1` (markers
+Reference implementation of the patcher on Workstation: `~/.scramble-cli/patch-bundle.ps1` (markers
 `enable-base64-patch`, `enable-upload-patch`). LowScramble must ship this as a managed prereq —
 `BridgeSupervisor` spawns `binary` as an executable, so it needs a `node <patched-bundle.js>` interpreter
 wrapper to run a `.js` bundle (see `packages/core/src/transport/BridgeSupervisor.ts`).
@@ -115,19 +115,19 @@ wrapper to run a `.js` bundle (see `packages/core/src/transport/BridgeSupervisor
    ~1500 MB/s cipher rate (the network, not the client). Security-critical (holds keys) → needs its own
    ADR + spec + adversarial review. Removes the re-patch-on-update tax and the obfuscated-binary fragility.
 
-## Measured numbers (Windows dev laptop, noisy — ratios are solid, absolutes are a data point)
+## Measured numbers (Workstation, noisy — ratios are solid, absolutes are a data point)
 
 - Download: single bridge 17 MB/s (many files) / 41 (one big file, base64-live); farm (copied session)
   N2=41, N3=51, N4=36–59, N6=**dropped a file** (shared-session bug — fresh logins fix it).
 - Upload: single bridge 5.36 → **6.82 MB/s with the upload patch live (1.27× on the Ryzen)**, byte-exact
   round-trip verified (1 MB + 128 MB). The Ryzen gain is small because upload here is gated by network
   RTT + the 2-concurrent-chunk window, not per-byte JS; the research 1.5–3× applies to the weak nodes
-  (headless Linux server/NAS) — the actual ship targets. To reach 20 MB/s upload: this patch (~6.8) × a
-  fresh-login farm at N≈3.
+  (homeserver/NAS) — the actual ship targets. To reach 20 MB/s upload: this patch (~6.8) × a fresh-login
+  farm at N≈3.
 - Realistic reliable ceilings on the 15 W Ryzen: **~50–60 MB/s down, ~15–20 MB/s up.** Gigabit is NOT
   reachable on a 15 W client-side-crypto pipeline; a strong desktop gets closer; a phone gets less.
-  The headless Linux server is NOT faster (fewer/weaker cores) but is the ideal 24/7
-  **background-upload offload** so no interactive device waits.
+  homeserver is NOT faster (fewer/weaker cores) but is the ideal 24/7 **background-upload offload** so no
+  interactive device waits.
 
 ## Where this lands in the code
 

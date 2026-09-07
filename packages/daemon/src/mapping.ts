@@ -15,9 +15,11 @@
  */
 
 import type { sync as coreSync, transport as coreTransport } from '@lowscramble/core';
-import type { VaultState } from '@lowscramble/core';
+import type { MachineBackupProgress, RestorePoint, VaultState } from '@lowscramble/core';
 import type {
   BridgeInfo,
+  MachineBackupProgressInfo,
+  RestorePointInfo,
   SyncConflict,
   SyncPhase,
   SyncPlanInfo,
@@ -70,6 +72,44 @@ export function mapProgress(snapshot: coreSync.SyncProgressSnapshot): SyncProgre
   };
 }
 
+/**
+ * A machine backup's live frame → the wire shape.
+ *
+ * Field-for-field, and deliberately its own event rather than a `SyncProgress`: restic's `scanning`
+ * phase has no `SyncPhase` to fold into, and putting a machine id in `SyncProgress.vaultId` would
+ * file a whole-machine capture into the renderer's per-folder progress map.
+ */
+export function mapMachineProgress(progress: MachineBackupProgress): MachineBackupProgressInfo {
+  return {
+    machineId: progress.machineId,
+    runId: progress.runId,
+    phase: progress.phase,
+    filesDone: progress.filesDone,
+    bytesDone: progress.bytesDone,
+    errors: progress.errors,
+    ...(progress.totalFiles !== undefined ? { totalFiles: progress.totalFiles } : {}),
+    ...(progress.totalBytes !== undefined ? { totalBytes: progress.totalBytes } : {}),
+    ...(progress.percentDone !== undefined ? { percentDone: progress.percentDone } : {}),
+    ...(progress.currentFile !== undefined ? { currentFile: progress.currentFile } : {}),
+    ...(progress.etaSeconds !== undefined ? { etaSeconds: progress.etaSeconds } : {}),
+    ...(progress.unreadable !== undefined ? { unreadable: progress.unreadable } : {}),
+  };
+}
+
+/** One snapshot as restic listed it → the wire shape. `paths` is dropped: a client renders dates. */
+export function mapRestorePoint(point: RestorePoint): RestorePointInfo {
+  return {
+    id: point.id,
+    shortId: point.shortId,
+    at: point.at,
+    host: point.host,
+    tags: [...point.tags],
+    vssMissing: point.vssMissing,
+    ...(point.sizeBytes !== undefined ? { sizeBytes: point.sizeBytes } : {}),
+    ...(point.filesProcessed !== undefined ? { filesProcessed: point.filesProcessed } : {}),
+  };
+}
+
 export function mapConflict(conflict: coreSync.DetectedConflict): SyncConflict {
   return {
     vaultId: conflict.vaultId,
@@ -84,9 +124,15 @@ export function mapConflict(conflict: coreSync.DetectedConflict): SyncConflict {
 }
 
 /**
- * `BridgeStatus` → `BridgeInfo`. The internal `condition` (`auth-failed`, `logged-out`, …) is
- * dropped from the wire shape on purpose — it is reported through `DaemonStatus.issues` and
- * `loggedIn` instead, where the GUI already looks for anything the user has to act on.
+ * `BridgeStatus` → `BridgeInfo`.
+ *
+ * `condition` used to be dropped here on purpose, on the grounds that anything the user must act on
+ * already reaches them through `DaemonStatus.issues` and `loggedIn`. That was wrong for the states
+ * nobody must act on: `healthy: false` alone cannot distinguish "spawned half a second ago" from
+ * "wedged", so the GUI rendered `starting` as **Unhealthy** and offered a *Restart the bridge*
+ * button — an action that aborts live transfers to fix a bridge that is merely booting. The
+ * condition is now on the wire, and `bridgeRestartWorthwhile()` in `@lowscramble/ipc` is the single
+ * place that decides whether the remedy is offered.
  */
 export function mapBridge(status: coreTransport.BridgeStatus): BridgeInfo {
   return {
@@ -95,6 +141,7 @@ export function mapBridge(status: coreTransport.BridgeStatus): BridgeInfo {
     healthy: status.healthy,
     ...(status.lastError !== undefined ? { lastError: status.lastError } : {}),
     restarts: status.restarts,
+    condition: status.condition,
   };
 }
 

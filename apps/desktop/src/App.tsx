@@ -7,9 +7,12 @@ import { Rail } from '@/components/shell/Rail';
 import { Titlebar } from '@/components/shell/Titlebar';
 import { ActivityScreen } from '@/screens/ActivityScreen';
 import { ConflictsScreen } from '@/screens/ConflictsScreen';
-import { ConnectScreen, StartingScreen } from '@/screens/ConnectScreen';
+import { ConnectScreen, StartingScreen, SwitchingScreen } from '@/screens/ConnectScreen';
 import { DashboardScreen } from '@/screens/DashboardScreen';
+import { DirectScreen } from '@/screens/DirectScreen';
 import { LoginScreen } from '@/screens/LoginScreen';
+import { BackupsScreen } from '@/screens/BackupsScreen';
+import { OverviewScreen } from '@/screens/OverviewScreen';
 import { SettingsScreen } from '@/screens/SettingsScreen';
 import type { UpdateStatus } from '../electron/bridge-api';
 import { api, hasBridge } from '@/lib/api';
@@ -29,6 +32,7 @@ export default function App(): React.JSX.Element {
   const route = useAppStore((s) => s.route);
   const connection = useAppStore((s) => s.connection);
   const status = useAppStore((s) => s.status);
+  const statusError = useAppStore((s) => s.statusError);
   const bootstrapped = useAppStore((s) => s.bootstrapped);
   const theme = useAppStore((s) => s.theme);
   const attach = useAppStore((s) => s.attach);
@@ -41,15 +45,16 @@ export default function App(): React.JSX.Element {
     return detach;
   }, [attach, refresh]);
 
-  // App-wide notifications for the two moments worth interrupting whatever screen is open —
-  // everything else (checking, up to date, a routine offline check failure) stays silent and only
-  // shows up in Settings. `prevStatus` guards against re-toasting on every unrelated re-render.
+  // App-wide notification for the two moments worth interrupting whatever screen is open. Every
+  // other status (checking, up to date, a routine offline check failure) stays silent and only shows
+  // up in Settings — an update mechanism that talks constantly is one people learn to ignore.
+  // `prevStatus` is what keeps this from re-toasting on unrelated re-renders.
   const prevUpdateStatus = useRef<UpdateStatus | undefined>(undefined);
   useEffect(() => {
     const prev = prevUpdateStatus.current;
     prevUpdateStatus.current = updateState?.status;
     if (updateState === undefined || prev === updateState.status) return;
-    const version = updateState.version !== undefined ? `v${updateState.version}` : 'a new version';
+    const version = updateState.version !== undefined ? `v${updateState.version}` : 'A new version';
     if (updateState.status === 'available') {
       toast.info(
         updateState.installCapability === 'auto'
@@ -95,7 +100,25 @@ export default function App(): React.JSX.Element {
   const connected = connection?.state === 'connected';
   const loggedIn = status?.loggedIn === true;
 
-  // ── 1 · no daemon behind the window ───────────────────────────────────────
+  // ── 1 · a switch (or reconnect) is in flight ──────────────────────────────
+  // Both halves of this are TRANSIENTS, and both used to fall through to `ConnectScreen` below —
+  // which is why every device switch flashed the initial-setup screen: first the connection drops
+  // to `connecting`, then it lands `connected` while `status` is still undefined for one more
+  // round-trip, which renders as "No status … Try again" over something that is not failing.
+  // `statusError` is the escape hatch: a status fetch that genuinely FAILED is a real problem and
+  // belongs on `ConnectScreen`, so only the not-yet-arrived case is treated as in-flight here.
+  const switching =
+    connection?.state === 'connecting' ||
+    (connected && bootstrapped && status === undefined && statusError === undefined);
+  if (switching) {
+    return (
+      <Frame withRail={bootstrapped}>
+        <SwitchingScreen target={connection?.info.host ?? 'this device'} />
+      </Frame>
+    );
+  }
+
+  // ── 2 · no daemon behind the window ───────────────────────────────────────
   if (!connected || (bootstrapped && status === undefined)) {
     return (
       <Frame>
@@ -104,7 +127,7 @@ export default function App(): React.JSX.Element {
     );
   }
 
-  // ── 2 · daemon present but still coming up ────────────────────────────────
+  // ── 3 · daemon present but still coming up ────────────────────────────────
   if (status?.health === 'starting') {
     return (
       <Frame>
@@ -113,8 +136,17 @@ export default function App(): React.JSX.Element {
     );
   }
 
-  // ── 3 · no Scramble session — but Settings still has to be reachable ──────
-  if (!loggedIn && route !== 'settings') {
+  // ── 4 · no Scramble session — but Settings still has to be reachable ──────
+  // `direct` is exempt for the same reason Settings is, and a stronger one: a folder synced to the
+  // user's own SSH-reachable machine never touches Scramble Cloud, so a missing Scramble session is
+  // not a reason it cannot run. Gating it here would make the app refuse to do work it is perfectly
+  // able to do, and hide the screen that says so. The machine backups that also live on that screen
+  // DO need a session — but they say so themselves, per machine, rather than taking the SSH half
+  // of the screen down with them.
+  // `overview` is exempt for a different reason: it fetches OTHER devices' status independently of
+  // this device's own session, so a login problem here says nothing about whether homeserver (say) is
+  // fine — hiding the one screen that would show that would be exactly backwards.
+  if (!loggedIn && route !== 'settings' && route !== 'direct' && route !== 'overview' && route !== 'backups') {
     return (
       <Frame withRail>
         <LoginScreen />
@@ -122,10 +154,13 @@ export default function App(): React.JSX.Element {
     );
   }
 
-  // ── 4 · the app ───────────────────────────────────────────────────────────
+  // ── 5 · the app ───────────────────────────────────────────────────────────
   return (
     <Frame withRail>
       {route === 'dashboard' ? <DashboardScreen /> : null}
+      {route === 'overview' ? <OverviewScreen /> : null}
+      {route === 'backups' ? <BackupsScreen /> : null}
+      {route === 'direct' ? <DirectScreen /> : null}
       {route === 'conflicts' ? <ConflictsScreen /> : null}
       {route === 'activity' ? <ActivityScreen /> : null}
       {route === 'settings' ? <SettingsScreen /> : null}

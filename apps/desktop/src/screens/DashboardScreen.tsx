@@ -1,5 +1,11 @@
 import { useEffect, useState } from 'react';
-import type { FolderPairStatus, VaultStatus } from '@lowscramble/ipc';
+import type {
+  DirectFolderPairStatus,
+  DirectTargetStatus,
+  FolderPairStatus,
+  VaultStatus,
+} from '@lowscramble/ipc';
+import { bridgeRestartWorthwhile } from '@/lib/ipcGuards';
 import { FolderPlus, PlayCircle, Vault as VaultIcon } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -9,6 +15,7 @@ import { ErrorNotice } from '@/components/primitives/ErrorNotice';
 import { Led } from '@/components/primitives/Led';
 import { Panel, SectionLabel } from '@/components/primitives/Panel';
 import { Readout, ReadoutStrip } from '@/components/primitives/Readout';
+import { VersionTag } from '@/components/primitives/VersionTag';
 import { TopBar } from '@/components/shell/TopBar';
 import { AddFolderDialog } from '@/components/folders/AddFolderDialog';
 import { EditFolderDialog, RemoveFolderDialog, type FolderTarget } from '@/components/folders/FolderDialogs';
@@ -16,6 +23,9 @@ import { QuotaPlanDialog, type QuotaTarget } from '@/components/folders/QuotaPla
 import { DeleteVaultDialog, UnlockVaultDialog, VaultSettingsDialog } from '@/components/vaults/VaultDialogs';
 import { VaultPanel } from '@/components/vaults/VaultPanel';
 import { QuotaHoldNotice } from '@/components/vaults/QuotaHoldNotice';
+import { DirectTargetPanel } from '@/components/direct/DirectTargetPanel';
+import { RemoveDirectFolderDialog } from '@/components/direct/DirectDialogs';
+import { MachineBackupSummaryCard } from '@/components/backup/MachineBackupSummaryCard';
 import { api } from '@/lib/api';
 import { bridgeLabel, bridgeTone, summariseDaemon } from '@/lib/daemonState';
 import { errorLine } from '@/lib/errors';
@@ -34,6 +44,8 @@ export function DashboardScreen(): React.JSX.Element {
   const statusError = useAppStore((s) => s.statusError);
   const connection = useAppStore((s) => s.connection);
   const progress = useAppStore((s) => s.progress);
+  const backupProgress = useAppStore((s) => s.backupProgress);
+  const backupSpeedBps = useAppStore((s) => s.backupSpeedBps);
   const paused = useAppStore((s) => s.paused);
   const setRoute = useAppStore((s) => s.setRoute);
   const refresh = useAppStore((s) => s.refresh);
@@ -47,6 +59,9 @@ export function DashboardScreen(): React.JSX.Element {
   const [editTarget, setEditTarget] = useState<FolderTarget | undefined>(undefined);
   const [removeTarget, setRemoveTarget] = useState<FolderTarget | undefined>(undefined);
   const [quotaTarget, setQuotaTarget] = useState<QuotaTarget | undefined>(undefined);
+  const [removeDirect, setRemoveDirect] = useState<
+    { target: DirectTargetStatus; pair: DirectFolderPairStatus } | undefined
+  >(undefined);
 
   // Another screen (or a remedy link) can ask for the add-folder flow directly.
   useEffect(() => {
@@ -56,15 +71,24 @@ export function DashboardScreen(): React.JSX.Element {
     }
   }, [pendingAction, setPendingAction]);
 
-  const totals = aggregate(status, progress);
+  const totals = aggregate(status, progress, backupProgress, backupSpeedBps);
   const summary = summariseDaemon(connection, status, totals);
   const vaults = status?.vaults ?? [];
+  const machines = status?.directTargets ?? [];
+  const machineBackups = status?.machineBackups ?? [];
   const anyFolders = vaults.some((vault) => vault.folders.length > 0);
 
+  /**
+   * Start everything this device can start — vaults AND machines.
+   *
+   * The button says "Sync everything"; leaving the machines out of it would repeat, in the action,
+   * exactly the omission this screen used to have in the display.
+   */
   const syncEverything = async (): Promise<void> => {
     const unlocked = vaults.filter((vault) => vault.state === 'unlocked' && vault.folders.length > 0);
-    if (unlocked.length === 0) {
-      toast.error('No unlocked vault has folders to sync.');
+    const withFolders = machines.filter((target) => target.folders.some((pair) => pair.enabled));
+    if (unlocked.length === 0 && withFolders.length === 0) {
+      toast.error('Nothing to sync — no unlocked vault or machine has folders.');
       return;
     }
     const failures: string[] = [];
@@ -72,8 +96,16 @@ export function DashboardScreen(): React.JSX.Element {
       const res = await api.syncNow(vault.id);
       if (!res.ok) failures.push(`${vault.name}: ${errorLine(res.error)}`);
     }
-    if (failures.length === 0) toast.success(`Started ${unlocked.length} ${unlocked.length === 1 ? 'vault' : 'vaults'}.`);
-    else toast.error(failures[0] ?? 'Some vaults did not start.');
+    for (const target of withFolders) {
+      const res = await api.directSyncNow(target.id);
+      if (!res.ok) failures.push(`${target.displayName}: ${errorLine(res.error)}`);
+    }
+    const started = unlocked.length + withFolders.length;
+    if (failures.length === 0) {
+      toast.success(`Started ${started} ${started === 1 ? 'destination' : 'destinations'}.`);
+    } else {
+      toast.error(failures[0] ?? 'Some destinations did not start.');
+    }
     await refresh();
   };
 
@@ -88,9 +120,13 @@ export function DashboardScreen(): React.JSX.Element {
               size="sm"
               variant="ghost"
               className="h-7 text-xs"
-              disabled={paused || vaults.length === 0}
+              disabled={paused || (vaults.length === 0 && machines.length === 0)}
               onClick={() => void syncEverything()}
-              title={paused ? 'Syncing is paused on this device' : 'Start a run for every unlocked vault'}
+              title={
+                paused
+                  ? 'Syncing is paused on this device'
+                  : 'Start a run for every unlocked vault and every machine'
+              }
             >
               <PlayCircle className="size-3.5" /> Sync everything
             </Button>
@@ -114,7 +150,16 @@ export function DashboardScreen(): React.JSX.Element {
             <Readout
               label="Daemon"
               value={summary.label}
-              detail={status !== undefined ? `v${status.version} · ${status.platform}` : 'not reporting'}
+              detail={
+                status !== undefined ? (
+                  <span className="inline-flex items-baseline gap-1">
+                    <VersionTag label="Daemon" version={status.version} build={status.build} />
+                    <span>· {status.platform}</span>
+                  </span>
+                ) : (
+                  'not reporting'
+                )
+              }
             />
             <Readout
               label="Bridge"
@@ -181,7 +226,9 @@ export function DashboardScreen(): React.JSX.Element {
                 </li>
               ))}
             </ul>
-            {status.bridge.healthy ? null : (
+            {/* Offered only where restarting is the actual remedy — never while the bridge is
+                starting or merely busy, where it would abort live transfers to fix nothing. */}
+            {!bridgeRestartWorthwhile(status.bridge) ? null : (
               <Button
                 size="xs"
                 variant="secondary"
@@ -261,6 +308,68 @@ export function DashboardScreen(): React.JSX.Element {
             </>
           )}
         </div>
+
+        {/* ── restore points ──────────────────────────────────────────────────
+            The Dashboard's answer to "is my whole-machine backup okay" — previously only visible
+            by navigating to "My machines". Shown only when a machine backup is configured, same
+            reasoning as the direct-targets section below it. */}
+        {machineBackups.length > 0 ? (
+          <div className="space-y-3">
+            <SectionLabel
+              trailing={
+                <span className="text-ink-3 numeric text-2xs">
+                  {formatCount(machineBackups.length)}{' '}
+                  {machineBackups.length === 1 ? 'machine' : 'machines'}
+                  <button
+                    type="button"
+                    onClick={() => setRoute('direct')}
+                    className="text-signal ml-2 hover:underline"
+                  >
+                    Manage
+                  </button>
+                </span>
+              }
+            >
+              Restore points
+            </SectionLabel>
+            <MachineBackupSummaryCard machines={machineBackups} onManage={() => setRoute('direct')} />
+          </div>
+        ) : null}
+
+        {/* ── my machines ─────────────────────────────────────────────────────
+            Shown only when there are any: a user who syncs to the cloud alone should not carry an
+            empty section for a feature they do not use. The "add a machine" invitation lives on the
+            machines screen, which the rail always offers. */}
+        {machines.length > 0 ? (
+          <div className="space-y-3">
+            <SectionLabel
+              trailing={
+                <span className="text-ink-3 numeric text-2xs">
+                  {formatCount(totals.directPairs)} {totals.directPairs === 1 ? 'folder' : 'folders'}{' '}
+                  on {formatCount(totals.machines)}{' '}
+                  {totals.machines === 1 ? 'machine' : 'machines'}
+                  <button
+                    type="button"
+                    onClick={() => setRoute('direct')}
+                    className="text-signal ml-2 hover:underline"
+                  >
+                    Manage
+                  </button>
+                </span>
+              }
+            >
+              My machines
+            </SectionLabel>
+
+            {machines.map((target) => (
+              <DirectTargetPanel
+                key={target.id}
+                target={target}
+                onRemoveFolder={(t, pair) => setRemoveDirect({ target: t, pair })}
+              />
+            ))}
+          </div>
+        ) : null}
       </div>
 
       <AddFolderDialog open={addOpen} onOpenChange={setAddOpen} />
@@ -273,6 +382,10 @@ export function DashboardScreen(): React.JSX.Element {
         target={quotaTarget}
         onOpenChange={(open) => (open ? undefined : setQuotaTarget(undefined))}
         onExclude={(t) => setEditTarget(t)}
+      />
+      <RemoveDirectFolderDialog
+        target={removeDirect}
+        onOpenChange={(open) => (open ? undefined : setRemoveDirect(undefined))}
       />
     </>
   );

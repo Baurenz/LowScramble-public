@@ -1,18 +1,36 @@
+import { machineIsRecoverable } from '@/lib/ipcGuards';
 import type {
   ActivityEntry,
   DaemonStatus,
+  DirectFolderPairStatus,
   FolderPairStatus,
+  MachineBackupPhase,
+  MachineBackupProgressInfo,
+  RestoreProgressInfo,
+  MachineBackupStatus,
   SyncConflict,
   SyncProgress,
   VaultStatus,
 } from '@lowscramble/ipc';
 import { create } from 'zustand';
-import type { ConnectionStatus, DeviceCandidate, NavigateTarget, UpdateState } from '../../electron/bridge-api';
+import type {
+  ConnectionStatus,
+  DeviceCandidate,
+  NavigateTarget,
+  UpdateState,
+} from '../../electron/bridge-api';
 import { api, hasBridge } from '@/lib/api';
 import { describeError, type DescribedError } from '@/lib/errors';
 import { applyTheme, loadTheme, saveTheme, type ThemePref } from '@/lib/theme';
 
-export type Route = 'dashboard' | 'conflicts' | 'activity' | 'settings';
+export type Route =
+  | 'dashboard'
+  | 'direct'
+  | 'conflicts'
+  | 'activity'
+  | 'settings'
+  | 'overview'
+  | 'backups';
 
 /** A folder pair is identified by (vault, pair) everywhere in the contract. */
 export function pairKey(vaultId: string, pairId: string): string {
@@ -33,6 +51,18 @@ interface PairOverride {
   at: number;
 }
 
+/**
+ * The same idea for a machine backup, keyed by machine id.
+ *
+ * Its own map rather than a shared one keyed by `pairKey`: a machine has no vault and no pair, and
+ * `pruneOverrides` reconciles against `status.vaults`, which a machine will never appear in.
+ */
+interface MachineOverride {
+  enabled?: boolean;
+  queued?: boolean;
+  at: number;
+}
+
 const OVERRIDE_TTL_MS = 15_000;
 
 export interface AppState {
@@ -48,6 +78,22 @@ export interface AppState {
   /** Live per-pair progress, keyed by `pairKey`. */
   progress: Record<string, SyncProgress>;
   overrides: Record<string, PairOverride>;
+  /** Live machine-backup progress, keyed by machine id. Transient — wiped on reconnect. */
+  backupProgress: Record<string, MachineBackupProgressInfo>;
+  /**
+   * Live RESTORE progress, keyed by machine id. Same transience rules as {@link backupProgress}:
+   * wiped on reconnect, deleted the moment a restore settles. What outlives it is
+   * `MachineBackupStatus.lastRestore`, which the daemon carries in `status`.
+   */
+  restoreProgress: Record<string, RestoreProgressInfo>;
+  /**
+   * Derived upload-ish rate per machine, keyed by machine id — restic's own progress carries no
+   * rate, only a cumulative `bytesDone`, so this is computed client-side from successive
+   * `backup.progress` frames (see `#lastMachineSample` in the `backup.progress` handler). Same
+   * transience as `backupProgress`: wiped on reconnect, deleted the moment a run settles.
+   */
+  backupSpeedBps: Record<string, number>;
+  machineOverrides: Record<string, MachineOverride>;
   paused: boolean;
   route: Route;
   theme: ThemePref;
@@ -79,6 +125,19 @@ export interface AppState {
   /** Optimistically flip a pair's enabled flag; reconciled by the next `status`. */
   markEnabled(vaultId: string, pairId: string, enabled: boolean): void;
 
+  /** Same two anticipations for a machine backup — see {@link MachineOverride}. */
+  markMachineQueued(machineId: string): void;
+  /**
+   * Take the anticipation back: the daemon refused to start the run.
+   *
+   * A refusal is a normal outcome here, not an edge case — the quota brake, a run already in
+   * flight and an unreadable allowance figure all answer "no". Leaving the flag to expire on its
+   * `OVERRIDE_TTL_MS` would pulse a "Starting…" machine for fifteen seconds after the daemon said
+   * nothing was starting.
+   */
+  clearMachineQueued(machineId: string): void;
+  markMachineEnabled(machineId: string, enabled: boolean): void;
+
   attach(): () => void;
 }
 
@@ -109,6 +168,43 @@ function pruneOverrides(
   return next;
 }
 
+function pruneMachineOverrides(
+  overrides: Record<string, MachineOverride>,
+  status: DaemonStatus | undefined,
+): Record<string, MachineOverride> {
+  const now = Date.now();
+  const next: Record<string, MachineOverride> = {};
+  for (const [machineId, override] of Object.entries(overrides)) {
+    if (now - override.at > OVERRIDE_TTL_MS) continue;
+    if (status !== undefined && override.enabled !== undefined) {
+      const machine = status.machineBackups?.find((m) => m.id === machineId);
+      if (machine !== undefined && machine.enabled === override.enabled) continue;
+    }
+    next[machineId] = override;
+  }
+  return next;
+}
+
+/**
+ * Last `(bytesDone, at)` seen per machine, purely to derive {@link AppState.backupSpeedBps} —
+ * restic's own progress frames carry no rate. Module-level rather than store state: it is an
+ * implementation detail of one event handler, not something any screen reads directly, and putting
+ * it in Zustand state would trigger a render on every sample even though only the derived rate
+ * (already in state) is ever displayed.
+ */
+const lastMachineSample = new Map<string, { runId: string; bytesDone: number; at: number }>();
+
+/** `bytesDone` only moves forward within one run; a rate outside that range is a sampling glitch. */
+function backupSpeedFor(progress: MachineBackupProgressInfo, now: number): number | undefined {
+  const prior = lastMachineSample.get(progress.machineId);
+  lastMachineSample.set(progress.machineId, { runId: progress.runId, bytesDone: progress.bytesDone, at: now });
+  if (prior === undefined || prior.runId !== progress.runId) return undefined;
+  const elapsedMs = now - prior.at;
+  const deltaBytes = progress.bytesDone - prior.bytesDone;
+  if (elapsedMs <= 0 || deltaBytes < 0) return undefined;
+  return (deltaBytes / elapsedMs) * 1000;
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   bootstrapped: false,
   connection: undefined,
@@ -120,6 +216,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   activity: [],
   progress: {},
   overrides: {},
+  backupProgress: {},
+  restoreProgress: {},
+  backupSpeedBps: {},
+  machineOverrides: {},
   paused: false,
   route: 'dashboard',
   theme: loadTheme(),
@@ -156,6 +256,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         status,
         statusError: undefined,
         overrides: pruneOverrides(state.overrides, status),
+        machineOverrides: pruneMachineOverrides(state.machineOverrides, status),
         bootstrapped: true,
         refreshing: false,
       }));
@@ -219,9 +320,38 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
     }),
 
+  markMachineQueued: (machineId) =>
+    set((state) => ({
+      machineOverrides: {
+        ...state.machineOverrides,
+        [machineId]: { ...state.machineOverrides[machineId], queued: true, at: Date.now() },
+      },
+    })),
+
+  clearMachineQueued: (machineId) =>
+    set((state) => {
+      const existing = state.machineOverrides[machineId];
+      if (existing?.queued !== true) return state;
+      const machineOverrides = { ...state.machineOverrides };
+      // The enabled anticipation is a separate promise about a separate call — keep it.
+      if (existing.enabled === undefined) delete machineOverrides[machineId];
+      else machineOverrides[machineId] = { enabled: existing.enabled, at: existing.at };
+      return { machineOverrides };
+    }),
+
+  markMachineEnabled: (machineId, enabled) =>
+    set((state) => ({
+      machineOverrides: {
+        ...state.machineOverrides,
+        [machineId]: { ...state.machineOverrides[machineId], enabled, at: Date.now() },
+      },
+    })),
+
   attach: () => {
     if (!hasBridge()) return () => undefined;
 
+    // Read once for the initial paint, then follow the pushes — the first check runs at app
+    // start, so a state change can land before any screen has mounted a listener.
     void api.update.getState().then((updateState) => set({ updateState }));
     const offUpdateState = api.onUpdateState((updateState) => set({ updateState }));
 
@@ -241,11 +371,64 @@ export const useAppStore = create<AppState>((set, get) => ({
           });
           break;
         }
+        case 'backup.progress': {
+          const machineId = event.progress.machineId;
+          set((state) => {
+            const machineOverrides = { ...state.machineOverrides };
+            const existing = machineOverrides[machineId];
+            // The daemon is now reporting on this machine — drop the optimistic "queued" flag.
+            if (existing?.queued === true) {
+              if (existing.enabled === undefined) delete machineOverrides[machineId];
+              else machineOverrides[machineId] = { enabled: existing.enabled, at: existing.at };
+            }
+            /*
+             * A settled run leaves the map, exactly as a settled sync job is `undefined` from
+             * `engine.jobFor()`. The daemon drops its own cached frame in `#settleMachineRun` and
+             * sends this terminal one to say so; keeping it here would leave the newest thing this
+             * client knows about the machine reading `uploading` for ever, and a machine that has
+             * stopped would render as still backing up — protection the UI does not have.
+             *
+             * Nothing durable is lost by deleting it: the outcome lives in `MachineBackupStatus`
+             * (`lastRun`, `hold`, `protection`), which is the only source that survives the wipe
+             * this map takes on every reconnect.
+             */
+            const backupProgress = { ...state.backupProgress };
+            const backupSpeedBps = { ...state.backupSpeedBps };
+            if (isActiveBackupPhase(event.progress.phase)) {
+              backupProgress[machineId] = event.progress;
+              const speed = backupSpeedFor(event.progress, Date.now());
+              if (speed !== undefined) backupSpeedBps[machineId] = speed;
+            } else {
+              delete backupProgress[machineId];
+              delete backupSpeedBps[machineId];
+              lastMachineSample.delete(machineId);
+            }
+            return { backupProgress, backupSpeedBps, machineOverrides };
+          });
+          break;
+        }
+        case 'backup.restore.progress': {
+          const machineId = event.progress.machineId;
+          set((state) => {
+            const restoreProgress = { ...state.restoreProgress };
+            // Same rule as a backup's frame and as `engine.jobFor()`: a settled run is an ABSENCE,
+            // not a stored terminal frame. Keeping the last one would leave a finished restore
+            // rendering as still running for as long as the window stayed open.
+            if (event.progress.phase === 'restoring' || event.progress.phase === 'queued') {
+              restoreProgress[machineId] = event.progress;
+            } else {
+              delete restoreProgress[machineId];
+            }
+            return { restoreProgress };
+          });
+          break;
+        }
         case 'status':
           set((state) => ({
             status: event.status,
             statusError: undefined,
             overrides: pruneOverrides(state.overrides, event.status),
+            machineOverrides: pruneMachineOverrides(state.machineOverrides, event.status),
           }));
           break;
         case 'conflict.new':
@@ -277,7 +460,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const offConnection = api.onConnectionState((connection) => {
       set({ connection });
       if (connection.state === 'connected') void get().refresh();
-      else set({ status: undefined, progress: {} });
+      else set({ status: undefined, progress: {}, backupProgress: {}, backupSpeedBps: {}, restoreProgress: {} });
     });
 
     const offPause = api.onPauseState((paused) => set({ paused }));
@@ -323,7 +506,23 @@ export function effectivePair(
 
 export interface Aggregate {
   vaults: number;
+  /** Folder pairs in vaults (Scramble Cloud). Direct pairs are counted separately. */
   pairs: number;
+  /** Machines synced to directly over SSH. */
+  machines: number;
+  /** Folder pairs sent to those machines. */
+  directPairs: number;
+  /** Whole-machine (restic) backups configured on this device. */
+  machineBackups: number;
+  /**
+   * Running jobs across ALL THREE kinds (vault pairs, direct pairs, machine backups), and their
+   * combined rate.
+   *
+   * Deliberately not split: "Throughput" answers "how fast is this device moving data right now",
+   * and a NAS transfer moves exactly as many real bytes as a cloud one — or a machine backup. Only
+   * counting folder pairs made the readout say "Throughput: —, nothing transferring" while a
+   * machine backup was actively uploading gigabytes.
+   */
   activeJobs: number;
   speedBps: number;
   conflicts: number;
@@ -338,10 +537,15 @@ export interface Aggregate {
 export function aggregate(
   status: DaemonStatus | undefined,
   progress: Record<string, SyncProgress>,
+  backupProgress: Record<string, MachineBackupProgressInfo> = {},
+  backupSpeedBps: Record<string, number> = {},
 ): Aggregate {
   const result: Aggregate = {
     vaults: status?.vaults.length ?? 0,
     pairs: 0,
+    machines: status?.directTargets?.length ?? 0,
+    directPairs: 0,
+    machineBackups: status?.machineBackups?.length ?? 0,
     activeJobs: 0,
     speedBps: 0,
     conflicts: 0,
@@ -383,6 +587,49 @@ export function aggregate(
     }
   }
 
+  /*
+   * Direct pairs contribute to the running/throughput figures and nothing else: they have no
+   * conflicts (one-way), no bisync baseline, and no upload allowance — see `directPairTone`. The
+   * daemon carries a direct pair's target id in the event's `vaultId` field, so `pairKey` works
+   * unchanged here.
+   */
+  for (const target of status.directTargets ?? []) {
+    for (const pair of target.folders) {
+      result.directPairs += 1;
+      const job = progress[pairKey(target.id, pair.pairId)] ?? pair.progress;
+      if (job === undefined) continue;
+      if (isActivePhase(job.phase)) {
+        result.activeJobs += 1;
+        if (typeof job.speedBps === 'number' && Number.isFinite(job.speedBps)) {
+          result.speedBps += job.speedBps;
+        }
+      }
+      if (job.phase === 'error') result.errored += 1;
+    }
+  }
+
+  /*
+   * Machine backups contribute to the running/throughput figures the same way direct pairs do —
+   * see the `activeJobs`/`speedBps` doc above. `backupProgress`/`backupSpeedBps` are already
+   * settled-frame-pruned by the `backup.progress` handler (mirrors `pair.progress` for folder
+   * pairs), so presence alone means "actively running" — no separate active-phase check needed.
+   */
+  for (const machine of status.machineBackups ?? []) {
+    // `?? machine.progress` for the same reason the folder-pair loop above has it, and it is the
+    // same bug: `backupProgress` is event-derived, starts empty on mount and is wiped on every
+    // reconnect, so a run already in flight when this window opened produces no entry until the
+    // next frame happens to arrive — and the daemon already puts that frame in `status()` for
+    // exactly this case. Without the fallback the readout reads "nothing transferring" over a
+    // machine backup that is visibly uploading.
+    const job = backupProgress[machine.id] ?? machine.progress;
+    if (job === undefined || !isActiveBackupPhase(job.phase)) continue;
+    result.activeJobs += 1;
+    // Only ever the client-derived rate: restic reports no rate of its own, so a `machine.progress`
+    // fallback has no speed to contribute — it still counts as an active job, just an unrated one.
+    const speed = backupSpeedBps[machine.id];
+    if (typeof speed === 'number' && Number.isFinite(speed)) result.speedBps += speed;
+  }
+
   return result;
 }
 
@@ -409,6 +656,86 @@ export function vaultTone(vault: VaultStatus, progress: Record<string, SyncProgr
   // painting it red would say "something broke" about the safety net doing its job.
   if (vault.folders.some((pair) => pair.hold !== undefined)) return 'warn';
   if (vault.lastSync?.ok === false) return 'error';
+  return 'ok';
+}
+
+/**
+ * LED state of one DIRECT folder pair (own hardware over SSH).
+ *
+ * Deliberately its own function rather than a branch inside {@link pairTone}: a direct pair has no
+ * conflicts (one-way), no bisync baseline to be missing, and no quota hold — so every state
+ * `pairTone` checks for either cannot happen here or would need a field that does not exist. Fewer
+ * states, and none of them borrowed.
+ */
+export function directPairTone(
+  pair: DirectFolderPairStatus,
+  live: SyncProgress | undefined,
+  queued: boolean,
+): Tone {
+  if (!pair.enabled) return 'offline';
+  if (queued) return 'sync';
+  if (live !== undefined) {
+    if (live.phase === 'error') return 'error';
+    if (isActivePhase(live.phase)) return 'sync';
+  }
+  // A deliberate stop is not a fault — the daemon logs it at `info`, and the LED must agree.
+  if (pair.lastSync?.cancelled === true) return 'offline';
+  if (pair.lastSync?.ok === false) return 'error';
+  if (pair.lastSync === undefined) return 'offline';
+  return 'ok';
+}
+
+/**
+ * Which phases mean "restic is working on it right now".
+ *
+ * It is also what decides which frames are KEPT: its complement is exactly "this run has settled",
+ * and a settled frame is deleted rather than stored (see the `backup.progress` handler).
+ *
+ * A `Record` over the phase union rather than a `Set<string>`, because core already states the
+ * complement of this (`TERMINAL_BACKUP_PHASES`) and two hand-maintained lists of the same six
+ * strings drift the moment a seventh is added. Written this way the compiler refuses the build
+ * until a new phase is classified here, which is the only reason this file may hold the list at
+ * all — the constant itself is a value in `@lowscramble/core`, which the renderer does not import.
+ */
+const ACTIVE_BACKUP_PHASES: Record<MachineBackupPhase, boolean> = {
+  queued: true,
+  scanning: true,
+  uploading: true,
+  done: false,
+  stopped: false,
+  error: false,
+};
+
+export function isActiveBackupPhase(phase: MachineBackupPhase | undefined): boolean {
+  return phase !== undefined && ACTIVE_BACKUP_PHASES[phase];
+}
+
+/**
+ * LED state of one machine backup.
+ *
+ * The order is the whole point. "Nothing can be restored" is checked **before** the pause switch and
+ * before every hold, because "nothing can be restored" outranks every other thing that could be
+ * said about this machine — a paused machine with no snapshot is still a machine that cannot be
+ * recovered, and painting it grey would file the one fact the feature exists to state under
+ * "nothing to see here". Everything below that line is a genuinely calmer state.
+ *
+ * `live` decides only whether a run is in flight; how the last one ENDED is read from `machine`.
+ * The progress map holds no settled frames (see the `backup.progress` handler) and is wiped on
+ * reconnect, so a failure diagnosed from it would quietly disappear when the window reconnects —
+ * while `hold` says the same thing from disk.
+ */
+export function machineTone(
+  machine: MachineBackupStatus,
+  live: MachineBackupProgressInfo | undefined,
+  queued: boolean,
+): Tone {
+  if (queued || isActiveBackupPhase(live?.phase)) return 'sync';
+  // Through the contract's own predicate, never a comparison of its own: the whole point of that
+  // function existing is that every other tempting signal can be true while nothing is restorable.
+  if (!machineIsRecoverable(machine)) return 'error';
+  if (machine.hold?.kind === 'error') return 'error';
+  if (!machine.enabled) return 'offline';
+  if (machine.hold !== undefined) return 'warn';
   return 'ok';
 }
 

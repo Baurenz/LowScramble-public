@@ -33,28 +33,44 @@
  * in any long-lived process.
  */
 
-import { randomBytes } from 'node:crypto';
-import { mkdir, rm } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { lstat, mkdir, readdir, rm, stat } from 'node:fs/promises';
+import type { Stats } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { hostname, homedir } from 'node:os';
 import {
   SettingsStore,
   VaultManager,
+  DirectTargetManager,
+  MachineBackupManager,
+  SEED_TAG,
+  machineTagFor,
   createSecretStore,
   defaultBackend,
+  defaultResticCacheDir,
   ensureConfigRoot,
   configRoot,
   pairStateDir,
   resolveKeystorePassphrase,
   vaultStateDir,
   rclone as coreRclone,
+  restic as coreRestic,
+  resticRestore,
   sync as coreSync,
   transport as coreTransport,
   diag as coreDiag,
 } from '@lowscramble/core';
 import type {
   ConfigPaths,
+  DeviceSettings,
+  DirectFolderPair,
+  DirectTarget,
   FolderPair,
+  MachineBackup,
+  MachineBackupPhase,
+  MachineBackupProgress,
+  MachineBackupRun,
+  MachineWindowSpend,
   SecretStore,
   Vault,
   VaultState,
@@ -66,16 +82,33 @@ import {
   tailscaleControlTarget,
   type ActivityEntry,
   type BridgeInfo,
+  type ControlErrorCode,
   type ControlEvent,
   type ControlSocketTarget,
   type DaemonHealth,
   type DaemonStatus,
   type DeviceSettingsPatch,
+  type DirectFolderAddInput,
+  type DirectFolderPairStatus,
+  type DirectFolderPatch,
+  type DirectTargetCreateInput,
+  type DirectTargetPatch,
+  type DirectTargetStatus,
   type FolderAddInput,
   type FolderPairStatus,
   type FolderPatch,
   type FsEntry,
+  type MachineBackupCreateInput,
+  type MachineBackupHold,
+  type MachineBackupInfo,
+  type MachineBackupPatch,
+  type MachineBackupProgressInfo,
+  type MachineBackupStatus,
   type PairHold,
+  type ControlResultMap,
+  type RestorePointInfo,
+  type RestoreProgressInfo,
+  type RestoreRunInfo,
   type QuotaChoice,
   type SyncConflict,
   type SyncPlanInfo,
@@ -87,18 +120,56 @@ import {
 } from '@lowscramble/ipc';
 import { ActivityLog } from './activity.js';
 import type { DaemonConfig } from './config.js';
-import { ControlError } from './errors.js';
+import { ControlError, controlCodeForResticFailure } from './errors.js';
 import { Coalescer, ProgressThrottle } from './events.js';
 import { listDirectory, listRoots, type FsListResult } from './fsBrowse.js';
 import { freeLoopbackPort } from './freePort.js';
 import { createControlHandler } from './handler.js';
+import { assertScannableHost, forgetHostKeys, pinHostKeys } from './knownHosts.js';
 import type { Logger } from './logging.js';
-import { mapBridge, mapConflict, mapPlan, mapProgress, mapVaultState } from './mapping.js';
+import {
+  BROWSE_TIMEOUT_MS,
+  MACHINE_STOP_WAIT_MS,
+  MACHINE_TICK_MS,
+  QUOTA_POLL_MS,
+  RESTIC_PASSWORD_FILE,
+  MAX_UNREADABLE_QUOTA_TICKS,
+  RESUME_AFTER_STOP_MS,
+  USER_STOP_COOLDOWN_MS,
+  accountRemainingBytes,
+  captureRestic,
+  chargeWindowSpend,
+  currentWindowSpend,
+  decideBrakeTick,
+  decideQuotaBrake,
+  killResticTreeSync,
+  machineHold,
+  mountLooksMounted,
+  nextMachineRunAt,
+  passwordFileProblem,
+  resolveResticBinary,
+  resticPasswordFile,
+  seedProgressFor,
+  stopCauseFor,
+  windowSpentBytes,
+  windowsRunsElevated,
+  type MachineRunState,
+  type QuotaBrake,
+} from './machineBackups.js';
+import {
+  mapBridge,
+  mapConflict,
+  mapMachineProgress,
+  mapPlan,
+  mapProgress,
+  mapRestorePoint,
+  mapVaultState,
+} from './mapping.js';
 import type { DaemonPorts } from './ports.js';
 import { stripSecrets } from './sanitise.js';
 import { resolveScrambleCliLauncher } from './scrambleCli.js';
-import { ScrambleSession } from './session.js';
-import { DAEMON_VERSION } from './version.js';
+import { ScrambleSession, accountFigureIsFresh } from './session.js';
+import { DAEMON_BUILD, DAEMON_VERSION } from './version.js';
 
 /** How long a built `DaemonStatus` may be reused before it is rebuilt. */
 const STATUS_CACHE_MS = 1_000;
@@ -120,6 +191,13 @@ const SPEEDTEST_COOLDOWN_MS = 60_000;
  * backoff path: a folder behaving *exactly* as instructed would park itself after eight days.
  */
 const MIN_STAGED_RUN_BYTES = 1_000_000_000;
+/**
+ * How long a direct pair's local-folder `stat()` may take before `status()` gives up on it.
+ *
+ * Deliberately short: it is only used for the cosmetic "changed 3 h ago" line, and the cost of
+ * waiting is borne by every status poll on the machine. See {@link Daemon.#directPairStatus}.
+ */
+const LOCAL_STAT_TIMEOUT_MS = 2_000;
 
 export interface DaemonStartOptions {
   config: DaemonConfig;
@@ -135,6 +213,51 @@ export interface DaemonStartOptions {
   onRequestExit?: () => void;
 }
 
+/** A machine backup in flight, and everything needed to stop it and settle it. */
+interface ActiveMachineRun {
+  runId: string;
+  startedAt: string;
+  run: coreRestic.ResticBackupRun;
+  brake: QuotaBrake;
+  /**
+   * The child's complete environment — reused verbatim for the retention and unlock commands that
+   * follow the run. **Carries the obscured bridge password: never log it, never put it in a
+   * message.**
+   */
+  env: Record<string, string>;
+  /** The quota-brake poll. Cleared the moment the run settles. */
+  poll: NodeJS.Timeout;
+  /**
+   * Set by the poll when it decides to stop, so the settle path can say which brake it was.
+   *
+   * `quota-unreadable` is a third kind and reads differently on the card: the other two mean the
+   * allowance ran out, this one means nobody could see it any more.
+   */
+  brakeCause?: 'reserve-reached' | 'budget-spent' | 'quota-unreadable';
+  /** Polls in a row that produced no new account figure. Bounded — see `decideBrakeTick`. */
+  unreadableTicks: number;
+  /**
+   * When the quota window this run was launched into resets.
+   *
+   * Taken from the server's own figure at the start gate, which is the only moment it is *known* to
+   * be fresh — the gate refuses to start otherwise. What this run spends is charged to this window,
+   * so a run that straddles a reset has its spending land in the window that ended and the new one
+   * opens with a full budget, which is exactly what "per window" means.
+   */
+  windowResetAt: number;
+  /** `AccountInfo.observedAt` of the last figure a poll accepted, so the next can tell it moved. */
+  lastObservedAt?: number;
+  /**
+   * The lowest account-wide remaining a poll saw, i.e. how far this run got through its budget.
+   *
+   * The only mid-run measure of spending there is: restic reports `data_added_packed` in the FINAL
+   * summary only, and a run that is stopped never prints one. It over-counts, because a vault sync
+   * uploading beside the backup moves the same figure — which is the conservative direction, and
+   * exactly the yardstick the in-run brake is already built on.
+   */
+  lowestRemainingBytes?: number;
+}
+
 export class Daemon implements DaemonPorts {
   readonly #config: DaemonConfig;
   readonly #log: Logger;
@@ -144,6 +267,73 @@ export class Daemon implements DaemonPorts {
   readonly #settings: SettingsStore;
   readonly #secrets: SecretStore;
   readonly #vaults: VaultManager;
+  /**
+   * SSH-reachable machines this device syncs straight to — no Scramble Cloud, no bridge, no
+   * crypt layer. See `packages/core/src/direct/types.ts` for why this is deliberately NOT a
+   * `Vault`.
+   */
+  readonly #directTargets: DirectTargetManager;
+  /**
+   * Whole machines this daemon captures into a restic repository — the vault's
+   * `features/Machine-Restore-Points.md`.
+   */
+  readonly #machines: MachineBackupManager;
+  /**
+   * The restic side of a machine backup: one child process at a time, braked by the account's own
+   * daily-allowance figure.
+   *
+   * Deliberately NOT one of the two `SyncEngine`s. restic owns its own encryption, dedup index and
+   * retention; it has no remote of ours, no bisync baseline, no conflicts and no `--max-transfer`
+   * budget — and it must never be auto-restarted, because a restart after the quota brake fired
+   * would spend the very allowance the brake was protecting.
+   *
+   * Not `readonly`: the runner captures its binary path at construction, so a `settings.set` of
+   * `resticPath` replaces it (`#refreshResticBinary`) rather than waiting for a daemon restart.
+   */
+  #restic: coreRestic.ResticRunner;
+  /** Machine id → the run in flight. At most one entry: see {@link Daemon.#startMachineRun}. */
+  readonly #machineRuns = new Map<string, ActiveMachineRun>();
+  /** Machine id → what the daemon remembers between runs. In-memory; rebuilt from `lastRun`. */
+  readonly #machineState = new Map<string, MachineRunState>();
+  /** Machine id → the newest progress frame, so a client that reconnects mid-run still sees it. */
+  readonly #machineProgress = new Map<string, MachineBackupProgressInfo>();
+  /** At most one restore per machine — see `restoreFromBackup`. */
+  readonly #restoreRuns = new Map<string, resticRestore.ResticRestoreRun>();
+  readonly #restoreProgress = new Map<string, RestoreProgressInfo>();
+  /**
+   * How each machine's most recent restore ended.
+   *
+   * In memory only, deliberately: a restore is an interactive act with a human watching it, and
+   * persisting one would imply a restore history this feature does not keep. Losing it on a daemon
+   * restart is honest — the files it wrote are still on disk either way.
+   */
+  readonly #lastRestore = new Map<string, RestoreRunInfo>();
+  /**
+   * Machine id → the newest source-byte total a scan reported.
+   *
+   * The denominator of the seed reading, and the reason it is only an estimate: it is the size of
+   * what restic *walked*, while what it uploads is deduplicated and compressed. Kept here rather
+   * than persisted because a fresh scan supersedes it within minutes of any run starting.
+   */
+  readonly #machineScanTotals = new Map<string, number>();
+  /**
+   * Machine id → the last restore-point listing, and when it was taken.
+   *
+   * Populated only by an explicit `backup.restorePoints`, never by a status poll: listing a
+   * repository costs a round trip over the single-core bridge (ADR-0011), and `status()` is polled
+   * by every connected client.
+   */
+  readonly #machineSnapshots = new Map<string, { at: number; points: RestorePointInfo[] }>();
+  #machineTimer: NodeJS.Timeout | undefined;
+  /**
+   * Machine id of a run between "allowed to start" and "spawned".
+   *
+   * Set and read synchronously, because `#machineRuns` is only populated several `await`s later —
+   * long enough for a scheduler tick and a `backup.now` to both pass the one-at-a-time gate and
+   * spawn two restic processes, which would brake against the same account figure without seeing
+   * each other's spending.
+   */
+  #machineStarting: string | undefined;
   readonly #bridge: coreTransport.BridgeSupervisor;
   /** Optional download-only bridge farm — see `#baseRemoteInput` for how its proxy, when present,
    * takes over from `#bridge` as the URL every rclone remote points at. Gated behind
@@ -154,6 +344,19 @@ export class Daemon implements DaemonPorts {
   readonly #rclone: coreRclone.RcloneDaemon;
   readonly #conflicts: coreSync.ConflictStore;
   readonly #engine: coreSync.SyncEngine;
+  /**
+   * A SECOND, separate engine for direct-target jobs — deliberately not sharing `#engine`.
+   *
+   * `SyncEngineOptions.quota`'s `QuotaGate.headroom(bytes)` takes no pair/vault id, so it cannot be
+   * selectively bypassed per-job on one shared engine — a job here would either wrongly consume the
+   * Scramble account's 70 GB/day allowance or need that gate threaded with an exemption everywhere
+   * it is read. A second instance with `quota` and `bandwidthKiBps` both omitted is the only way to
+   * guarantee a 126 GB NAS backup is never throttled against a cap that does not apply to it, while
+   * still reusing the engine's queue/cancel/progress machinery (confirmed generic — remote-name and
+   * local-path only, no Scramble assumption anywhere in it). Shares `#conflicts` harmlessly: direct
+   * pairs are always one-way backup, so they never produce a conflict to store.
+   */
+  readonly #directEngine: coreSync.SyncEngine;
   readonly #scheduler: coreSync.Scheduler;
   /**
    * Rolling-24 h record of what this device has uploaded, so the daily cap can be *planned* against
@@ -191,6 +394,8 @@ export class Daemon implements DaemonPorts {
     settings: SettingsStore;
     secrets: SecretStore;
     vaults: VaultManager;
+    directTargets: DirectTargetManager;
+    machines: MachineBackupManager;
     bridge: coreTransport.BridgeSupervisor;
     farm?: coreTransport.FarmSupervisor;
     farmProxy?: coreTransport.BridgeFarmProxy;
@@ -207,6 +412,8 @@ export class Daemon implements DaemonPorts {
     this.#settings = parts.settings;
     this.#secrets = parts.secrets;
     this.#vaults = parts.vaults;
+    this.#directTargets = parts.directTargets;
+    this.#machines = parts.machines;
     this.#bridge = parts.bridge;
     this.#farm = parts.farm;
     this.#farmProxy = parts.farmProxy;
@@ -253,6 +460,19 @@ export class Daemon implements DaemonPorts {
           this.#uploads.release(pairId);
         },
       },
+    });
+    this.#restic = new coreRestic.ResticRunner({
+      binary: resolveResticBinary(parts.settings.device(), parts.env),
+    });
+    // No `quota`, no `bandwidthKiBps` — see the field doc on `#directEngine`.
+    this.#directEngine = new coreSync.SyncEngine({
+      configRoot: parts.paths.root,
+      resolveTarget: (targetId) => this.resolveDirectTarget(targetId),
+      conflicts: parts.conflicts,
+      ...(parts.settings.device().rclonePath !== undefined &&
+      parts.settings.device().rclonePath !== ''
+        ? { rclonePath: parts.settings.device().rclonePath as string }
+        : {}),
     });
     this.#scheduler = new coreSync.Scheduler({
       engine: this.#engine,
@@ -310,6 +530,8 @@ export class Daemon implements DaemonPorts {
         await daemon.destroyVaultRemote(vault);
       },
     });
+    const directTargets = new DirectTargetManager({ settings, configDir: paths.root });
+    const machines = new MachineBackupManager({ settings });
 
     const bridgePassword = await ensureBridgePassword(secrets, log);
     log.addSecret(bridgePassword);
@@ -435,6 +657,8 @@ export class Daemon implements DaemonPorts {
       settings,
       secrets,
       vaults,
+      directTargets,
+      machines,
       bridge,
       ...(farm !== undefined ? { farm } : {}),
       ...(farmProxy !== undefined ? { farmProxy } : {}),
@@ -516,7 +740,10 @@ export class Daemon implements DaemonPorts {
 
     await this.#listen();
 
-    if (this.#settings.device().autoSyncEnabled) this.#scheduler.start();
+    if (this.#settings.device().autoSyncEnabled) {
+      this.#scheduler.start();
+      this.#startMachineScheduler();
+    }
     this.#statusHeartbeat = setInterval(() => this.#statusEvents.request(), STATUS_HEARTBEAT_MS);
     this.#statusHeartbeat.unref?.();
     // Warm the account snapshot now, while becoming ready — otherwise the FIRST status poll after a
@@ -586,6 +813,10 @@ export class Daemon implements DaemonPorts {
       this.#log.info('daemon shutting down');
       this.#ready = false;
       this.#scheduler.stop();
+      this.#stopMachineScheduler();
+      // Before the bridge goes: restic uploads through it, and a child left to discover that on its
+      // own would spend its 30 s grace failing rather than releasing the repository lock.
+      await guard(this.#log, 'stop the machine backup', () => this.#stopMachineRuns('shutdown'));
       if (this.#statusHeartbeat !== undefined) clearInterval(this.#statusHeartbeat);
       this.#statusEvents.stop();
       this.#progress.stop();
@@ -602,6 +833,7 @@ export class Daemon implements DaemonPorts {
       // Jobs first, then the processes they talk to: cancelling after killing rclone would leave
       // the engine waiting on children that are already gone.
       await guard(this.#log, 'stop in-flight sync jobs', () => this.#engine.stop());
+      await guard(this.#log, 'stop in-flight direct-sync jobs', () => this.#directEngine.stop());
       await guard(this.#log, 'stop rclone', () => this.#rclone.stop());
       if (this.#farmProxy !== undefined) {
         await guard(this.#log, 'stop the download farm proxy', () => this.#farmProxy?.stop() ?? Promise.resolve());
@@ -646,12 +878,34 @@ export class Daemon implements DaemonPorts {
   async #drainThenRequestExit(timeoutMs: number): Promise<void> {
     this.#log.info('graceful shutdown requested — draining active sync jobs before exit', { timeoutMs });
     this.#scheduler.stop();
-    const { drained } = await this.#engine.quiesce(timeoutMs).catch((err: unknown) => {
-      this.#log.warn('draining active sync jobs failed; shutting down anyway', { error: describe(err) });
-      return { drained: false };
+    this.#stopMachineScheduler();
+    // Stopped rather than drained, unlike a sync job: a whole-machine capture runs for hours, so
+    // waiting for one would turn every shutdown into a timeout — and stopping it costs nothing,
+    // because restic keeps every pack it has uploaded and the next run continues from there.
+    await this.#stopMachineRuns('shutdown').catch((err: unknown) => {
+      this.#log.warn('stopping the machine backup failed; shutting down anyway', {
+        error: describe(err),
+      });
     });
+    // Both engines drain CONCURRENTLY, bounded by the same `timeoutMs` — sequential awaits here
+    // would let a slow drain on one engine double the caller's configured budget on the other.
+    const [{ drained }, { drained: directDrained }] = await Promise.all([
+      this.#engine.quiesce(timeoutMs).catch((err: unknown) => {
+        this.#log.warn('draining active sync jobs failed; shutting down anyway', { error: describe(err) });
+        return { drained: false };
+      }),
+      this.#directEngine.quiesce(timeoutMs).catch((err: unknown) => {
+        this.#log.warn('draining active direct-sync jobs failed; shutting down anyway', {
+          error: describe(err),
+        });
+        return { drained: false };
+      }),
+    ]);
     if (!drained) {
       this.#log.warn('a sync job had not finished by the drain deadline — it was cancelled instead');
+    }
+    if (!directDrained) {
+      this.#log.warn('a direct-sync job had not finished by the drain deadline — it was cancelled instead');
     }
     await this.stop();
     this.#onRequestExit?.();
@@ -668,6 +922,11 @@ export class Daemon implements DaemonPorts {
     this.#rclone.process?.killTreeSync();
     this.#bridge.process?.killTreeSync();
     this.#farm?.killAllTreesSync();
+    // An orphaned restic is worse than an orphaned rclone: it keeps uploading at full speed with
+    // nothing left to brake it, against an account-wide daily allowance. It also leaves the
+    // repository lock behind — but a lock costs one delayed run, and an unbraked upload costs the
+    // day.
+    for (const active of this.#machineRuns.values()) killResticTreeSync(active.run.pid);
   }
 
   // ── event fan-out ──────────────────────────────────────────────────────────
@@ -695,11 +954,22 @@ export class Daemon implements DaemonPorts {
       switch (event.type) {
         case 'job.queued':
         case 'job.started':
+          // Measure the source folder so the GUI can show overall "how much is over there", not
+          // just this run's bytes. Fire-and-forget by design — see `#noteSourceSize`.
+          this.#noteSourceSize(this.#localPathFor(event.job.vaultId, event.job.pairId));
           this.#progress.push(mapProgress(event.job.progress));
           this.#statusDirty();
           break;
         case 'progress':
-          this.#progress.push(mapProgress(event.progress));
+          // Every frame feeds the discovery-settled tracker; the enriched copy is what clients see,
+          // so the live stream and the polled status agree on whether the overall reading is ready.
+          this.#noteRunTotal(event.progress.jobId, event.progress.totalBytes);
+          this.#progress.push(
+            this.#progressWithSource(
+              event.progress,
+              this.#localPathFor(event.progress.vaultId, event.progress.pairId),
+            ),
+          );
           break;
         case 'conflict.new':
           this.#emit({ type: 'conflict.new', conflict: mapConflict(event.conflict) });
@@ -714,6 +984,9 @@ export class Daemon implements DaemonPorts {
         case 'job.finished': {
           const result = event.result;
           this.#recordUploads(result);
+          // The run is over, so its discovery tracking has nothing left to describe — dropped here
+          // rather than left to accumulate one entry per job for the daemon's lifetime.
+          this.#runTotals.delete(result.progress.jobId);
           this.#progress.push(mapProgress(result.progress));
           this.#activity.add({
             // A declined or quota-paused run is NOT an error. Logging a deliberate, correct refusal
@@ -729,6 +1002,70 @@ export class Daemon implements DaemonPorts {
           // runs it started itself, so a "Sync now" refusal would otherwise record nothing at all,
           // which is exactly the moment someone is standing at the screen waiting to be asked.
           void this.#recordHold(result);
+          this.#statusDirty();
+          break;
+        }
+      }
+    });
+
+    // Direct-target jobs: progress + activity only. Deliberately does NOT call `#recordUploads`
+    // (no Scramble quota is spent) or `#recordHold` (no quota hold, no staging, no bisync baseline
+    // exists for a direct pair) — see the `#directEngine` field doc for why sharing either would
+    // reintroduce the exact coupling a second engine exists to avoid.
+    this.#directEngine.on((event) => {
+      switch (event.type) {
+        case 'job.queued':
+        case 'job.started':
+          this.#noteSourceSize(this.#localPathFor(event.job.vaultId, event.job.pairId));
+          this.#progress.push(mapProgress(event.job.progress));
+          this.#statusDirty();
+          break;
+        case 'progress':
+          // Every frame feeds the discovery-settled tracker; the enriched copy is what clients see,
+          // so the live stream and the polled status agree on whether the overall reading is ready.
+          this.#noteRunTotal(event.progress.jobId, event.progress.totalBytes);
+          this.#progress.push(
+            this.#progressWithSource(
+              event.progress,
+              this.#localPathFor(event.progress.vaultId, event.progress.pairId),
+            ),
+          );
+          break;
+        case 'conflict.new':
+          // Unreachable in practice — every direct pair is one-way backup, which never detects a
+          // conflict — but handled rather than ignored so a future two-way direct pair (the bigger
+          // "replace Synology Drive" ask) does not silently drop its conflicts here.
+          this.#emit({ type: 'conflict.new', conflict: mapConflict(event.conflict) });
+          this.#statusDirty();
+          break;
+        case 'job.finished': {
+          const result = event.result;
+          this.#runTotals.delete(result.progress.jobId);
+          // The terminal frame, and it is NOT optional: `ProgressThrottle` lets a terminal phase
+          // bypass the throttle precisely so a client never keeps a finished transfer on screen,
+          // and a settled job leaves `engine.jobFor()` — so `status()` cannot supply it either.
+          // Omitting this left a completed direct sync rendering as "Sending…" until the next run.
+          this.#progress.push(mapProgress(result.progress));
+          this.#activity.add({
+            level: activityLevelFor(result),
+            // `vaultId` repurposed to carry the direct target's id — see the IPC contract's note on
+            // `ControlEvent`'s `sync.progress`/`activity` reuse.
+            vaultId: result.vaultId,
+            pairId: result.pairId,
+            message: `${labelForKind(result.kind)}: ${result.message}`,
+          });
+          void this.#directTargets
+            .recordSyncResult(result.vaultId, result.pairId, {
+              at: result.finishedAt,
+              ok: result.ok,
+              message: result.message,
+              // Same distinction `activityLevelFor` makes when it logs a cancel at `info` rather
+              // than `error` — carried to the client so the row can agree with the log.
+              ...(result.failure === 'cancelled' ? { cancelled: true } : {}),
+            })
+            .catch((err: unknown) =>
+              this.#log.warn('could not persist a direct-sync result', { error: describe(err) }),
+            );
           this.#statusDirty();
           break;
         }
@@ -903,6 +1240,28 @@ export class Daemon implements DaemonPorts {
     return { remoteName, env: coreRclone.buildRcloneEnv(built.env, {}, this.#env) };
   }
 
+  /**
+   * The environment for one direct target's sync job.
+   *
+   * Unlike {@link resolveSyncTarget}, this never touches the bridge, `#baseRemoteInput()`, or any
+   * base/crypt remote layering — a direct target's `sftp` remote is self-contained (host/user/key
+   * only), so `DirectRemotes.buildDirectTargetRemoteEnv` is the whole answer.
+   */
+  async resolveDirectTarget(targetId: string): Promise<coreSync.SyncTarget> {
+    const target = this.#directTargets.require(targetId);
+    const built = coreTransport.buildDirectTargetRemoteEnv(target);
+    return {
+      remoteName: built.remoteName,
+      env: coreRclone.buildRcloneEnv(built.env, {}, this.#env),
+      // An sftp remote is rooted at the whole SSH filesystem, not at anything LowScramble owns —
+      // so backup-mode deletions must be parked under the folder this target manages rather than
+      // at that root (which on a Synology is the volume root, beside the shares). See
+      // `BackupArgsInput.trashRoot`.
+      ...(target.defaultRemoteBasePath !== '' ? { trashRoot: target.defaultRemoteBasePath } : {}),
+      ...(target.transfers !== undefined ? { transfers: target.transfers } : {}),
+    };
+  }
+
   /** Destroy a vault's ciphertext in Scramble Cloud. Invoked by `VaultManager.remove`. */
   async destroyVaultRemote(vault: Vault): Promise<void> {
     const client = this.#rclone.client;
@@ -982,6 +1341,9 @@ export class Daemon implements DaemonPorts {
       });
     }
 
+    const directTargets = await this.#directTargetStatuses();
+    const machineBackups = this.#machineStatuses();
+
     if (!session.loggedIn) issues.push('Not logged in to Scramble Cloud — run `lowscramble login`.');
     if (!bridgeStatus.healthy) {
       issues.push(
@@ -997,6 +1359,10 @@ export class Daemon implements DaemonPorts {
     const account = this.#session.account();
     const status: DaemonStatus = {
       version: DAEMON_VERSION,
+      // Omitted rather than sent as `undefined`: `exactOptionalPropertyTypes` aside, an unstamped
+      // build should look identical on the wire to an older daemon that has no such field, because
+      // a client must handle both the same way.
+      ...(DAEMON_BUILD !== undefined ? { build: DAEMON_BUILD } : {}),
       health,
       host: hostname(),
       platform: process.platform,
@@ -1010,6 +1376,8 @@ export class Daemon implements DaemonPorts {
         ...(this.#rclone.url !== null ? { rcUrl: this.#rclone.url } : {}),
       },
       vaults,
+      ...(directTargets.length > 0 ? { directTargets } : {}),
+      ...(machineBackups.length > 0 ? { machineBackups } : {}),
       issues,
     };
     this.#statusCache = { at: Date.now(), status };
@@ -1025,7 +1393,13 @@ export class Daemon implements DaemonPorts {
   #uploadStatus(): UploadQuotaStatus {
     const fraction = this.#ceilingFraction();
     const budget = this.#uploads.budget(fraction);
-    const server = this.#session.account()?.upload;
+    const account = this.#session.account();
+    // A figure whose refresh has been failing is no longer the account's own — `scramble-cli info`
+    // fails for ordinary reasons, and the snapshot deliberately survives one, carrying its original
+    // `observedAt`. Past `ACCOUNT_FIGURE_MAX_AGE_MS` it degrades to `device-estimate`, which is what
+    // it has become: a lower bound. That is not cosmetic — it is what makes a machine backup refuse
+    // to start rather than pace 68 GB against a number from hours ago.
+    const server = accountFigureIsFresh(account, Date.now()) ? account?.upload : undefined;
     // Deliberately NOT `budget.usedBytes`: since the ledger folds the account figure in via `max`,
     // that field is now the *charged* total, and reporting it as this machine's share would
     // attribute every other device's traffic to this one. `usedLast24h()` is the buckets alone.
@@ -1083,7 +1457,9 @@ export class Daemon implements DaemonPorts {
       enabled: pair.enabled,
       ...(pair.uploadPriority !== undefined ? { uploadPriority: pair.uploadPriority } : {}),
       ...(this.#holds.isStaged(pair.id) ? { staged: true } : {}),
-      ...(job !== undefined ? { progress: mapProgress(job.progress) } : {}),
+      ...(job !== undefined
+        ? { progress: this.#progressWithSource(job.progress, pair.localPath) }
+        : {}),
       ...(last !== undefined
         ? { lastSync: { at: last.finishedAt, ok: last.ok, summary: last.message } }
         : {}),
@@ -1094,6 +1470,186 @@ export class Daemon implements DaemonPorts {
         return hold !== undefined ? { hold } : {};
       })(),
       ...(nextRunAt !== undefined ? { nextRunAt } : {}),
+    };
+  }
+
+  /**
+   * How big each pair's LOCAL folder is, keyed by its local path — the denominator for "how much of
+   * this folder is on the far end", which nothing else in the pipeline can answer (every rclone
+   * figure is per-run and excludes what is already stored; see `SyncProgress.sourceTotalBytes`).
+   *
+   * Keyed by path rather than pair id so two pairs pointing at one folder share the measurement,
+   * and measured **off the hot path**: `#noteSourceSize` fires and forgets, so a slow or unreadable
+   * mount delays nothing — the reading is simply absent until it lands, and the GUI renders it as
+   * unknown rather than as zero.
+   */
+  readonly #sourceSizes = new Map<string, { bytes: number; complete: boolean; at: number }>();
+
+  /** Remeasured no more often than this per folder — a walk is cheap but not free. */
+  static readonly #SOURCE_SIZE_TTL_MS = 5 * 60_000;
+
+  /**
+   * Per running job: rclone's `totalBytes` and how many consecutive frames it has held that value.
+   *
+   * **`totalBytes` GROWS while rclone is still walking the tree** — it is not the run's workload
+   * until discovery finishes. Measured live on one run: 96.5 GB → 123.3 GB before settling. That
+   * matters because the overall "% cloned" reading is `sourceTotal - remaining`, so a remaining that
+   * is still climbing makes the folder look far more complete than it is — 32 % against a true 13 %,
+   * sinking as rclone finds more work. Subtler than a wrong constant and harder to disbelieve,
+   * because every individual frame looks reasonable.
+   *
+   * There is no clean "listing done" flag in the stats to use instead: `checks`/`totalChecks` are
+   * both 0 at the start, so `checks >= totalChecks` is true before anything has been examined. What
+   * IS reliable is that the figure only ever rises and then stops, so stability across several
+   * frames is the signal. Until then the reading is withheld entirely rather than shown wrong.
+   */
+  readonly #runTotals = new Map<string, { total: number; stableTicks: number }>();
+
+  /**
+   * Frames `totalBytes` must repeat before the derived reading is trusted. Stats arrive every
+   * {@link coreSync.DEFAULT_STATS_INTERVAL_MS} (500 ms), so this is ~3 s of a stationary figure —
+   * long enough that a pause between two directory listings does not read as "finished", short
+   * enough that the bar appears while the run is still obviously running.
+   */
+  static readonly #TOTAL_STABLE_TICKS = 6;
+
+  /** Fold one frame into {@link #runTotals}. Returns nothing; read the verdict with {@link #totalSettled}. */
+  #noteRunTotal(jobId: string, totalBytes: number | undefined): void {
+    if (totalBytes === undefined || totalBytes <= 0) return;
+    const seen = this.#runTotals.get(jobId);
+    if (seen === undefined || seen.total !== totalBytes) {
+      this.#runTotals.set(jobId, { total: totalBytes, stableTicks: 0 });
+      return;
+    }
+    seen.stableTicks += 1;
+  }
+
+  /** Has this job's workload stopped growing, i.e. is `totalBytes` finally the whole job? */
+  #totalSettled(jobId: string): boolean {
+    const seen = this.#runTotals.get(jobId);
+    return seen !== undefined && seen.stableTicks >= Daemon.#TOTAL_STABLE_TICKS;
+  }
+
+  /**
+   * Kick off a measurement for `localPath` if the cached one is missing or stale. Deliberately not
+   * awaited by any caller: this must never sit between a user pressing "Sync now" and rclone
+   * starting.
+   */
+  #noteSourceSize(localPath: string): void {
+    const cached = this.#sourceSizes.get(localPath);
+    if (cached !== undefined && Date.now() - cached.at < Daemon.#SOURCE_SIZE_TTL_MS) return;
+    void coreSync.folderSize(localPath)
+      .then((size) => {
+        if (size === undefined) return; // unreadable — keep whatever we had, never store a zero
+        this.#sourceSizes.set(localPath, {
+          bytes: size.bytes,
+          complete: size.complete,
+          at: Date.now(),
+        });
+        this.#statusDirty();
+      })
+      .catch(() => {
+        // A folder-size probe failing must never disturb the sync it is describing.
+      });
+  }
+
+  /**
+   * The local folder behind a running job, looked up across BOTH models.
+   *
+   * A direct pair's progress reuses `vaultId` to carry its target id (documented at the reuse site),
+   * so an id that is not a vault is tried as a direct target before giving up. Returns `''` when
+   * neither knows it — a pair removed mid-run — which simply measures nothing.
+   */
+  #localPathFor(vaultId: string, pairId: string): string {
+    // `require()` throws for an unknown id, which for a direct pair is the NORMAL path here (its
+    // progress carries a target id in `vaultId`), so this is a lookup, not an error condition.
+    try {
+      const vaultPair = this.#vaults.require(vaultId).folders.find((p) => p.id === pairId);
+      if (vaultPair !== undefined) return vaultPair.localPath;
+    } catch {
+      // not a vault — fall through to the direct targets
+    }
+    try {
+      return this.#directTargets.listFolders(vaultId).find((p) => p.id === pairId)?.localPath ?? '';
+    } catch {
+      return '';
+    }
+  }
+
+  /**
+   * `mapProgress`, plus the source total — but ONLY once both halves of the derivation are
+   * trustworthy: the folder has been measured, AND rclone has stopped discovering work (see
+   * {@link #runTotals}). Either missing means the client shows no overall reading at all, which is
+   * the intended outcome; a plausible wrong percentage is worse than an absent one.
+   */
+  #progressWithSource(
+    progress: coreSync.SyncProgressSnapshot,
+    localPath: string | undefined,
+  ): ReturnType<typeof mapProgress> {
+    const mapped = mapProgress(progress);
+    const size = localPath !== undefined ? this.#sourceSizes.get(localPath) : undefined;
+    if (size === undefined) return mapped;
+
+    // **Fail closed: publish only when the workload is known to be final.** An earlier version
+    // listed the phases to withhold FOR (`transferring`/`checking`) and so silently let every phase
+    // it forgot straight through — `starting` and `finalising` exist in the CORE enum and collapse
+    // into `checking`/`transferring` only on the wire (`mapPhase`), so a run reported the reading
+    // during `starting`, which is the least settled moment there is. Enumerating the safe cases
+    // instead means a phase added later withholds by default rather than leaking a wrong number.
+    //
+    //  - discovery has settled  → `totalBytes` is the whole job, so the derivation holds
+    //  - the run finished       → nothing left to send, which is the true answer
+    const publishable = this.#totalSettled(progress.jobId) || progress.phase === 'done';
+    if (!publishable) return mapped;
+    return { ...mapped, sourceTotalBytes: size.bytes, sourceTotalComplete: size.complete };
+  }
+
+  /**
+   * Status for one direct-target folder pair. Much simpler than {@link #pairStatus}: no hold, no
+   * conflict count, no `needsResync` — a direct pair has none of the state those describe.
+   */
+  async #directPairStatus(
+    targetId: string,
+    pair: DirectFolderPair,
+  ): Promise<DirectFolderPairStatus> {
+    const job = this.#directEngine.jobFor(pair.id);
+    let localLastModified: string | undefined;
+    try {
+      // **Timed out, not merely try/caught.** A path that does not exist fails fast, but a mount
+      // that is present-yet-unresponsive (a mapped NAS share whose host dropped off the network)
+      // blocks in the OS redirector for tens of seconds. `status()` is rebuilt on nearly every
+      // daemon event and unconditionally every 30 s, and these run one after another — so one
+      // flaky mount would stall every polling client, and pile hung calls onto libuv's small
+      // shared threadpool, which settings writes and log rotation also use.
+      //
+      // A missed timestamp costs one cosmetic "changed …" line. Blocking the status pipeline costs
+      // the whole GUI, so the timeout wins.
+      const info = await withTimeout(stat(pair.localPath), LOCAL_STAT_TIMEOUT_MS);
+      localLastModified = info?.mtime.toISOString();
+    } catch {
+      // Missing/unmounted folder — leave it unset rather than failing the whole status call.
+    }
+    return {
+      pairId: pair.id,
+      targetId,
+      localPath: pair.localPath,
+      remoteSubpath: pair.remoteSubpath,
+      enabled: pair.enabled,
+      excludes: pair.excludes,
+      ...(job !== undefined
+        ? { progress: this.#progressWithSource(job.progress, pair.localPath) }
+        : {}),
+      ...(pair.lastResult !== undefined
+        ? {
+            lastSync: {
+              at: pair.lastResult.at,
+              ok: pair.lastResult.ok,
+              summary: pair.lastResult.message,
+              ...(pair.lastResult.cancelled === true ? { cancelled: true } : {}),
+            },
+          }
+        : {}),
+      ...(localLastModified !== undefined ? { localLastModified } : {}),
     };
   }
 
@@ -1769,6 +2325,1573 @@ export class Daemon implements DaemonPorts {
     }
   }
 
+  // ── DaemonPorts: direct sync targets ───────────────────────────────────────
+
+  /**
+   * Every direct target WITH its folder pairs and their live status.
+   *
+   * Deliberately the same shape `status()` embeds — `direct.target.list` promises
+   * `DirectTargetStatus[]` on the wire, and returning bare targets here (which an earlier draft did)
+   * silently handed every caller an object whose `folders` was `undefined`. A client checking
+   * "does this target already sync that folder?" then saw nothing and added a duplicate.
+   */
+  async listDirectTargets(): Promise<DirectTargetStatus[]> {
+    return this.#directTargetStatuses();
+  }
+
+  async #directTargetStatuses(): Promise<DirectTargetStatus[]> {
+    const out: DirectTargetStatus[] = [];
+    for (const target of this.#directTargets.list()) {
+      const folders: DirectFolderPairStatus[] = [];
+      for (const pair of this.#directTargets.listFolders(target.id)) {
+        folders.push(await this.#directPairStatus(target.id, pair));
+      }
+      out.push({ ...target, folders });
+    }
+    return out;
+  }
+
+  async createDirectTarget(input: DirectTargetCreateInput): Promise<DirectTarget> {
+    // Reject an unusable host BEFORE creating anything, so a failed pin never leaves a half-made
+    // target behind — and before the value could reach `ssh-keyscan`'s argument list.
+    assertScannableHost(input.host);
+    const target = await this.#directTargets.createTarget({
+      displayName: input.displayName,
+      host: input.host,
+      sshUser: input.sshUser,
+      ...(input.port !== undefined ? { port: input.port } : {}),
+      sshKeyPath: input.sshKeyPath,
+      ...(input.knownHostsFile !== undefined ? { knownHostsFile: input.knownHostsFile } : {}),
+      ...(input.defaultRemoteBasePath !== undefined
+        ? { defaultRemoteBasePath: input.defaultRemoteBasePath }
+        : {}),
+      ...(input.transfers !== undefined ? { transfers: input.transfers } : {}),
+      ...(input.localMirrorUnc !== undefined ? { localMirrorUnc: input.localMirrorUnc } : {}),
+    });
+
+    // Pin the host key unless the caller brought its own file. rclone's sftp backend does NOT
+    // verify a host key with `known_hosts_file` unset, so a target created without this is
+    // trivially redirectable by an on-path attacker — and the GUI has no field for it, which is
+    // exactly why the daemon does it rather than trusting the caller to. Failing here removes the
+    // target again: an unpinned target is the outcome this must never silently produce.
+    if (target.knownHostsFile === undefined) {
+      try {
+        const pinned = await pinHostKeys({
+          configRoot: this.#paths.root,
+          targetId: target.id,
+          host: target.host,
+          ...(target.port !== undefined ? { port: target.port } : {}),
+        });
+        await this.#directTargets.updateTarget(target.id, { knownHostsFile: pinned.path });
+        this.#log.info('pinned SSH host keys for a direct target', {
+          targetId: target.id,
+          keys: pinned.fingerprints.length,
+        });
+        this.#activity.add({
+          level: 'info',
+          message:
+            `Direct target "${target.displayName}" added — pinned ${String(pinned.fingerprints.length)} ` +
+            'SSH host key(s); a change to them will stop syncing rather than trust a new machine',
+        });
+        this.#statusDirty();
+        return this.#directTargets.require(target.id);
+      } catch (err) {
+        await this.#directTargets.removeTarget(target.id).catch(() => undefined);
+        await forgetHostKeys(this.#paths.root, target.id);
+        throw err;
+      }
+    }
+
+    this.#activity.add({ level: 'info', message: `Direct target "${target.displayName}" added` });
+    this.#statusDirty();
+    return target;
+  }
+
+  async updateDirectTarget(targetId: string, patch: DirectTargetPatch): Promise<DirectTarget> {
+    const target = await this.#directTargets.updateTarget(targetId, patch);
+    this.#statusDirty();
+    return target;
+  }
+
+  async removeDirectTarget(targetId: string): Promise<void> {
+    const target = this.#directTargets.require(targetId);
+    this.#directEngine.cancelVault(targetId);
+    for (const pair of this.#directTargets.listFolders(targetId)) this.#progress.forget(pair.id);
+    await this.#directTargets.removeTarget(targetId);
+    await forgetHostKeys(this.#paths.root, targetId);
+    this.#activity.add({ level: 'info', message: `Direct target "${target.displayName}" removed` });
+    this.#statusDirty();
+  }
+
+  async addDirectFolder(input: DirectFolderAddInput): Promise<DirectFolderPair> {
+    const pair = await this.#directTargets.addFolder({
+      targetId: input.targetId,
+      localPath: input.localPath,
+      ...(input.remoteSubpath !== undefined ? { remoteSubpath: input.remoteSubpath } : {}),
+      ...(input.excludes !== undefined ? { excludes: input.excludes } : {}),
+      ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+    });
+    this.#activity.add({
+      level: 'info',
+      vaultId: input.targetId,
+      pairId: pair.id,
+      message: `Direct folder added: ${pair.localPath}`,
+    });
+    this.#statusDirty();
+    return pair;
+  }
+
+  async updateDirectFolder(
+    targetId: string,
+    pairId: string,
+    patch: DirectFolderPatch,
+  ): Promise<DirectFolderPair> {
+    const pair = await this.#directTargets.updateFolder(targetId, pairId, patch);
+    this.#statusDirty();
+    return pair;
+  }
+
+  async removeDirectFolder(targetId: string, pairId: string): Promise<void> {
+    this.#directEngine.cancel(pairId);
+    await this.#directTargets.removeFolder(targetId, pairId);
+    this.#progress.forget(pairId);
+    this.#activity.add({ level: 'info', vaultId: targetId, pairId, message: 'Direct folder removed' });
+    this.#statusDirty();
+  }
+
+  async directSyncNow(targetId: string, pairId?: string): Promise<string[]> {
+    const target = this.#directTargets.require(targetId);
+    const pairs = this.#directPairsFor(target.id, pairId).filter((pair) => pair.enabled);
+    const jobIds: string[] = [];
+    for (const pair of pairs) {
+      const promise = this.#directEngine.run({
+        vaultId: target.id,
+        pair: toFolderPair(pair),
+        trigger: 'manual',
+      });
+      const job = this.#directEngine.jobFor(pair.id);
+      if (job === undefined) {
+        // The engine refused before queueing anything — surface why (it rejects immediately).
+        await promise;
+        continue;
+      }
+      promise.catch((err: unknown) =>
+        this.#log.warn('direct sync job failed', { error: describe(err) }),
+      );
+      jobIds.push(job.jobId);
+    }
+    return jobIds;
+  }
+
+  async directCancelSync(targetId: string, pairId?: string): Promise<string[]> {
+    this.#directTargets.require(targetId);
+    if (pairId === undefined) return this.#directEngine.cancelVault(targetId);
+    this.#directPairsFor(targetId, pairId);
+    return this.#directEngine.cancel(pairId);
+  }
+
+  #directPairsFor(targetId: string, pairId: string | undefined): DirectFolderPair[] {
+    const folders = this.#directTargets.listFolders(targetId);
+    if (pairId === undefined) return folders;
+    const pair = folders.find((candidate) => candidate.id === pairId);
+    if (pair === undefined) {
+      throw new ControlError('not_found', 'no such folder pair on that direct target');
+    }
+    return [pair];
+  }
+
+  // ── DaemonPorts: machine backups ───────────────────────────────────────────
+
+  async listMachineBackups(): Promise<MachineBackupStatus[]> {
+    return this.#machineStatuses();
+  }
+
+  /**
+   * Every configured machine with its status.
+   *
+   * Purely local: no repository listing, no network. `status()` is polled by every connected client,
+   * and a `restic snapshots` per machine per poll would queue behind real transfers on the one
+   * single-core bridge (ADR-0011). The red/green reading comes from `firstSnapshotAt`, which the
+   * manager persists precisely so it need not be rediscovered; the restore-point list is whatever
+   * an explicit `backup.restorePoints` last fetched, and simply absent until one has.
+   *
+   * `listed.points` is `listRestorePoints`'s result, which is now scoped to this machine's own
+   * `machineTagFor` tag — load-bearing for the disagreement case below: without that scoping, a
+   * repository holding an unrelated snapshot (a one-off manual `restic backup` test run, or any run
+   * from before this tag existed) would make `listed.points.length > 0` true for a machine that has
+   * never actually completed a run of its own, which is exactly the bug this scoping fixes.
+   */
+  #machineStatuses(): MachineBackupStatus[] {
+    const now = Date.now();
+    const quotaResetAt = this.#uploads.nextResetAt(now);
+    return this.#machines.list().map((machine) => {
+      // Always this daemon: a `mounted` executor means this machine runs restic *on behalf of*
+      // another one, so the executing host is still us — the owner's name lives in the executor.
+      const executedBy = hostname();
+      const lastRun = machine.lastRun;
+      const state = this.#machineState.get(machine.id);
+      const running = this.#machineRuns.has(machine.id);
+      const hold = machineHold({ machine, state, running, quotaResetAt });
+      const nextRunAt = nextMachineRunAt({ machine, state, running, now });
+      const progress = this.#machineProgress.get(machine.id);
+      const scanTotal = this.#machineScanTotals.get(machine.id);
+      const listed = this.#machineSnapshots.get(machine.id);
+      // The repository is the authority on whether anything can be restored; `firstSnapshotAt` is
+      // a cache of that fact, kept so a status poll never has to ask. They disagree in exactly one
+      // case that matters: a machine adopted into the GUI from a repository seeded by hand, which
+      // would otherwise read "cannot be recovered" while holding a fortnight of restore points.
+      const recoverable = machine.firstSnapshotAt !== undefined || (listed?.points.length ?? 0) > 0;
+      const seed = recoverable
+        ? undefined
+        : seedProgressFor({
+            machine,
+            ...(scanTotal !== undefined ? { estimatedTotalBytes: scanTotal } : {}),
+            // The live walk, so the seed figure moves while a run is on rather than only when one
+            // finishes — which, on a nightly-braked seed, is never. See `seedProgressFor`.
+            ...(progress !== undefined ? { walkedBytes: progress.bytesDone } : {}),
+          });
+      const status: MachineBackupStatus = {
+        id: machine.id,
+        displayName: machine.displayName,
+        os: machine.os,
+        repoPath: machine.repoPath,
+        sourcePaths: [...machine.sourcePaths],
+        excludes: [...machine.excludes],
+        enabled: machine.enabled,
+        dailyBudgetBytes: machine.dailyBudgetBytes,
+        reserveBytes: machine.reserveBytes,
+        retention: { ...machine.retention },
+        executor: machine.executor,
+        executedBy,
+        // The one honest reading: a snapshot exists, or nothing at all can be restored. Never a
+        // byte percentage — an interrupted run commits nothing, however much it uploaded.
+        protection: recoverable ? 'protected' : 'none',
+        createdAt: machine.createdAt,
+        updatedAt: machine.updatedAt,
+        ...(machine.firstSnapshotAt !== undefined ? { firstSnapshotAt: machine.firstSnapshotAt } : {}),
+        ...(lastRun !== undefined
+          ? {
+              lastRun: {
+                id: lastRun.id,
+                startedAt: lastRun.startedAt,
+                phase: lastRun.phase,
+                ok: lastRun.ok,
+                errors: lastRun.errors,
+                message: lastRun.message,
+                ...(lastRun.finishedAt !== undefined ? { finishedAt: lastRun.finishedAt } : {}),
+                ...(lastRun.stopped !== undefined ? { stopped: lastRun.stopped } : {}),
+                ...(lastRun.snapshotId !== undefined ? { snapshotId: lastRun.snapshotId } : {}),
+                ...(lastRun.uploadedBytes !== undefined ? { uploadedBytes: lastRun.uploadedBytes } : {}),
+                ...(lastRun.incomplete === true ? { incomplete: true } : {}),
+                ...(lastRun.unreadable !== undefined ? { unreadable: lastRun.unreadable } : {}),
+              },
+            }
+          : {}),
+        ...(progress !== undefined ? { progress } : {}),
+        ...(seed !== undefined ? { seed } : {}),
+        ...(listed !== undefined
+          ? {
+              restorePoints: listed.points.length,
+              ...(listed.points[0] !== undefined ? { latestRestorePoint: listed.points[0] } : {}),
+            }
+          : {}),
+        // A hold rather than a silent absence: "nothing is happening" and "you turned it off" look
+        // identical on a card otherwise, and the pause switch is meant to be left off for days.
+        ...(hold !== undefined ? { hold } : {}),
+        ...(nextRunAt !== undefined ? { nextRunAt } : {}),
+        // In `status` as well as on the event stream: the renderer's live map is wiped on
+        // reconnect, and reopening the window during a long restore must not make it look idle.
+        ...(this.#restoreProgress.get(machine.id) !== undefined
+          ? { restore: this.#restoreProgress.get(machine.id) as RestoreProgressInfo }
+          : {}),
+        ...(this.#lastRestore.get(machine.id) !== undefined
+          ? { lastRestore: this.#lastRestore.get(machine.id) as RestoreRunInfo }
+          : {}),
+      };
+      return status;
+    });
+  }
+
+  async createMachineBackup(input: MachineBackupCreateInput): Promise<MachineBackupInfo> {
+    const machine = await this.#machines.create({
+      displayName: input.displayName,
+      os: input.os,
+      ...(input.repoPath !== undefined ? { repoPath: input.repoPath } : {}),
+      sourcePaths: input.sourcePaths,
+      ...(input.excludes !== undefined ? { excludes: input.excludes } : {}),
+      ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+      ...(input.dailyBudgetBytes !== undefined ? { dailyBudgetBytes: input.dailyBudgetBytes } : {}),
+      ...(input.reserveBytes !== undefined ? { reserveBytes: input.reserveBytes } : {}),
+      ...(input.retention !== undefined ? { retention: input.retention } : {}),
+      ...(input.executor !== undefined ? { executor: input.executor } : {}),
+    });
+    this.#activity.add({
+      level: 'info',
+      message:
+        `Machine backup "${machine.displayName}" added — no restore point yet, so this machine ` +
+        'cannot be recovered until the first run completes',
+    });
+    this.#statusDirty();
+    return this.#machineInfo(machine);
+  }
+
+  async updateMachineBackup(machineId: string, patch: MachineBackupPatch): Promise<MachineBackupInfo> {
+    const before = this.#machines.require(machineId);
+    const machine = await this.#machines.update(machineId, patch);
+    if (patch.sourcePaths !== undefined || patch.excludes !== undefined) {
+      // `#machineScanTotals` is a high-water mark by design (`seedProgressFor`'s doc) — correct for
+      // a normal walk revealing more of the same tree over time, wrong the moment the tree itself
+      // changes. Found live 2026-08-24: excluding two mounted filesystems that had no business being
+      // walked (a 3.2 TB NAS mount, and a circular mount of this very Scramble account) cut the real
+      // scope by ~95%, but the GUI kept showing the old ~1 TiB/16-day estimate indefinitely — nothing
+      // ever resets a mark that only ever climbs. A scope change invalidates the old mark outright.
+      this.#machineScanTotals.delete(machineId);
+    }
+    if (patch.enabled !== undefined && patch.enabled !== before.enabled) {
+      // Turning the switch off stops the run in flight, because that is what it is for: he travels
+      // with the laptop on a mobile plan, and a pause that only takes effect after today's 68 GB
+      // would be no pause at all. It costs nothing — restic keeps every pack it uploaded.
+      if (!machine.enabled) this.#machineRuns.get(machineId)?.run.stop('paused');
+      // Clearing the state is what makes "resume" mean resume: a stale back-off or quota pause from
+      // before the trip would otherwise keep the machine idle after the user turned it back on.
+      // Everything except what the machine has already spent this window — that must survive, or
+      // the pause switch becomes a way to hand a machine a second full budget on the same day.
+      if (machine.enabled) {
+        // Through `currentWindowSpend`, so a machine paused before a restart and resumed after it
+        // still carries what it spent — the persisted counter is the only copy left by then.
+        const carried = currentWindowSpend(this.#machineState.get(machineId), machine);
+        this.#machineState.set(machineId, {
+          failures: 0,
+          ...(carried !== undefined ? { windowSpend: carried } : {}),
+        });
+      }
+      this.#activity.add({
+        level: 'info',
+        message: machine.enabled
+          ? `Machine backup "${machine.displayName}" resumed — it continues from what is already uploaded`
+          : `Machine backup "${machine.displayName}" paused — nothing already uploaded is lost`,
+      });
+    }
+    this.#statusDirty();
+    return this.#machineInfo(machine);
+  }
+
+  async removeMachineBackup(machineId: string): Promise<void> {
+    const machine = this.#machines.require(machineId);
+    this.#machineRuns.get(machineId)?.run.stop('user');
+    await this.#machines.remove(machineId);
+    this.#forgetMachine(machineId);
+    this.#activity.add({
+      level: 'info',
+      message:
+        `Machine backup "${machine.displayName}" removed from this device. Its restore points are ` +
+        `untouched in ${machine.repoPath}.`,
+    });
+    this.#statusDirty();
+  }
+
+  /** Start a run now. Returns as soon as restic is spawned — the run itself takes hours. */
+  async runMachineBackup(machineId: string): Promise<string> {
+    const machine = this.#machines.require(machineId);
+    if (!machine.enabled) {
+      // `enabled` is the user's own switch ("I am on mobile data"), so an explicit Back-up-now must
+      // not quietly override it — the remedy is one click away and says what it will do.
+      throw new ControlError(
+        'bad_request',
+        `"${machine.displayName}" is paused — turn it back on to let it continue`,
+      );
+    }
+    return this.#startMachineRun(machine);
+  }
+
+  /**
+   * Stop the run in flight.
+   *
+   * Lossless: restic commits no snapshot but keeps every pack it uploaded and the next run
+   * continues from there. `false` means there was nothing to stop — the correct answer, not a fault.
+   */
+  async cancelMachineBackup(machineId: string): Promise<boolean> {
+    const machine = this.#machines.require(machineId);
+    const active = this.#machineRuns.get(machineId);
+    if (active === undefined) return false;
+    active.run.stop('user');
+    this.#activity.add({
+      level: 'info',
+      // `vaultId` carries a machine id here. Same deliberate reuse the direct targets make of it
+      // (see the `#directEngine` handler): the field is the activity feed's generic "what is this
+      // about" key, and a client filters on it without caring which of the three kinds it names.
+      vaultId: machineId,
+      message: `Machine backup "${machine.displayName}" stopped — everything already uploaded is kept`,
+    });
+    return true;
+  }
+
+  /**
+   * List the machine's restore points, straight from the repository.
+   *
+   * Costs a round trip over the single-core bridge, which is why nothing calls it on a poll. The
+   * answer is cached for `status()` so the card can show "last restore point 3 h ago" without
+   * paying again.
+   */
+  async listRestorePoints(machineId: string, limit?: number): Promise<RestorePointInfo[]> {
+    const machine = this.#machines.require(machineId);
+    this.#assertBackupRunnable();
+    const env = await this.#resticEnv(machine);
+    const host = machine.executor.kind === 'mounted' ? machine.executor.snapshotHost : undefined;
+    const result = await captureRestic({
+      binary: this.#resticBinary(),
+      args: coreRestic.buildSnapshotsArgs({
+        ...(host !== undefined ? { host } : {}),
+        ...(limit !== undefined ? { latest: limit } : {}),
+        // The scope that makes this machine's restore-point list its OWN: without it a repository
+        // holding any other snapshot (a one-off manual `restic backup` test run, anything from
+        // before this tag existed) would be counted as this machine's, exactly as `roundtrip-test`
+        // was live. See `machineTagFor`'s doc.
+        tag: machineTagFor(machineId),
+      }),
+      env,
+    });
+    if (result.code !== 0) {
+      const verdict = coreRestic.classifyResticExit({
+        code: result.code,
+        // restic's own words. They name the repository and the exit reason, never a secret: the
+        // bridge password only ever reaches restic through the environment.
+        exitMessage: firstLine(result.stderr),
+        ...(result.spawnError !== undefined ? { spawnFailed: true } : {}),
+      });
+      if (verdict.failure === 'repo-missing') {
+        // Not an error to report: a machine whose first run has not finished has no repository yet,
+        // and "no restore points" is exactly the truth the panel should show.
+        return [];
+      }
+      throw new ControlError(controlCodeForResticFailure(verdict.failure), verdict.message);
+    }
+    const points = coreRestic.parseRestorePoints(result.stdout).map(mapRestorePoint);
+    this.#machineSnapshots.set(machineId, { at: Date.now(), points });
+    this.#statusDirty();
+    return points;
+  }
+
+  async browseRestorePoint(input: {
+    machineId: string;
+    snapshotId: string;
+    path?: string;
+    limit?: number;
+  }): Promise<ControlResultMap['backup.browse']> {
+    const machine = this.#machines.require(input.machineId);
+    this.#assertBackupRunnable();
+    const env = await this.#resticEnv(machine);
+    // Translate ONCE, here, so everything downstream — the argv, the answer, and the `parent` a
+    // client walks up with — speaks restic's own `/C/...` form and cannot disagree with itself.
+    const path = input.path !== undefined ? resticRestore.snapshotPathFor(input.path, 'path') : undefined;
+    const limit = input.limit ?? resticRestore.SNAPSHOT_LISTING_LIMIT;
+    const result = await captureRestic({
+      binary: this.#resticBinary(),
+      args: resticRestore.buildLsArgs({
+        snapshotId: input.snapshotId,
+        ...(path !== undefined ? { path } : {}),
+      }),
+      env,
+    },
+    // NOT the 10-minute default every other restic command gets. A browse is an interactive click,
+    // and it holds one of the handler's 16 GLOBAL in-flight slots while it runs — sixteen slow
+    // listings would make `status` answer `busy` for every client on the daemon for ten minutes.
+    // A listing that cannot answer inside a minute is one to give up on and retry.
+    { timeoutMs: BROWSE_TIMEOUT_MS });
+    if (result.code !== 0) {
+      const verdict = coreRestic.classifyResticExit({
+        code: result.code,
+        exitMessage: firstLine(result.stderr),
+        ...(result.spawnError !== undefined ? { spawnFailed: true } : {}),
+      });
+      throw new ControlError(controlCodeForResticFailure(verdict.failure), verdict.message);
+    }
+
+    const all = resticRestore.parseSnapshotEntries(result.stdout, limit + 1);
+    // `ls` on a directory also emits every ancestor on the way down to it (`/C`, `/C/Users`, …) —
+    // they are real nodes, not the listing that was asked for. Keep only the direct children of the
+    // requested directory, which is what a browser draws.
+    const root = path ?? '';
+    const entries = all
+      .filter((entry) => isDirectChildOf(entry.path, root))
+      .slice(0, limit)
+      .map((entry) => ({
+        path: entry.path,
+        displayPath: resticRestore.displayPathFor(entry.path),
+        name: entry.name,
+        kind: entry.kind,
+        ...(entry.sizeBytes !== undefined ? { sizeBytes: entry.sizeBytes } : {}),
+        ...(entry.modifiedAt !== undefined ? { modifiedAt: entry.modifiedAt } : {}),
+      }));
+    const here = path ?? '/';
+    const parent = parentSnapshotPath(here);
+    return {
+      machineId: input.machineId,
+      snapshotId: input.snapshotId,
+      path: here,
+      displayPath: resticRestore.displayPathFor(here),
+      ...(parent !== undefined ? { parent } : {}),
+      entries,
+      ...(all.filter((e) => isDirectChildOf(e.path, root)).length > limit ? { truncated: true } : {}),
+    };
+  }
+
+  /**
+   * Start a restore, and refuse the two ways it could destroy something.
+   *
+   * 1. **One restore per machine.** Two concurrent restores into overlapping targets race each
+   *    other file by file, and the loser's partial writes are indistinguishable from the winner's.
+   * 2. **The target must be an empty or non-existent directory**, unless the caller says otherwise
+   *    in as many words. restic reconstructs the whole source tree under the target and its default
+   *    overwrite behaviour is `always`, so a target that already holds files is a silent overwrite
+   *    of them. `allowNonEmpty` exists because an in-place recovery is a real thing a user may want
+   *    — it just may never be the DEFAULT.
+   */
+  async restoreFromBackup(input: {
+    machineId: string;
+    snapshotId: string;
+    target: string;
+    include?: string[];
+    dryRun?: boolean;
+    verify?: boolean;
+    allowNonEmpty?: boolean;
+  }): Promise<ControlResultMap['backup.restore']> {
+    const machine = this.#machines.require(input.machineId);
+    this.#assertBackupRunnable();
+    if (this.#restoreRuns.has(input.machineId)) {
+      throw new ControlError('conflict', 'A restore is already running for this machine.');
+    }
+    // The mirror of `#startMachineRun`'s refusal, and for the same ADR-0011 reason: one bridge, one
+    // core. Without this the exclusion was one-directional — a backup blocked a backup, but a
+    // restore could start on top of a running backup and quietly halve both.
+    if (this.#machineRuns.size > 0 || this.#machineStarting !== undefined) {
+      throw new ControlError(
+        'busy',
+        'a machine backup is running — a backup and a restore share the one bridge, so they take turns',
+      );
+    }
+    const dryRun = input.dryRun === true;
+    // Absoluteness is checked on the RAW string, before `resolve` — `resolve()` silently anchors a
+    // relative path to the daemon's own working directory, which would make `buildRestoreArgs`'
+    // own `isAbsolute` guard unreachable dead code. On homeserver that working directory is the
+    // checked-out source tree, so `target: 'recovered'` (an easy typo for `D:\recovered`, and the
+    // GUI's field is free text) would restore a whole-machine snapshot into the repository.
+    if (!isAbsolute(input.target.trim())) {
+      throw new ControlError(
+        'bad_request',
+        `The restore target must be an absolute path on ${hostname()}, got ` +
+          `${JSON.stringify(input.target)} — a relative one would resolve against whatever ` +
+          `directory the daemon happened to start in.`,
+      );
+    }
+    const target = resolve(input.target.trim());
+    if (!dryRun) await this.#assertRestoreTargetUsable(target, input.allowNonEmpty === true);
+
+    const env = await this.#resticEnv(machine);
+    const restoreId = randomUUID();
+    const startedAt = new Date().toISOString();
+    const restorer = new resticRestore.ResticRestorer({ binary: this.#resticBinary() });
+    const run = restorer.restore({
+      machineId: input.machineId,
+      restoreId,
+      env,
+      args: {
+        snapshotId: input.snapshotId,
+        target,
+        ...(input.include !== undefined && input.include.length > 0 ? { include: input.include } : {}),
+        ...(dryRun ? { dryRun: true } : {}),
+        ...(input.verify === true ? { verify: true } : {}),
+      },
+      onProgress: (progress) => this.#onRestoreProgress(progress, dryRun),
+    });
+    this.#restoreRuns.set(input.machineId, run);
+    this.#log.info('restore started', {
+      machineId: input.machineId,
+      restoreId,
+      snapshotId: input.snapshotId,
+      dryRun,
+      // The target is a local path, never a secret, and it is the single most useful thing to have
+      // in the log when a user asks "where did my files go".
+      target,
+    });
+    this.#statusDirty();
+
+    void run.done.then((outcome) => {
+      this.#restoreRuns.delete(input.machineId);
+      this.#restoreProgress.delete(input.machineId);
+      const record: RestoreRunInfo = {
+        restoreId,
+        snapshotId: input.snapshotId,
+        target,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        ok: outcome.ok,
+        incomplete: outcome.incomplete,
+        dryRun,
+        errors: outcome.errors,
+        message: outcome.message,
+        ...(outcome.restoredFiles !== undefined ? { restoredFiles: outcome.restoredFiles } : {}),
+        ...(outcome.restoredBytes !== undefined ? { restoredBytes: outcome.restoredBytes } : {}),
+        ...(outcome.skippedFiles !== undefined ? { skippedFiles: outcome.skippedFiles } : {}),
+        ...(outcome.totalBytes !== undefined ? { totalBytes: outcome.totalBytes } : {}),
+        ...(outcome.failed !== undefined ? { failed: outcome.failed } : {}),
+      };
+      this.#lastRestore.set(input.machineId, record);
+      this.#log.info('restore finished', {
+        machineId: input.machineId,
+        restoreId,
+        ok: outcome.ok,
+        errors: outcome.errors,
+        restoredBytes: outcome.restoredBytes ?? 0,
+      });
+      // A restore's errors are the one thing a user cannot diagnose from anywhere else, so unlike
+      // a sync's they are written to the daemon log rather than only carried in a response.
+      if (!outcome.ok) {
+        for (const line of outcome.logTail.slice(-20)) this.#log.warn('restore output', { line });
+      }
+      // The terminal frame, for exactly the reason `#settleProgress` exists on the backup side: the
+      // last `restoring` frame would otherwise be the newest word a client ever hears.
+      this.#emit({
+        type: 'backup.restore.progress',
+        progress: {
+          machineId: input.machineId,
+          restoreId,
+          phase: outcome.stopped === true ? 'stopped' : outcome.ok ? 'done' : 'error',
+          filesDone: outcome.restoredFiles ?? 0,
+          bytesDone: outcome.restoredBytes ?? 0,
+          errors: outcome.errors,
+          ...(outcome.totalBytes !== undefined ? { totalBytes: outcome.totalBytes } : {}),
+          ...(outcome.failed !== undefined ? { failed: outcome.failed } : {}),
+          ...(dryRun ? { dryRun: true } : {}),
+        },
+      });
+      this.#statusDirty();
+    });
+
+    return { restoreId, dryRun, target };
+  }
+
+  async cancelRestore(machineId: string): Promise<boolean> {
+    const run = this.#restoreRuns.get(machineId);
+    if (run === undefined) return false;
+    run.stop();
+    return true;
+  }
+
+  #onRestoreProgress(progress: resticRestore.RestoreProgress, dryRun: boolean): void {
+    const info: RestoreProgressInfo = {
+      machineId: progress.machineId,
+      restoreId: progress.restoreId,
+      phase: progress.phase,
+      filesDone: progress.filesDone,
+      bytesDone: progress.bytesDone,
+      errors: progress.errors,
+      ...(progress.totalFiles !== undefined ? { totalFiles: progress.totalFiles } : {}),
+      ...(progress.totalBytes !== undefined ? { totalBytes: progress.totalBytes } : {}),
+      ...(progress.percentDone !== undefined ? { percentDone: progress.percentDone } : {}),
+      ...(progress.filesSkipped !== undefined ? { filesSkipped: progress.filesSkipped } : {}),
+      ...(progress.failed !== undefined ? { failed: progress.failed } : {}),
+      ...(dryRun ? { dryRun: true } : {}),
+    };
+    this.#restoreProgress.set(progress.machineId, info);
+    this.#emit({ type: 'backup.restore.progress', progress: info });
+  }
+
+  /**
+   * Refuse a restore target that would overwrite something.
+   *
+   * A missing directory is fine (restic creates it). An existing EMPTY one is fine. An existing
+   * non-empty one is refused unless the caller opted in, and a path that is a file is always
+   * refused — restic would fail on it anyway, later and less clearly.
+   */
+  async #assertRestoreTargetUsable(target: string, allowNonEmpty: boolean): Promise<void> {
+    // Never a directory this daemon is itself using. Same rule `VaultManager.addFolder` enforces
+    // for sync roots and `buildBackupArgs` for `--backup-dir`, extended to the one write path that
+    // did not have it: a whole-machine snapshot poured into the config root fills the volume that
+    // `global.json`'s atomic writes need, and poured into a live bisync root it lands between
+    // resyncs in a tree the engine believes it knows.
+    const forbidden = this.#daemonOwnedPaths();
+    for (const owned of forbidden) {
+      if (pathsOverlap(target, owned)) {
+        throw new ControlError(
+          'bad_request',
+          `The restore target ${target} is inside a folder this daemon is using itself ` +
+            `(${owned}). Restore somewhere else and move the files afterwards.`,
+        );
+      }
+    }
+
+    // `lstat`, not `stat`: a symlink AT the target is refused outright rather than followed. It
+    // also shrinks the check-then-write race below to something a local process cannot win by
+    // swapping the path for a link to somewhere else.
+    let info: Stats;
+    try {
+      info = await lstat(target);
+    } catch {
+      return; // does not exist yet — restic will create it
+    }
+    if (info.isSymbolicLink()) {
+      throw new ControlError(
+        'bad_request',
+        `The restore target ${target} is a symbolic link. Give the real directory — a link can be ` +
+          `re-pointed between this check and the write.`,
+      );
+    }
+    if (!info.isDirectory()) {
+      throw new ControlError('bad_request', `The restore target ${target} is not a directory.`);
+    }
+    if (allowNonEmpty) return;
+    const entries = await readdir(target);
+    if (entries.length > 0) {
+      throw new ControlError(
+        'conflict',
+        `The restore target ${target} is not empty. A restore rebuilds the whole source tree ` +
+          `underneath it and overwrites files of the same name, so pick an empty folder — or say ` +
+          `explicitly that restoring over this one is what you want.`,
+      );
+    }
+  }
+
+  /**
+   * Directories a restore may never be pointed at: this daemon's own state, and every local path
+   * it is actively syncing.
+   */
+  #daemonOwnedPaths(): string[] {
+    const out = [this.#paths.root];
+    for (const vault of this.#vaults.list()) {
+      for (const pair of vault.folders) out.push(pair.localPath);
+    }
+    for (const pair of this.#directTargets.listAllFolders()) out.push(pair.localPath);
+    return out;
+  }
+
+  // ── the machine-backup executor ────────────────────────────────────────────
+
+  /**
+   * The unattended half: every minute, ask whether a machine is due and start at most one.
+   *
+   * Deliberately not `Scheduler`, which schedules folder pairs against vault intervals, bisync
+   * baselines and staged byte budgets — none of which a machine backup has. What it needs instead
+   * is one rule the sync scheduler must never have: **never give up**. A folder that stops syncing
+   * is visible in the folder; a machine that stops backing itself up is visible nowhere until the
+   * day it is needed.
+   */
+  #startMachineScheduler(): void {
+    if (this.#machineTimer !== undefined) return;
+    this.#machineTimer = setInterval(() => {
+      void this.#machineTick();
+    }, MACHINE_TICK_MS);
+    this.#machineTimer.unref?.();
+  }
+
+  #stopMachineScheduler(): void {
+    if (this.#machineTimer === undefined) return;
+    clearInterval(this.#machineTimer);
+    this.#machineTimer = undefined;
+  }
+
+  async #machineTick(): Promise<void> {
+    if (this.#shutdownRequested || !this.#ready) return;
+    // One restic at a time, across every machine: two runs would compete for the one bridge
+    // (ADR-0011) and, worse, brake against the same account figure without seeing each other's
+    // spending — the double-spend `UploadLedger`'s reservations exist to prevent, one layer up.
+    if (this.#machineRuns.size > 0) return;
+
+    const now = Date.now();
+    for (const machine of this.#machines.list()) {
+      const state = this.#machineState.get(machine.id);
+      const due = nextMachineRunAt({ machine, state, running: false, now });
+      if (due === undefined || due > now) continue;
+      try {
+        await this.#startMachineRun(machine);
+      } catch (err) {
+        // A refusal is not a fault and has already recorded a hold; the log line is for an operator
+        // reading the journal, not for the user, who reads the card.
+        this.#log.info('a scheduled machine backup did not start', {
+          machineId: machine.id,
+          reason: describe(err),
+        });
+      }
+      // One per tick either way: a run was started, or a refusal has just set a pause worth
+      // respecting before the next machine is considered.
+      return;
+    }
+  }
+
+  /**
+   * Everything that must be true before restic is spawned, then spawn it.
+   *
+   * The order is the point. Each gate below is something that, left to be discovered by restic,
+   * either costs a full tree walk to learn or produces a snapshot that is quietly wrong — and the
+   * quota gate is last of them because it is the only one that spends a subprocess to answer.
+   */
+  async #startMachineRun(machine: MachineBackup): Promise<string> {
+    if (this.#shutdownRequested) {
+      throw new ControlError('busy', 'the daemon is shutting down');
+    }
+    if (this.#machineRuns.has(machine.id) || this.#machineStarting === machine.id) {
+      throw new ControlError('busy', `"${machine.displayName}" is already backing up`);
+    }
+    if (this.#machineRuns.size > 0 || this.#machineStarting !== undefined) {
+      throw new ControlError(
+        'busy',
+        'another machine backup is running — they share one bridge and one daily allowance',
+      );
+    }
+    // A RESTORE counts too. It is exactly as bridge-bound as a backup (ADR-0011: one saturating
+    // core), so letting the two run together makes both slower and pushes the bridge towards the
+    // `saturated` probe path during the one window where a human is watching a recovery.
+    if (this.#restoreRuns.size > 0) {
+      throw new ControlError(
+        'busy',
+        'a restore is running — a backup and a restore share the one bridge, so they take turns',
+      );
+    }
+    // Claimed before the first `await`, released in the `finally` below.
+    this.#machineStarting = machine.id;
+    try {
+      return await this.#spawnMachineRun(machine);
+    } finally {
+      this.#machineStarting = undefined;
+    }
+  }
+
+  /** The pre-flight and the spawn itself. Only ever called with the start claim held. */
+  async #spawnMachineRun(machine: MachineBackup): Promise<string> {
+    this.#assertBackupRunnable();
+
+    // A path, never a value: `RESTIC_PASSWORD` would put the passphrase in this process's
+    // environment for every child to inherit. Checked here because restic reports a missing file as
+    // exit 12, whose message is "wrong passphrase" and sends the user looking for the wrong thing.
+    const passwordFile = resticPasswordFile(this.#paths.root);
+    const problem = await passwordFileProblem(passwordFile);
+    if (problem !== undefined) {
+      throw this.#refuseMachine(
+        machine,
+        { kind: 'error', since: new Date().toISOString(), message: problem },
+        'bad_request',
+      );
+    }
+
+    const executor = machine.executor;
+    const sourcePaths = executor.kind === 'mounted' ? [executor.mountPath] : machine.sourcePaths;
+    if (executor.kind === 'mounted' && !(await mountLooksMounted(executor.mountPath))) {
+      throw this.#refuseMachine(
+        machine,
+        {
+          kind: 'error',
+          since: new Date().toISOString(),
+          message:
+            `${executor.mountPath} is empty, so ${machine.displayName} does not look mounted. ` +
+            `Backing it up now would commit a restore point saying the machine holds no files.`,
+        },
+        'bad_request',
+      );
+    }
+
+    // THE BRAKE. Read live rather than from the cached snapshot: `status()`'s copy may be five
+    // minutes old, and five minutes is several gigabytes at full bridge speed.
+    await this.#session.refreshAccount();
+    const quota = this.#uploadStatus();
+    const decision = decideQuotaBrake({
+      quota,
+      machine,
+      // The budget is per quota WINDOW, not per run: a night already braked at it must not get the
+      // whole thing again five minutes later, which is what a restart-dropped pause or a manual
+      // "Back up now" used to do. Through `currentWindowSpend`, never `#machineState` alone — on a
+      // daemon that has just started that map is empty, and a restart is exactly what a braked seed
+      // lives through.
+      spentThisWindowBytes: windowSpentBytes(
+        currentWindowSpend(this.#machineState.get(machine.id), machine),
+        { resetAt: quota.nextResetAt, now: Date.now() },
+      ),
+    });
+    if (decision.kind === 'refuse') {
+      throw this.#refuseMachine(machine, decision.hold, 'busy');
+    }
+    const brake = decision.brake;
+
+    const env = await this.#resticEnv(machine);
+    const seeding = machine.firstSnapshotAt === undefined;
+    if (seeding) await this.#ensureRepository(machine, env);
+
+    // Decided BEFORE spawning, and it has to be: verified live, `--use-fs-snapshot` without
+    // elevation is fatal rather than a warning — no snapshot, no fallback. Without it restic simply
+    // skips every file Windows holds open, which is a real backup of everything readable and NOT a
+    // restorable Windows, so the run is tagged `no-vss` (derived by `buildBackupArgs`, never by us).
+    const useFsSnapshot = machine.os === 'windows' && (await windowsRunsElevated(this.#env));
+
+    const cacheDir = defaultResticCacheDir(this.#env);
+    const runId = randomUUID();
+    const startedAt = new Date().toISOString();
+    const run = this.#restic.backup({
+      machineId: machine.id,
+      runId,
+      env,
+      args: {
+        sourcePaths,
+        os: machine.os,
+        excludes: machine.excludes,
+        // Backing up restic's cache of this very repository would be circular, and it grows every
+        // run. Omitted rather than guessed when the environment gives no home to anchor it to.
+        ...(cacheDir !== undefined ? { resticCacheDir: cacheDir } : {}),
+        // `machineTagFor` is UNCONDITIONAL — every run this machine ever makes must carry it, so
+        // `listRestorePoints`'s `--tag` filter is complete from the very first run rather than
+        // needing a migration. `SEED_TAG` stays seed-only and purely informational: retention must
+        // never be scoped by it, or a policy that ignored the seed snapshot would keep it forever.
+        tags: [machineTagFor(machine.id), ...(seeding ? [SEED_TAG] : [])],
+        ...(useFsSnapshot ? { useFsSnapshot: true } : {}),
+        ...(executor.kind === 'mounted' ? { host: executor.snapshotHost } : {}),
+      },
+      onProgress: (progress) => {
+        this.#onMachineProgress(progress);
+      },
+    });
+
+    const poll = setInterval(() => {
+      void this.#pollQuotaBrake(machine.id);
+    }, QUOTA_POLL_MS);
+    poll.unref?.();
+    // Seeded with the figure the start gate just read, so the FIRST poll already has to see a newer
+    // one. Left undefined it would accept the start gate's reading as if it were its own and hand a
+    // run whose `info` is already failing one free minute.
+    const startObservedAt = this.#session.account()?.observedAt;
+    const active: ActiveMachineRun = {
+      runId,
+      startedAt,
+      run,
+      brake,
+      env,
+      poll,
+      unreadableTicks: 0,
+      windowResetAt: quota.nextResetAt,
+      ...(startObservedAt !== undefined ? { lastObservedAt: startObservedAt } : {}),
+    };
+    this.#machineRuns.set(machine.id, active);
+    this.#setMachineHold(machine.id, undefined);
+
+    this.#log.info('machine backup started', {
+      machineId: machine.id,
+      runId,
+      useFsSnapshot,
+      spendableBytes: brake.spendableBytes,
+    });
+    this.#activity.add({
+      level: 'info',
+      // `vaultId` carries the machine id — see the note in `cancelMachineBackup`.
+      vaultId: machine.id,
+      message:
+        `Backing up "${machine.displayName}" — up to ${gib(brake.spendableBytes)} of today's ` +
+        `upload allowance${useFsSnapshot ? '' : ', without a VSS snapshot (files in use are skipped)'}`,
+    });
+    this.#statusDirty();
+
+    void run.done.then(
+      (outcome) => this.#settleMachineRun(machine.id, active, outcome),
+      (err: unknown) => {
+        // `ResticBackupRun.done` never rejects; if it somehow does, the run must still be released
+        // or the machine is stuck as "already backing up" for the daemon's lifetime.
+        this.#log.error('a machine backup ended unexpectedly', { error: describe(err) });
+        clearInterval(active.poll);
+        this.#machineRuns.delete(machine.id);
+        // …and a client must be told, on the same path that would normally tell it. Without this
+        // the last `uploading` frame stands as the newest word on this machine and its card claims
+        // a run that no longer exists — the one thing this feature may never do.
+        this.#settleProgress(machine.id, active.runId, 'error');
+        this.#statusDirty();
+      },
+    );
+    return runId;
+  }
+
+  /**
+   * One tick of the brake: re-read the account's own allowance and stop if this run has spent what
+   * it was allowed.
+   *
+   * Stopping is the entire mechanism — there is no rate limit. Laurenz's decision: run at full
+   * speed, stop at the budget, continue when the window reopens (`features/Machine-Restore-Points`
+   * §0). What it protects against is `DailyUploadQuotaExceeded`, a non-retryable 403 that would
+   * take the vault syncs down with it for the rest of the window.
+   *
+   * A tick that cannot read the figure is excused — one failed `scramble-cli info` is a hiccup —
+   * but only a few times: past that the run is uploading with nothing able to stop it, which is the
+   * one state a brake exists to prevent. See `decideBrakeTick`.
+   */
+  async #pollQuotaBrake(machineId: string): Promise<void> {
+    const active = this.#machineRuns.get(machineId);
+    if (active === undefined || active.brakeCause !== undefined) return;
+    const machine = this.#machines.get(machineId);
+    if (machine === undefined) return;
+    try {
+      await this.#brakeTick(machineId, active, machine);
+    } catch (err) {
+      // A tick that THREW read no figure, so it is an unreadable tick and must be counted as one.
+      // Left uncounted it is the same unbounded blind run `MAX_UNREADABLE_QUOTA_TICKS` exists to
+      // prevent, reached through a different door: `setInterval` keeps firing, so a *persistent*
+      // throw in here would poll forever, stop nothing, and never once increment the counter that
+      // would have stopped it. The ceiling and the outcome are deliberately identical to
+      // `decideBrakeTick`'s — the two cases differ only in how the reading failed.
+      if (this.#machineRuns.get(machineId) !== active || active.brakeCause !== undefined) return;
+      const ticks = active.unreadableTicks + 1;
+      active.unreadableTicks = ticks;
+      this.#log.warn('a machine backup quota-brake poll failed', {
+        machineId,
+        error: describe(err),
+        unreadableTicks: ticks,
+      });
+      if (ticks < MAX_UNREADABLE_QUOTA_TICKS) return;
+      active.brakeCause = 'quota-unreadable';
+      active.run.stop('quota-brake');
+    }
+  }
+
+  /** One brake tick, as it would run if nothing went wrong. See {@link Daemon.#pollQuotaBrake}. */
+  async #brakeTick(
+    machineId: string,
+    active: ActiveMachineRun,
+    machine: MachineBackup,
+  ): Promise<void> {
+    try {
+      await this.#session.refreshAccount();
+    } catch {
+      // `refreshAccount` does not throw; a read that failed simply leaves `observedAt` where it was,
+      // and this tick counts as unreadable below.
+    }
+    // Re-read: `refreshAccount` awaited, and the run may have settled in the meantime.
+    if (this.#machineRuns.get(machineId) !== active || active.brakeCause !== undefined) return;
+    const quota = this.#uploadStatus();
+    const observedAt = this.#session.account()?.observedAt;
+    const verdict = decideBrakeTick({
+      quota,
+      brake: active.brake,
+      unreadableTicks: active.unreadableTicks,
+      ...(observedAt !== undefined ? { observedAt } : {}),
+      ...(active.lastObservedAt !== undefined ? { lastObservedAt: active.lastObservedAt } : {}),
+    });
+
+    if (verdict.kind === 'continue') {
+      active.unreadableTicks = verdict.unreadableTicks;
+      if (verdict.observedAt !== undefined) {
+        active.lastObservedAt = verdict.observedAt;
+        // The high-water mark of this run's spending, for the window counter the settle path keeps.
+        const remaining = accountRemainingBytes(quota);
+        active.lowestRemainingBytes = Math.min(active.lowestRemainingBytes ?? remaining, remaining);
+      } else {
+        this.#log.debug('the account upload figure did not refresh this tick', {
+          machineId,
+          unreadableTicks: verdict.unreadableTicks,
+        });
+      }
+      return;
+    }
+
+    if (verdict.cause === 'quota-unreadable') {
+      active.brakeCause = 'quota-unreadable';
+      this.#log.warn('machine backup stopped: the upload allowance has been unreadable too long', {
+        machineId,
+        unreadableTicks: verdict.unreadableTicks,
+      });
+    } else {
+      active.brakeCause = stopCauseFor(quota, machine);
+      this.#log.info('machine backup hit the upload-allowance brake', {
+        machineId,
+        cause: active.brakeCause,
+        remainingBytes: accountRemainingBytes(quota),
+      });
+    }
+    active.run.stop('quota-brake');
+  }
+
+  /** Record the outcome of a finished run, and decide when the next one may start. */
+  async #settleMachineRun(
+    machineId: string,
+    active: ActiveMachineRun,
+    outcome: coreRestic.ResticBackupOutcome,
+  ): Promise<void> {
+    clearInterval(active.poll);
+    if (this.#machineRuns.get(machineId) === active) this.#machineRuns.delete(machineId);
+    // Read, not yet dropped (`#settleProgress` does that): it is the only record of how far a
+    // STOPPED run got. restic prints its summary at the end of a completed run and nowhere else, so
+    // an interrupted one — which is every night of a quota-braked seed — reports no processed bytes.
+    const lastFrame = this.#machineProgress.get(machineId);
+
+    const finishedAt = new Date().toISOString();
+    const committed = outcome.ok && outcome.snapshotId !== undefined;
+    const phase: MachineBackupPhase =
+      outcome.stopped !== undefined ? 'stopped' : outcome.ok ? 'done' : 'error';
+    // The summary when there is one, the last live frame when there is not. Both are restic's own
+    // count of source bytes walked, and everything walked before a stop IS in the repository (the
+    // packs and index survive the interrupt) — so this is what tells the seed how far it has got.
+    // Never invented: absent when restic reported neither.
+    const processedBytes = outcome.processedBytes ?? lastFrame?.bytesDone;
+    const processedFiles = outcome.processedFiles ?? lastFrame?.filesDone;
+    // A run interrupted before its summary has no `outcome.unreadable`, but the live frames leading
+    // up to the stop already accumulated one — same fallback shape as processedBytes/processedFiles.
+    const unreadable = outcome.unreadable ?? lastFrame?.unreadable;
+    const record: MachineBackupRun = {
+      id: active.runId,
+      machineId,
+      startedAt: active.startedAt,
+      finishedAt,
+      phase,
+      ok: outcome.ok,
+      errors: outcome.errors,
+      // `--skip-if-unchanged` exits 0 without committing anything when nothing has changed since
+      // the last restore point. Reporting that as "restore point created" would put a date on the
+      // card that no snapshot backs.
+      message:
+        outcome.ok && !committed
+          ? 'Nothing had changed since the last restore point.'
+          : outcome.message,
+      ...(outcome.stopped !== undefined ? { stopped: outcome.stopped } : {}),
+      ...(committed && outcome.snapshotId !== undefined ? { snapshotId: outcome.snapshotId } : {}),
+      ...(outcome.uploadedBytes !== undefined ? { uploadedBytes: outcome.uploadedBytes } : {}),
+      ...(processedBytes !== undefined ? { processedBytes } : {}),
+      ...(processedFiles !== undefined ? { processedFiles } : {}),
+      ...(outcome.incomplete ? { incomplete: true } : {}),
+      ...(unreadable !== undefined ? { unreadable } : {}),
+    };
+
+    this.#settleProgress(machineId, active.runId, phase, {
+      ...(processedFiles !== undefined ? { filesDone: processedFiles } : {}),
+      ...(processedBytes !== undefined ? { bytesDone: processedBytes } : {}),
+      errors: outcome.errors,
+      ...(unreadable !== undefined ? { unreadable } : {}),
+    });
+    const state = this.#machineStateFor(machineId);
+    // Charged BEFORE anything is written or decided: `dailyBudgetBytes` is a per-window budget, so
+    // the next run — five minutes later after a restart, or immediately on a manual "Back up now" —
+    // must start with this already deducted. It rides along on `recordRun`'s write so the counter
+    // reaches disk in the same fsync as the run that produced it, and neither can land without the
+    // other.
+    const windowSpend = this.#chargeMachineWindow(machineId, state, active, outcome);
+    try {
+      await this.#machines.recordRun(
+        machineId,
+        record,
+        ...(windowSpend !== undefined ? ([windowSpend] as const) : ([] as const)),
+      );
+    } catch (err) {
+      // Not fatal, and the in-memory counter above stands either way — a config dir that cannot be
+      // written must not also hand this machine its budget again on the next run.
+      this.#log.warn('could not persist a machine-backup run', { error: describe(err) });
+    }
+
+    // Fold restic's bytes into the ledger. It is NOT the brake — the account's own figure is, and
+    // it already counts these — but it is the only way this device's own share of the day's
+    // allowance includes them, which is what the vault-sync planner sizes itself against while the
+    // server figure is stale, and what the GUI attributes to this machine. Only ever available
+    // from a completed run's summary; a stopped one contributes nothing here and the account figure
+    // covers the difference.
+    if (outcome.uploadedBytes !== undefined && outcome.uploadedBytes > 0) {
+      this.#uploads.record(outcome.uploadedBytes);
+      void this.#uploads
+        .flush()
+        .catch((err: unknown) =>
+          this.#log.warn('could not persist the upload ledger', { error: describe(err) }),
+        );
+    }
+
+    const brakeCause = active.brakeCause;
+    if (outcome.stopped === 'quota-brake' && brakeCause === 'quota-unreadable') {
+      // NOT `waiting-for-quota`: nothing is known to have run out. The figure went dark, so the run
+      // was stopped rather than left uploading unbraked, and it resumes on the ordinary
+      // `RESUME_AFTER_STOP_MS` retry the moment `scramble-cli info` answers again. No pause of its
+      // own — the start gate refuses by itself while the figure is still unreadable.
+      state.failures = 0;
+      delete state.pausedUntil;
+      state.hold = {
+        kind: 'quota-unreadable',
+        message:
+          "Scramble's own daily upload figure stopped answering, so this backup was stopped rather " +
+          'than left uploading with nothing to brake it. Everything already uploaded is kept, and it ' +
+          'continues by itself once the figure is back.',
+      };
+    } else if (outcome.stopped === 'quota-brake') {
+      const until = this.#uploads.nextResetAt();
+      state.failures = 0;
+      state.pausedUntil = until;
+      state.hold = {
+        kind: 'waiting-for-quota',
+        until,
+        cause: brakeCause === 'reserve-reached' ? 'reserve-reached' : 'budget-spent',
+      };
+    } else if (outcome.stopped === 'user') {
+      state.failures = 0;
+      // Stop is not the pause switch, so the nightly schedule continues — but starting again two
+      // minutes after someone pressed Stop reads as ignoring them.
+      state.pausedUntil = Date.now() + USER_STOP_COOLDOWN_MS;
+      delete state.hold;
+    } else if (outcome.stopped !== undefined) {
+      state.failures = 0;
+      delete state.pausedUntil;
+      delete state.hold;
+    } else if (outcome.ok) {
+      state.failures = 0;
+      delete state.pausedUntil;
+      delete state.hold;
+    } else {
+      state.failures += 1;
+      delete state.pausedUntil;
+      state.hold = { kind: 'error', since: finishedAt, message: outcome.message };
+    }
+
+    this.#activity.add({
+      // A stop is not a failure: the quota brake, the pause switch and the user's own Stop all end
+      // a run early on purpose, and painting them red teaches the user to ignore the colour.
+      level: outcome.ok || outcome.stopped !== undefined ? 'info' : 'error',
+      vaultId: machineId,
+      message: `Machine backup "${this.#machines.get(machineId)?.displayName ?? machineId}": ${record.message}`,
+    });
+    this.#log.info('machine backup finished', {
+      machineId,
+      runId: active.runId,
+      ok: outcome.ok,
+      ...(outcome.stopped !== undefined ? { stopped: outcome.stopped } : {}),
+      exitCode: outcome.exitCode,
+      ...(outcome.uploadedBytes !== undefined ? { uploadedBytes: outcome.uploadedBytes } : {}),
+    });
+    this.#statusDirty();
+
+    // Neither follow-up is worth spawning into a daemon that is on its way out: the bridge they
+    // would talk to is already stopping, and both are safe to skip — a stale lock ages out on its
+    // own, and retention is due again after the next run.
+    if (this.#shutdownRequested) return;
+    // A hard kill (which is the only kind Windows has for a child) leaves the repository lock
+    // behind, and every later run then exits 11 until it ages out. Clearing the stale one is the
+    // documented remedy; `--remove-all` is deliberately NOT used, because a lock younger than
+    // restic's staleness window may belong to a live writer.
+    if (outcome.failure === 'repo-locked') {
+      await this.#runResticCommand(machineId, active.env, coreRestic.buildUnlockArgs(), 'unlock');
+    }
+    // Retention is a SEPARATE job, never inline in the backup argv: a run of failed nights must
+    // never be able to prune the last good snapshot. Only after one that actually committed.
+    if (committed) await this.#runRetention(machineId, active.env);
+  }
+
+  /** Stop every run in flight and wait for restic to release its repository lock. */
+  async #stopMachineRuns(reason: 'shutdown' | 'user'): Promise<void> {
+    const runs = [...this.#machineRuns.values()];
+    if (runs.length === 0) return;
+    for (const active of runs) active.run.stop(reason);
+    // Bounded, and bounded SHORT: restic answers an interrupt by finishing the pack in flight and
+    // removing its repository lock, but the process wrapper's own shutdown timeout ends in
+    // `process.exit()` — and exiting while restic is still alive orphans a child that uploads at
+    // full speed with nothing left to brake it. A lock left behind costs one delayed run;
+    // `killChildrenNow()` is the backstop for the rest.
+    await Promise.all(
+      runs.map((active) => withTimeout(active.run.done, MACHINE_STOP_WAIT_MS).catch(() => undefined)),
+    );
+  }
+
+  /**
+   * A live frame from restic.
+   *
+   * Its own event, not `sync.progress`: restic's `scanning` phase has no `SyncPhase` to fold into,
+   * and a machine id in `SyncProgress.vaultId` would file a whole-machine capture into the
+   * renderer's per-folder progress map. Unthrottled because `RESTIC_PROGRESS_FPS` already fixes the
+   * rate at one frame per second — a quarter of what a busy rclone emits.
+   */
+  #onMachineProgress(progress: MachineBackupProgress): void {
+    const info = mapMachineProgress(progress);
+    this.#machineProgress.set(progress.machineId, info);
+    if (progress.totalBytes !== undefined && progress.totalBytes > 0) {
+      // The LARGEST seen, not the newest. restic discovers the tree while it walks it, so
+      // `total_bytes` climbs from near zero over the first minutes of every run — taking the newest
+      // made the machine's estimated size collapse each night, and with it the seed percentage
+      // (215 GB captured "of" 12 GB scanned so far). Erring high understates progress, which is the
+      // only direction this feature may err in.
+      const seen = this.#machineScanTotals.get(progress.machineId) ?? 0;
+      if (progress.totalBytes > seen) this.#machineScanTotals.set(progress.machineId, progress.totalBytes);
+    }
+    this.#emit({ type: 'backup.progress', progress: info });
+  }
+
+  /**
+   * The frame that says a run has stopped — and the only place a cached one is dropped while the
+   * machine still exists. (`#forgetMachine` drops one too, but only for a machine being removed:
+   * its card is gone from `status` in the same breath, so there is nobody left to tell.)
+   *
+   * A client's live-progress map is keyed by machine and fed by nothing but these events, so
+   * without a terminal frame the last `uploading` one stands as the newest word on this machine and
+   * its card reads "backing up" for ever. Sent rather than left to be inferred from the next
+   * `status`, for the same reason `ProgressThrottle` lets a terminal sync frame bypass the throttle
+   * entirely: the frame that says "it stopped" is the one frame that may never be dropped or
+   * delayed. Emitting it and clearing `#machineProgress` in one call is what keeps a reconnecting
+   * client and a connected one from disagreeing about whether a run is still going.
+   *
+   * It carries counts and nothing else. No ETA, no current file, no percentage: nothing about a
+   * settled run is still in motion. Everything durable — the outcome, the hold, whether anything
+   * can be restored — travels in `status`, which is the only source that survives a reconnect.
+   */
+  #settleProgress(
+    machineId: string,
+    runId: string,
+    phase: MachineBackupPhase,
+    final: { filesDone?: number; bytesDone?: number; errors?: number; unreadable?: string[] } = {},
+  ): void {
+    const lastFrame = this.#machineProgress.get(machineId);
+    this.#machineProgress.delete(machineId);
+    const unreadable = final.unreadable ?? lastFrame?.unreadable;
+    this.#emit({
+      type: 'backup.progress',
+      progress: {
+        machineId,
+        runId,
+        phase,
+        filesDone: final.filesDone ?? lastFrame?.filesDone ?? 0,
+        bytesDone: final.bytesDone ?? lastFrame?.bytesDone ?? 0,
+        errors: final.errors ?? lastFrame?.errors ?? 0,
+        ...(lastFrame?.totalFiles !== undefined ? { totalFiles: lastFrame.totalFiles } : {}),
+        ...(lastFrame?.totalBytes !== undefined ? { totalBytes: lastFrame.totalBytes } : {}),
+        ...(unreadable !== undefined ? { unreadable } : {}),
+      },
+    });
+  }
+
+  /**
+   * Create the repository if it is not there yet — checked, never assumed.
+   *
+   * `restic init` against the wrong path produces an *empty* repository that then reports "no
+   * restore point" for a machine that may have a fortnight of them, so the absence is proven first
+   * with the cheapest call restic has. A wrong passphrase must NOT init: that would create a second
+   * repository beside the real one and silently start seeding into it.
+   */
+  async #ensureRepository(machine: MachineBackup, env: Record<string, string>): Promise<void> {
+    const probe = await captureRestic({
+      binary: this.#resticBinary(),
+      args: coreRestic.buildCatConfigArgs(),
+      env,
+    });
+    if (probe.code === 0) return;
+    if (probe.code !== coreRestic.RESTIC_EXIT.repoMissing) {
+      const verdict = coreRestic.classifyResticExit({
+        code: probe.code,
+        exitMessage: firstLine(probe.stderr),
+        ...(probe.spawnError !== undefined ? { spawnFailed: true } : {}),
+      });
+      throw this.#refuseMachine(
+        machine,
+        { kind: 'error', since: new Date().toISOString(), message: verdict.message },
+        controlCodeForResticFailure(verdict.failure),
+      );
+    }
+
+    this.#log.info('creating a restic repository', { machineId: machine.id, repoPath: machine.repoPath });
+    const init = await captureRestic({
+      binary: this.#resticBinary(),
+      args: coreRestic.buildInitArgs(),
+      env,
+    });
+    if (init.code !== 0) {
+      const verdict = coreRestic.classifyResticExit({
+        code: init.code,
+        exitMessage: firstLine(init.stderr),
+        ...(init.spawnError !== undefined ? { spawnFailed: true } : {}),
+      });
+      throw this.#refuseMachine(
+        machine,
+        { kind: 'error', since: new Date().toISOString(), message: verdict.message },
+        controlCodeForResticFailure(verdict.failure),
+      );
+    }
+    this.#activity.add({
+      level: 'info',
+      vaultId: machine.id,
+      message:
+        `Created the backup repository for "${machine.displayName}" at ${machine.repoPath}. It is ` +
+        `encrypted by restic with the passphrase in ${RESTIC_PASSWORD_FILE} — without that file, ` +
+        `nothing in it can ever be read again.`,
+    });
+  }
+
+  /**
+   * Apply the retention policy: `restic forget --keep-daily 3 --keep-weekly 2`.
+   *
+   * Never `--prune`. `forget` only unlinks snapshots; `prune` rewrites pack files, which costs
+   * upload against the very allowance the run just paced itself against.
+   */
+  async #runRetention(machineId: string, env: Record<string, string>): Promise<void> {
+    const machine = this.#machines.get(machineId);
+    if (machine === undefined) return;
+    const host = machine.executor.kind === 'mounted' ? machine.executor.snapshotHost : undefined;
+    const args = coreRestic.buildForgetArgs({
+      retention: machine.retention,
+      ...(host !== undefined ? { host } : {}),
+    });
+    await this.#runResticCommand(machineId, env, args, 'retention');
+  }
+
+  /** Run one short restic command, log what happened, and never let it fail the run that owns it. */
+  async #runResticCommand(
+    machineId: string,
+    env: Record<string, string>,
+    args: string[],
+    what: string,
+  ): Promise<void> {
+    try {
+      const result = await captureRestic({ binary: this.#resticBinary(), args, env });
+      if (result.code === 0) {
+        this.#log.info(`machine backup ${what} finished`, { machineId });
+        return;
+      }
+      this.#log.warn(`machine backup ${what} failed`, {
+        machineId,
+        exitCode: result.code,
+        detail: firstLine(result.stderr),
+      });
+    } catch (err) {
+      this.#log.warn(`machine backup ${what} could not run`, { machineId, error: describe(err) });
+    }
+  }
+
+  /** The complete child environment for one machine's restic invocations. */
+  async #resticEnv(machine: MachineBackup): Promise<Record<string, string>> {
+    const cacheDir = defaultResticCacheDir(this.#env);
+    const rclonePath = this.#settings.device().rclonePath;
+    return coreRestic.buildResticEnv({
+      repoPath: machine.repoPath,
+      passwordFile: resticPasswordFile(this.#paths.root),
+      // restic's `rclone:` backend spawns rclone as its own child, inheriting this environment —
+      // which is why the bridge remote can be handed over as `RCLONE_CONFIG_*` with no rclone.conf
+      // anywhere, exactly as every other rclone invocation in this codebase does it (ADR-0002/3).
+      bridge: await this.#baseRemoteInput(),
+      base: this.#env,
+      ...(cacheDir !== undefined ? { cacheDir } : {}),
+      ...(rclonePath !== undefined && rclonePath !== '' ? { rclonePath } : {}),
+    });
+  }
+
+  #resticBinary(): string {
+    return resolveResticBinary(this.#settings.device(), this.#env);
+  }
+
+  /**
+   * Refuse to start work that is certain to fail, with the reason a client can act on.
+   *
+   * Deliberately says nothing about `rclone rcd`: restic spawns its **own** rclone child, so the
+   * daemon's long-lived rc process being down has no bearing on whether a backup can run.
+   */
+  #assertBackupRunnable(): void {
+    const condition = this.#bridge.condition;
+    if (condition === 'logged-out') {
+      throw new ControlError('logged_out', 'not logged in to Scramble Cloud');
+    }
+    // `saturated` is a working state, not a fault — the bridge is busy moving data and too loaded
+    // to answer a health probe (ADR-0011). `status()` reports it healthy, so refusing here would
+    // reject a backup with "the bridge is not running" on a dashboard that says it is.
+    if (condition !== 'healthy' && condition !== 'starting' && condition !== 'saturated') {
+      throw new ControlError('bridge_down', `the Scramble bridge is ${condition}`);
+    }
+  }
+
+  /**
+   * Record why a machine will not start, and produce the error to throw.
+   *
+   * Both, always: the caller of `backup.now` needs an answer, and the *scheduler* has no caller at
+   * all — so a refusal that only travelled as an exception would leave the card saying nothing
+   * while the daemon silently declined every minute.
+   */
+  #refuseMachine(machine: MachineBackup, hold: MachineBackupHold, code: ControlErrorCode): ControlError {
+    const state = this.#machineStateFor(machine.id);
+    // A hold with no clock of its own would otherwise be re-derived every tick, one
+    // `scramble-cli info` at a time.
+    state.pausedUntil = hold.kind === 'waiting-for-quota' ? hold.until : Date.now() + RESUME_AFTER_STOP_MS;
+    this.#setMachineHold(machine.id, hold);
+    return new ControlError(code, holdMessage(hold));
+  }
+
+  #setMachineHold(machineId: string, hold: MachineBackupHold | undefined): void {
+    const state = this.#machineStateFor(machineId);
+    const before = state.hold;
+    if (hold === undefined) delete state.hold;
+    else state.hold = hold;
+    // Only on a change: the scheduler re-derives the same refusal every minute, and an activity
+    // line per tick would bury everything else in the feed.
+    if (hold !== undefined && before?.kind !== hold.kind) {
+      this.#activity.add({
+        level: hold.kind === 'error' ? 'error' : 'info',
+        vaultId: machineId,
+        message: `Machine backup "${this.#machines.get(machineId)?.displayName ?? machineId}": ${holdMessage(hold)}`,
+      });
+    }
+    this.#statusDirty();
+  }
+
+  /**
+   * Add what a finished run spent to the machine's per-window counter.
+   *
+   * Two measures, whichever is larger. `data_added_packed` is the exact figure but exists **only**
+   * for a run that completed — a braked or stopped one prints no summary, and those are precisely
+   * the runs whose spending must be remembered. So the fallback is how far the account's own
+   * remaining fell while the run was in flight, the same yardstick the in-run brake uses; it
+   * over-counts when a vault sync uploads alongside, which is the safe direction for a budget.
+   *
+   * @returns the counter to persist, or `undefined` when this run moved nothing measurable — in
+   * which case the stored one must be left exactly as it is rather than overwritten with a zero.
+   */
+  #chargeMachineWindow(
+    machineId: string,
+    state: MachineRunState,
+    active: ActiveMachineRun,
+    outcome: coreRestic.ResticBackupOutcome,
+  ): MachineWindowSpend | undefined {
+    const lowest = active.lowestRemainingBytes ?? active.brake.startedWithBytes;
+    const observed = Math.max(0, active.brake.startedWithBytes - lowest);
+    const spent = Math.max(observed, outcome.uploadedBytes ?? 0);
+    if (spent <= 0) return undefined;
+    // The run's OWN window, not whatever the clock says now: settling reads `#uploadStatus()` at a
+    // moment the account figure may have gone stale, and a reset time guessed by the local ledger
+    // could differ from the server's by hours — enough for the next start gate to mistake it for a
+    // different window and hand the machine its budget again.
+    //
+    // Carried from `currentWindowSpend`, so a first run after a restart adds to what the previous
+    // daemon already charged instead of starting the window's tally over.
+    const carried = currentWindowSpend(state, this.#machines.get(machineId) ?? {});
+    const next = chargeWindowSpend(carried, {
+      bytes: spent,
+      resetAt: active.windowResetAt,
+      now: Date.now(),
+    });
+    state.windowSpend = next;
+    return next;
+  }
+
+  #machineStateFor(machineId: string): MachineRunState {
+    const existing = this.#machineState.get(machineId);
+    if (existing !== undefined) return existing;
+    const created: MachineRunState = { failures: 0 };
+    this.#machineState.set(machineId, created);
+    return created;
+  }
+
+  #forgetMachine(machineId: string): void {
+    this.#machineState.delete(machineId);
+    this.#machineProgress.delete(machineId);
+    this.#machineScanTotals.delete(machineId);
+    this.#machineSnapshots.delete(machineId);
+  }
+
+  /** Core's `MachineBackup` → the wire shape, minus the runtime half. Arrays are copied so a
+   *  client's response can never alias the live settings document. */
+  #machineInfo(machine: MachineBackup): MachineBackupInfo {
+    return {
+      id: machine.id,
+      displayName: machine.displayName,
+      os: machine.os,
+      repoPath: machine.repoPath,
+      sourcePaths: [...machine.sourcePaths],
+      excludes: [...machine.excludes],
+      enabled: machine.enabled,
+      dailyBudgetBytes: machine.dailyBudgetBytes,
+      reserveBytes: machine.reserveBytes,
+      retention: { ...machine.retention },
+      executor: machine.executor,
+      createdAt: machine.createdAt,
+      updatedAt: machine.updatedAt,
+    };
+  }
+
   // ── DaemonPorts: conflicts ─────────────────────────────────────────────────
 
   listConflicts(vaultId?: string): SyncConflict[] {
@@ -1800,7 +3923,24 @@ export class Daemon implements DaemonPorts {
     };
   }
 
-  async patchSettings(patch: DeviceSettingsPatch): Promise<void> {
+  async patchSettings(patch: DeviceSettingsPatch): Promise<{ ok: true; restartRequired?: string[] }> {
+    // The two binary paths that are handed to LONG-LIVED children at boot: `rclone rcd` and both
+    // `SyncEngine`s take `rclonePath` as a construction option (rclone reads its environment once,
+    // at exec — ADR-0010), and `BridgeSupervisor` is spawned from `scrambleCliPath`. Changing
+    // either persists immediately but only takes hold on the next start, so the caller is TOLD
+    // rather than left to assume. `resticPath` is deliberately absent: restic is a one-shot spawned
+    // per run, and `#refreshResticBinary()` below makes the next run use the new path — a setting
+    // whose whole purpose is to fix "restic could not be started" must not itself need a restart.
+    const restartRequired: string[] = [];
+    if (patch.rclonePath !== undefined && normalisedPath(patch.rclonePath) !== this.#settings.device().rclonePath) {
+      restartRequired.push('rclonePath');
+    }
+    if (
+      patch.scrambleCliPath !== undefined &&
+      normalisedPath(patch.scrambleCliPath) !== this.#settings.device().scrambleCliPath
+    ) {
+      restartRequired.push('scrambleCliPath');
+    }
     await this.#settings.updateDevice((draft) => {
       if (patch.deviceName !== undefined) draft.deviceName = patch.deviceName;
       if (patch.autoSyncEnabled !== undefined) draft.autoSyncEnabled = patch.autoSyncEnabled;
@@ -1815,10 +3955,40 @@ export class Daemon implements DaemonPorts {
         // not be able to persist a `0` that would make every planned run refuse itself forever.
         draft.quotaCeilingFraction = Math.min(1, Math.max(0.05, patch.quotaCeilingFraction));
       }
+      // `null`/`''` means "resolve via PATH", which is the ABSENCE of the field — the same shape
+      // `absolutePathOrDrop` produces at load time, so a cleared path stays cleared across a
+      // restart instead of round-tripping back as an empty string the resolvers then have to
+      // special-case.
+      applyBinaryPath(draft, 'rclonePath', patch.rclonePath);
+      applyBinaryPath(draft, 'scrambleCliPath', patch.scrambleCliPath);
+      applyBinaryPath(draft, 'resticPath', patch.resticPath);
     });
-    if (this.#settings.device().autoSyncEnabled) this.#scheduler.start();
-    else this.#scheduler.stop();
+    if (patch.resticPath !== undefined) this.#refreshResticBinary();
+    if (this.#settings.device().autoSyncEnabled) {
+      this.#scheduler.start();
+      this.#startMachineScheduler();
+    } else {
+      this.#scheduler.stop();
+      // Same switch, deliberately: "do things on your own" is one intent, and a machine that kept
+      // seeding after the user turned automation off would be spending the day's allowance behind
+      // a dashboard that says nothing runs unattended. A run already in flight is left alone —
+      // stopping it is what the per-machine pause switch is for.
+      this.#stopMachineScheduler();
+    }
     this.#statusDirty();
+    return { ok: true, ...(restartRequired.length > 0 ? { restartRequired } : {}) };
+  }
+
+  /**
+   * Point the runner at the restic binary the settings now name.
+   *
+   * `ResticRunner` captures its `binary` at construction, so without this the field would persist,
+   * `settings.get` would show it, and every run would still spawn the old (usually unresolvable)
+   * path until the daemon restarted — an accepted-but-ignored write wearing a different hat. Safe
+   * mid-run: a run in flight owns an already-spawned child, not this object.
+   */
+  #refreshResticBinary(): void {
+    this.#restic = new coreRestic.ResticRunner({ binary: this.#resticBinary() });
   }
 
   // ── DaemonPorts: browsing & diagnostics ────────────────────────────────────
@@ -1980,6 +4150,35 @@ function clampSpeedProbe(requested: number | undefined): number {
   return coreDiag.clampProbeBytes(requested);
 }
 
+/** Which `DeviceSettings` fields name an external binary. One list, so the two helpers agree. */
+type BinaryPathField = 'rclonePath' | 'scrambleCliPath' | 'resticPath';
+
+/**
+ * The STORED shape of a binary-path setting.
+ *
+ * `null` and `''` both mean "resolve it via `PATH`", and that state is the *absence* of the field —
+ * exactly what the settings loader's `absolutePathOrDrop` produces for a blank one. Storing `''`
+ * instead would round-trip through `device.json` as a path every resolver then has to special-case
+ * (`x !== undefined && x !== ''`, which the composition root already writes four times).
+ */
+function normalisedPath(value: string | null | undefined): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Exported for tests: this is the half of `settings.set` that actually persists. */
+export function applyBinaryPath(
+  draft: DeviceSettings,
+  field: BinaryPathField,
+  value: string | null | undefined,
+): void {
+  if (value === undefined) return; // absent from the patch = leave it alone
+  const next = normalisedPath(value);
+  if (next === undefined) delete draft[field];
+  else draft[field] = next;
+}
+
 /** One leg, for the activity feed. A failed leg says so — it never becomes "0 MB/s". */
 function describeSample(sample: coreDiag.SpeedSample): string {
   if (!sample.ok || sample.bytesPerSecond === undefined) return 'failed';
@@ -2023,6 +4222,108 @@ function describe(err: unknown): string {
 }
 
 /**
+ * One sentence for a machine's hold, written for a person.
+ *
+ * The same text is used for the activity line and for the error a refused `backup.now` returns, so
+ * the feed and the toast can never say two different things about one refusal.
+ */
+function holdMessage(hold: MachineBackupHold): string {
+  switch (hold.kind) {
+    case 'paused':
+      return 'Paused. Everything already uploaded is kept — turning it back on continues from here.';
+    case 'waiting-for-quota':
+      return hold.cause === 'reserve-reached'
+        ? "Today's upload allowance is down to the reserve, so this waits for the window to reopen. " +
+            'Nothing uploaded is lost.'
+        : "Today's upload allowance for this machine is spent. It continues when the window reopens.";
+    case 'quota-unreadable':
+      return hold.message;
+    case 'error':
+      return hold.message;
+    default: {
+      const exhaustive: never = hold;
+      void exhaustive;
+      return 'This machine is not backing up.';
+    }
+  }
+}
+
+/** Bytes as whole GiB, for a message a person reads. Never used for a decision. */
+function gib(bytes: number): string {
+  return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+}
+
+/**
+ * restic's first line of stderr, bounded and flattened.
+ *
+ * Returns `''` rather than `undefined` on purpose: `exactOptionalPropertyTypes` forbids passing an
+ * explicit `undefined` into an optional field, and `classifyResticExit` already treats an empty
+ * detail as "no detail".
+ */
+/**
+ * Is `path` a DIRECT child of `parent`, in restic's own snapshot-path form?
+ *
+ * `restic ls <snapshot> <dir>` emits every ancestor node on the way down to the requested directory
+ * as well as its contents (`/C`, `/C/Users`, `/C/Users/you`, … then the children) — verified live.
+ * A browser that rendered all of them would show the user's own path prefix as a pile of sibling
+ * folders. `parent` of `''`/`'/'` means the snapshot root, whose children are the single-segment
+ * entries.
+ */
+function isDirectChildOf(path: string, parent: string): boolean {
+  const base = parent === '' || parent === '/' ? '' : parent.replace(/\/+$/, '');
+  if (!path.startsWith(`${base}/`)) return false;
+  const rest = path.slice(base.length + 1);
+  return rest.length > 0 && !rest.includes('/');
+}
+
+/**
+ * Do these two OS paths name the same place, or does one contain the other?
+ *
+ * Component-wise, never a string prefix: `C:\data2` must not read as inside `C:\data`. Compared
+ * case-insensitively on Windows and macOS, where the filesystem itself is.
+ */
+function pathsOverlap(a: string, b: string): boolean {
+  const norm = (p: string): string => {
+    const r = resolve(p).replace(/\\/g, '/').replace(/\/+$/, '');
+    return process.platform === 'win32' || process.platform === 'darwin' ? r.toLowerCase() : r;
+  };
+  const x = norm(a);
+  const y = norm(b);
+  return x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
+}
+
+/** `/C/Users/you` → `/C/Users`; the snapshot root has no parent. */
+function parentSnapshotPath(path: string): string | undefined {
+  if (path === '' || path === '/') return undefined;
+  const trimmed = path.replace(/\/+$/, '');
+  const cut = trimmed.lastIndexOf('/');
+  if (cut <= 0) return '/';
+  return trimmed.slice(0, cut);
+}
+
+function firstLine(text: string): string {
+  const line = text.split('\n').find((candidate) => candidate.trim().length > 0) ?? '';
+  const flat = line.replace(/\s+/g, ' ').trim();
+  return flat.length > 400 ? `${flat.slice(0, 400)}…` : flat;
+}
+
+/**
+ * Adapt a `DirectFolderPair` into the `FolderPair` shape `SyncEngine.run()` expects. Always
+ * `mode: 'backup'` — a direct pair is one-way by construction — and no `uploadPriority`: that field
+ * orders folders against the single Scramble-account allowance, which does not exist here.
+ */
+function toFolderPair(pair: DirectFolderPair): FolderPair {
+  return {
+    id: pair.id,
+    localPath: pair.localPath,
+    remoteSubpath: pair.remoteSubpath,
+    mode: 'backup',
+    enabled: pair.enabled,
+    excludes: pair.excludes,
+  };
+}
+
+/**
  * Whether a folder-pair edit invalidates the pair's bisync baseline.
  *
  * True when `remoteSubpath` changes (the baseline describes a different Path2) or `mode` changes
@@ -2050,6 +4351,28 @@ export function sameExcludes(before: string[] | undefined, after: string[]): boo
   const a = [...before].sort();
   const b = [...after].sort();
   return a.every((value, index) => value === b[index]);
+}
+
+/**
+ * Resolve `promise`, or `undefined` if it has not settled within `ms`.
+ *
+ * The abandoned promise keeps running — nothing here can cancel a blocked `fs` call — but it stops
+ * being something a caller waits on, which is the whole point: a hung filesystem must not be able
+ * to hold up work that merely wanted a nice-to-have from it.
+ */
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), ms);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 /** Run a shutdown step; log and continue on failure. */

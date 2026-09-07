@@ -197,6 +197,11 @@ export async function listRoots(): Promise<FsEntry[]> {
   const candidates: { name: string; path: string }[] = [];
 
   if (process.platform === 'win32') {
+    // Home first: almost every folder a user picks lives under it (Documents, Music, Pictures), and
+    // starting at `C:\` means drilling through `Users\<name>` every single time. Same courtesy the
+    // POSIX branch below already extended.
+    const home = homedir();
+    if (home.length > 0) candidates.push({ name: parse(home).base || home, path: home });
     for (let code = 'A'.charCodeAt(0); code <= 'Z'.charCodeAt(0); code += 1) {
       const letter = String.fromCharCode(code);
       candidates.push({ name: `${letter}:`, path: `${letter}:\\` });

@@ -28,8 +28,14 @@ import type {
 import type {
   ControlEvent,
   DeviceSettingsPatch,
+  DirectFolderAddInput,
+  DirectFolderPatch,
+  DirectTargetCreateInput,
+  DirectTargetPatch,
   FolderAddInput,
   FolderPatch,
+  MachineBackupCreateInput,
+  MachineBackupPatch,
   QuotaChoice,
   VaultPatch,
 } from '@lowscramble/ipc';
@@ -47,6 +53,7 @@ const api: LowScrambleBridge = {
   app: {
     info: () => ipcRenderer.invoke(CHANNELS.appInfo),
     openExternal: (url: string) => ipcRenderer.invoke(CHANNELS.openExternal, url),
+    openLocalPath: (path: string) => ipcRenderer.invoke(CHANNELS.openLocalPath, path),
   },
 
   connection: {
@@ -79,6 +86,7 @@ const api: LowScrambleBridge = {
   bindDevice: (deviceId: string, binding: unknown) =>
     ipcRenderer.invoke(CHANNELS.devicesBind, deviceId, binding),
   autoBindDevice: (deviceId: string) => ipcRenderer.invoke(CHANNELS.devicesAutoBind, deviceId),
+  fetchDeviceStatus: (input: unknown) => ipcRenderer.invoke(CHANNELS.overviewFetchStatus, input),
 
   window: {
     minimize: () => ipcRenderer.invoke(CHANNELS.windowMinimize),
@@ -113,6 +121,38 @@ const api: LowScrambleBridge = {
     ipcRenderer.invoke(CHANNELS.syncDecide, vaultId, pairId, choice),
   syncUnstage: (vaultId: string, pairId: string) =>
     ipcRenderer.invoke(CHANNELS.syncUnstage, vaultId, pairId),
+
+  directTargets: () => ipcRenderer.invoke(CHANNELS.directTargetList),
+  directTargetCreate: (input: DirectTargetCreateInput) =>
+    ipcRenderer.invoke(CHANNELS.directTargetCreate, input),
+  directTargetUpdate: (targetId: string, patch: DirectTargetPatch) =>
+    ipcRenderer.invoke(CHANNELS.directTargetUpdate, targetId, patch),
+  directTargetRemove: (targetId: string) => ipcRenderer.invoke(CHANNELS.directTargetRemove, targetId),
+  directFolderAdd: (input: DirectFolderAddInput) => ipcRenderer.invoke(CHANNELS.directFolderAdd, input),
+  directFolderUpdate: (targetId: string, pairId: string, patch: DirectFolderPatch) =>
+    ipcRenderer.invoke(CHANNELS.directFolderUpdate, targetId, pairId, patch),
+  directFolderRemove: (targetId: string, pairId: string) =>
+    ipcRenderer.invoke(CHANNELS.directFolderRemove, targetId, pairId),
+  directSyncNow: (targetId: string, pairId?: string) =>
+    ipcRenderer.invoke(CHANNELS.directSyncNow, targetId, pairId),
+  directSyncCancel: (targetId: string, pairId?: string) =>
+    ipcRenderer.invoke(CHANNELS.directSyncCancel, targetId, pairId),
+
+  machineBackups: () => ipcRenderer.invoke(CHANNELS.backupList),
+  machineBackupCreate: (input: MachineBackupCreateInput) =>
+    ipcRenderer.invoke(CHANNELS.backupCreate, input),
+  machineBackupUpdate: (machineId: string, patch: MachineBackupPatch) =>
+    ipcRenderer.invoke(CHANNELS.backupUpdate, machineId, patch),
+  machineBackupRemove: (machineId: string) => ipcRenderer.invoke(CHANNELS.backupRemove, machineId),
+  machineBackupNow: (machineId: string) => ipcRenderer.invoke(CHANNELS.backupNow, machineId),
+  machineBackupCancel: (machineId: string) => ipcRenderer.invoke(CHANNELS.backupCancel, machineId),
+  machineRestorePoints: (machineId: string, limit?: number) =>
+    ipcRenderer.invoke(CHANNELS.backupRestorePoints, machineId, limit),
+  machineBrowse: (machineId: string, snapshotId: string, path?: string) =>
+    ipcRenderer.invoke(CHANNELS.backupBrowse, machineId, snapshotId, path),
+  machineRestore: (input: unknown) => ipcRenderer.invoke(CHANNELS.backupRestore, input),
+  machineRestoreCancel: (machineId: string) =>
+    ipcRenderer.invoke(CHANNELS.backupRestoreCancel, machineId),
 
   conflicts: (vaultId?: string) => ipcRenderer.invoke(CHANNELS.conflictList, vaultId),
   conflictResolve: (vaultId: string, pairId: string, path: string, keep: 'local' | 'remote') =>

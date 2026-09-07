@@ -8,11 +8,24 @@ void test('isSafeExternalUrl allows only https to allowlisted hosts', () => {
   // The one legitimate external link the app ships (Tailscale ACL docs).
   assert.equal(isSafeExternalUrl('https://tailscale.com/kb/1018/acls'), true);
   assert.equal(isSafeExternalUrl('https://scramble.cloud/account'), true);
+  // The manual-update download link (autoUpdate.ts) on platforms that cannot self-install — one
+  // exact URL, NOT the github.com host, so the path cannot be used as an exfiltration channel.
+  assert.equal(isSafeExternalUrl('https://github.com/Baurenz/LowScramble-public/releases/latest'), true);
 
   // Regression: a compromised renderer could otherwise turn window.open/location.href into an
   // arbitrary outbound GET (exfiltration channel) that defeats `connect-src 'none'`.
   assert.equal(isSafeExternalUrl('https://evil.example/x?d=leak'), false);
   assert.equal(isSafeExternalUrl('https://tailscale.com.evil.example/'), false);
+  assert.equal(isSafeExternalUrl('https://github.com.evil.example/'), false);
+  assert.equal(isSafeExternalUrl('https://notgithub.com/'), false);
+  // github.com is allowlisted as ONE exact URL, never as a host: neither a sibling path nor an
+  // appended query may be handed to the OS browser.
+  assert.equal(isSafeExternalUrl('https://github.com/'), false);
+  assert.equal(isSafeExternalUrl('https://github.com/Baurenz/LowScramble-public/releases/exfil'), false);
+  assert.equal(
+    isSafeExternalUrl('https://github.com/Baurenz/LowScramble-public/releases/latest?leak=secret'),
+    false,
+  );
   // Still-blocked non-https and credentialed forms.
   assert.equal(isSafeExternalUrl('http://tailscale.com/'), false);
   assert.equal(isSafeExternalUrl('https://user:pass@tailscale.com/'), false);

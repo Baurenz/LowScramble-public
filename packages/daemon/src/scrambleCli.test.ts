@@ -4,10 +4,10 @@ import { join } from 'node:path';
 import { resolveScrambleCliLauncher } from './scrambleCli.js';
 
 // The resolver builds paths with node:path `join`, which uses the HOST separator. These tests run
-// on Linux (CI/most dev machines), so construct the simulated Windows paths with the same `join` —
-// otherwise hard-coded backslash literals wouldn't match `join`'s forward-slash output here. On a
-// real Windows host `join` is win32.join and produces the genuine `\`-separated paths.
-const NPM = 'C:\\Users\\user\\AppData\\Roaming\\npm';
+// on Linux (CI/homeserver), so construct the simulated Windows paths with the same `join` — otherwise
+// hard-coded backslash literals wouldn't match `join`'s forward-slash output here. On a real
+// Windows host `join` is win32.join and produces the genuine `\`-separated paths.
+const NPM = 'C:\\Users\\sam\\AppData\\Roaming\\npm';
 const SHIM = join(NPM, 'scramble-cli.cmd');
 const JS = join(NPM, 'node_modules', '@scramble-cloud', 'cli', 'dist', 'npm', 'scramble-cli.js');
 

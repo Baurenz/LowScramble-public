@@ -19,7 +19,7 @@
  * 1. **Structural, not literal, anchors.** The obfuscator reseeds every identifier on each vendor
  *    build, so a literal-text or whole-file-digest match would only ever match one exact build. Every
  *    pattern here matches the code's *shape*, capturing identifiers as groups, and is verified
- *    to match both the 0.0.12 and 0.0.13 installed bundles, on two independent reference installs.
+ *    (2026-07-23) to match both the 0.0.12 (this machine) and 0.0.13 (homeserver) installed bundles.
  * 2. **Fail closed, always.** A pattern must match **exactly once**. Zero matches (patch not
  *    applicable) or more than one (an anchor became ambiguous — treat as "shape changed, don't
  *    trust it") both skip that patch rather than guess. The decoder/base64/upload patches are
@@ -109,7 +109,7 @@ const nullLogger = { info: (): void => {}, warn: (): void => {} };
  * second, independent check: a real per-string decoder is aliased via `const X=dec;` at the top of
  * dozens of unrelated function scopes throughout the bundle (an obfuscator convention verified live
  * against BOTH real installs — 50 such aliases on the installed 0.0.12 bundle, 104 on the installed
- * 0.0.13 bundle on a second reference install); an unrelated single-shot cache object
+ * 0.0.13 bundle on a reference Linux install, second review round 2026-07-23); an unrelated single-shot cache object
  * essentially never is. Both checks must pass.
  */
 const DECODER_TAIL_RE =

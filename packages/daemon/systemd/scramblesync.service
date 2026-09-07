@@ -2,8 +2,8 @@
 #
 # Install and operate: see README.md next to this file.
 #
-# Everything below is chosen for a *user* unit specifically. Two facts, verified on Ubuntu
-# with systemd 259, shaped it:
+# Everything below is chosen for a *user* unit specifically. Two facts, verified on a reference Linux install
+# (systemd 259, Ubuntu, 2026-07-22), shaped it:
 #
 #  * **Seccomp-based hardening works.** `RestrictAddressFamilies=AF_UNIX` in a `systemd-run --user`
 #    unit really did make `socket(AF_INET)` fail with EAFNOSUPPORT.
@@ -17,7 +17,7 @@
 
 [Unit]
 Description=LowScramble headless sync daemon (Scramble Cloud E2E sync)
-Documentation=https://github.com/Baurenz/LowScramble
+Documentation=https://github.com/Baurenz/LowScramble-public
 # Deliberately NO After=network-online.target: that is a *system* target and a user manager cannot
 # order against it. The daemon is built to start without a network — the bridge supervisor and the
 # scheduler both retry — so ordering here would buy nothing.
@@ -34,6 +34,11 @@ WorkingDirectory=%h/git/LowScramble
 Environment=NODE_ENV=production
 Environment=SCRAMBLESYNC_SECRET_BACKEND=encrypted-file
 Environment=SCRAMBLESYNC_LOG_LEVEL=info
+# 2026-08-24: without this, restic/rclone stage upload chunks in /tmp, which Ubuntu
+# 26.04 mounts as a tmpfs — so a full-machine backup stages gigabytes into RAM. On
+# 24.08. that leaked 3.4 GB of staging files and was the real cause of swap filling
+# to 99%, which silently broke child-process I/O on the whole box. /var/tmp is on disk.
+Environment=TMPDIR=/var/tmp
 # Uncomment to pin a specific node, or when the launcher's search order picks the wrong one:
 #Environment=SCRAMBLESYNC_NODE=%h/.nvm/versions/node/v24.18.0/bin/node
 

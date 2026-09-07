@@ -26,6 +26,9 @@ coverage/
 *.tsbuildinfo
 .turbo/
 .cache/
+# Per-artefact build stamp (commit sha + build time), written by scripts/build-stamp.mjs at build
+# time. It describes a BUILD, not the source: committing it would make every build dirty the next.
+build-stamp.json
 
 # ── Electron packaging output ──
 apps/desktop/release/
@@ -52,3 +55,7 @@ Thumbs.db
 # Patched vendor bridge bundle — device-local, never committed (SECURITY.md rule 7, ADR-0011)
 scramble-cli*.js
 scramble-cli*.fast.js
+
+# Local Claude Code agent state (reviewer memory, per-machine settings).
+# Durable project knowledge belongs in the Obsidian vault, not here — see CLAUDE.md.
+.claude/

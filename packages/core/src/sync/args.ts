@@ -178,6 +178,22 @@ export interface CommonArgsInput {
   logLevel?: RcloneLogLevel;
   /** Rehearsal run — rclone reports what it would do and changes nothing. */
   dryRun?: boolean;
+  /**
+   * How many files move at once (`--transfers`/`--checkers`). Omit for rclone's own default (4).
+   *
+   * Clamped to {@link MAX_TRANSFERS} for the reason that constant exists — but the value that
+   * matters most is often the LOW end, and that is not an rclone question, it is a question about
+   * the destination's disk. Against a NAS with one spinning disk, parallel writers do not add
+   * throughput; they turn a sequential write into a seek storm, and each stream also multiplies the
+   * memory a low-RAM box needs for in-flight buffers. Measured on a DS220j (2026-08-16): an upload
+   * with rclone's default of 4 drove the disk to 100 % utilisation at 172 ms latency while
+   * delivering ~330 KiB/s.
+   *
+   * Deliberately per-call rather than a constant: the right number is a property of the destination
+   * (a single-spindle NAS wants 1–2; a Linux box with an SSD is happy at the cap), so the caller
+   * that knows which machine it is talking to is the one that decides.
+   */
+  transfers?: number;
   /** Escape hatch for operator tuning (`--transfers`, `--checkers`, …). Screened. */
   extraArgs?: readonly string[];
 }
@@ -216,6 +232,18 @@ export interface BackupArgsInput extends CommonArgsInput {
   remoteSubpath: string;
   /** Date component of the trash prefix, `YYYY-MM-DD`. Defaults to today (UTC). */
   trashDate?: string;
+  /**
+   * Folder the `_trash` prefix is created under. Default `''` = the remote's own root.
+   *
+   * The default is right for a **vault**, whose rclone remote is already scoped to that vault's own
+   * subtree — `_trash` there lands inside the vault. It is wrong for a **direct target**, whose
+   * remote is the whole SSH filesystem root: on a Synology that root is the volume root where the
+   * shares live, so a deletion would try to create `/volume1/_trash` beside them (permission-denied
+   * at best, a stray share-shaped folder at worst). Such a caller passes the folder it actually
+   * manages, and the trash lands beside the data it came from — where the user would look for it,
+   * and where write permission is already proven by the destination itself.
+   */
+  trashRoot?: string;
   /**
    * `--max-delete` as a **count** here (plain `rclone sync` semantics, unlike bisync). Usually
    * unnecessary: with `--backup-dir` a "delete" is a move into the vault's trash, so nothing is
@@ -259,8 +287,14 @@ export function trashDateFor(now: Date = new Date()): string {
  *
  * @throws {SyncArgsError} when `remoteSubpath` is empty; see {@link BackupArgsInput.remoteSubpath}.
  */
-export function backupDirFor(remoteName: string, remoteSubpath: string, date: string): string {
+export function backupDirFor(
+  remoteName: string,
+  remoteSubpath: string,
+  date: string,
+  trashRoot = '',
+): string {
   const subpath = normaliseSubpath(remoteSubpath);
+  const root = normaliseSubpath(trashRoot);
   if (subpath.length === 0) {
     throw new SyncArgsError(
       'A backup-mode folder pair cannot map the vault root: its --backup-dir ' +
@@ -271,7 +305,28 @@ export function backupDirFor(remoteName: string, remoteSubpath: string, date: st
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     throw new SyncArgsError(`Invalid trash date ${JSON.stringify(date)}: expected YYYY-MM-DD`);
   }
-  return `${remoteName}:${BACKUP_TRASH_PREFIX}/${date}/${subpath}`;
+  if (root.length === 0) return `${remoteName}:${BACKUP_TRASH_PREFIX}/${date}/${subpath}`;
+
+  // The trash must not land inside the destination — rclone refuses that outright
+  // (`destination and parameter to --backup-dir mustn't overlap`, exit 7).
+  //
+  // Checking `subpath === root` alone is NOT enough, and the case it misses is the non-obvious one:
+  // when the root is a *descendant* of the pair (pair `dj-library`, root `dj-library/backups`) the
+  // computed trash `dj-library/backups/_trash/…` sits inside the pair's own destination. Both
+  // directions are the same defect, so test containment both ways rather than enumerating shapes.
+  if (subpath === root || root.startsWith(`${subpath}/`)) {
+    throw new SyncArgsError(
+      `A backup-mode folder pair mapped to ${JSON.stringify(subpath)} cannot use ` +
+        `${JSON.stringify(root)} as its trash root: --backup-dir would sit inside the destination ` +
+        'and rclone refuses to run. Map a folder that does not contain the trash root.',
+    );
+  }
+  // Keep the trash path readable by dropping the root prefix the trash already carries:
+  // `share/PRIMARY_SHARE` under root `Laurenz` becomes `Laurenz/_trash/<date>/PRIMARY_SHARE`,
+  // not `.../share/PRIMARY_SHARE`. Guarded on a full segment (`root + '/'`), so a root of
+  // `Laur` never mistakes `Laurenz/x` for one of its own children.
+  const relative = subpath.startsWith(`${root}/`) ? subpath.slice(root.length + 1) : subpath;
+  return `${remoteName}:${root}/${BACKUP_TRASH_PREFIX}/${date}/${relative}`;
 }
 
 /**
@@ -397,6 +452,22 @@ function observabilityArgs(input: CommonArgsInput): string[] {
     'NOTICE',
     '--stats-one-line',
   ];
+}
+
+/**
+ * `--transfers`/`--checkers`, when the caller knows what the destination can take.
+ *
+ * `--checkers` moves with it deliberately: on a single-spindle destination the comparison pass is
+ * itself a seek storm, and leaving checkers at rclone's default of 8 while dropping transfers to 1
+ * would fix half the problem and leave the disk thrashing on the other half.
+ */
+function transferArgs(transfers: number | undefined): string[] {
+  if (transfers === undefined) return [];
+  if (!Number.isInteger(transfers) || transfers < 1) {
+    throw new SyncArgsError(`transfers ${String(transfers)} must be a positive integer`);
+  }
+  const clamped = Math.min(transfers, MAX_TRANSFERS);
+  return ['--transfers', String(clamped), '--checkers', String(Math.min(clamped, MAX_CHECKERS))];
 }
 
 function excludeArgs(patterns: readonly string[]): string[] {
@@ -529,7 +600,12 @@ export function buildBackupArgs(input: BackupArgsInput): string[] {
   const subpath = normaliseSubpath(input.remoteSubpath);
   const dest = `${input.remoteName}:${subpath}`;
   assertRemoteFs(dest);
-  const backupDir = backupDirFor(input.remoteName, subpath, input.trashDate ?? trashDateFor());
+  const backupDir = backupDirFor(
+    input.remoteName,
+    subpath,
+    input.trashDate ?? trashDateFor(),
+    input.trashRoot ?? '',
+  );
 
   const args = [
     'sync',
@@ -563,6 +639,7 @@ export function buildBackupArgs(input: BackupArgsInput): string[] {
 
   args.push(...excludeArgs(mergeExcludes(input.excludes)));
   args.push(...bwArgs(input.bandwidthKiBps));
+  args.push(...transferArgs(input.transfers));
   args.push(...observabilityArgs(input));
   args.push(...screenExtraArgs(input.extraArgs));
   return args;

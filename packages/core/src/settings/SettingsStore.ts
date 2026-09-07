@@ -21,7 +21,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { copyFile, readFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { AsyncQueue, writeFileAtomic } from './atomicWrite.js';
 import { assertGlobalIsSyncSafe } from './guards.js';
@@ -144,6 +144,9 @@ export class SettingsStore {
       // global document — so the two loads are ordered, not independent.
       vaultDefaultMode: (vaultId) =>
         globalResult.doc.vaults.find((v) => v.id === vaultId)?.defaultMode,
+      // Scopes which `vaultId` a v5+ folder's Scramble destination may reference — same ordering
+      // reason as `vaultDefaultMode` above.
+      validVaultIds: new Set(globalResult.doc.vaults.map((v) => v.id)),
     });
 
     this.#global = globalResult.doc;
@@ -167,6 +170,28 @@ export class SettingsStore {
       });
     }
     if (rawDevice.missing || shouldRewrite(deviceResult.report)) {
+      // A genuine schema upgrade (not merely a field repair) is a ONE-WAY write: a build that only
+      // understands the old schema throws SettingsSchemaTooNewError on the result and refuses to
+      // start (`loadDeviceDocument`, above). `device.json.bak-20260821-033636` on this exact machine
+      // is evidence someone has already wanted this back by hand; nothing before this line ever
+      // created one. Copied BEFORE the write, from the file actually on disk — not re-serialised
+      // from the migrated document, which would defeat the point of a rollback copy.
+      if (!rawDevice.missing && deviceResult.report.foundVersion !== undefined && deviceResult.report.migrated) {
+        const stamp = backupStamp(this.#now());
+        const backupPath = `${this.paths.deviceSettings}.bak-${stamp}`;
+        try {
+          await copyFile(this.paths.deviceSettings, backupPath);
+          this.#log({ level: 'info', message: `backed up device.json to ${backupPath} before the schema upgrade` });
+        } catch (err) {
+          // A failed backup must not block the upgrade — the migrated document is already correct
+          // in memory, and refusing to persist it over a backup-copy failure would leave the daemon
+          // stuck re-attempting (and re-failing) the same backup on every subsequent load.
+          this.#log({
+            level: 'warn',
+            message: `could not back up device.json before the schema upgrade: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+      }
       await this.#writeDevice(this.#device);
       this.#log({
         level: 'info',
@@ -330,6 +355,15 @@ export class SettingsStore {
 
 function serialise(doc: unknown): string {
   return `${JSON.stringify(doc, null, 2)}\n`;
+}
+
+/** `YYYYMMDD-HHMMSS`, local time — matches the existing `device.json.bak-20260821-033636` on disk. */
+function backupStamp(now: Date): string {
+  const p = (n: number): string => String(n).padStart(2, '0');
+  return (
+    `${String(now.getFullYear())}${p(now.getMonth() + 1)}${p(now.getDate())}-` +
+    `${p(now.getHours())}${p(now.getMinutes())}${p(now.getSeconds())}`
+  );
 }
 
 /** Persist immediately after load when the document on disk is not what we would write today. */

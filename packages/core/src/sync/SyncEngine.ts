@@ -823,6 +823,7 @@ export class SyncEngine {
       excludes: pair.excludes,
       statsIntervalMs: this.#opts.statsIntervalMs,
       ...(bandwidth !== undefined && bandwidth > 0 ? { bandwidthKiBps: bandwidth } : {}),
+      ...(target.transfers !== undefined ? { transfers: target.transfers } : {}),
       ...(job.dryRun ? { dryRun: true as const } : {}),
     };
 
@@ -832,6 +833,7 @@ export class SyncEngine {
         remoteName: target.remoteName,
         remoteSubpath: pair.remoteSubpath,
         trashDate: this.#now().toISOString().slice(0, 10),
+        ...(target.trashRoot !== undefined ? { trashRoot: target.trashRoot } : {}),
         // Only reachable on a backup job (`run()` refuses it otherwise) and only from an explicit
         // human decision — `Scheduler` never sets it.
         ...(job.budgetBytes !== undefined ? { maxTransferBytes: job.budgetBytes } : {}),

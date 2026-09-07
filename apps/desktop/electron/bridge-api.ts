@@ -10,17 +10,37 @@
  * the channel names), by the main process (runtime, same), and by the renderer (`import type`
  * only — nothing here may end up in the renderer bundle).
  */
-import type { CryptOptions, FolderPair, Vault, VaultEncryption, VaultMode } from '@lowscramble/core';
+import type {
+  CryptOptions,
+  DirectFolderPair,
+  DirectTarget,
+  FolderPair,
+  Vault,
+  VaultEncryption,
+  VaultMode,
+} from '@lowscramble/core';
 import type {
   ActivityEntry,
+  BuildStamp,
   ControlEvent,
   ControlResponse,
+  ControlResultMap,
   DaemonStatus,
   DeviceSettingsPatch,
+  DirectFolderAddInput,
+  DirectFolderPatch,
+  DirectTargetCreateInput,
+  DirectTargetPatch,
+  DirectTargetStatus,
   FolderAddInput,
   FolderPatch,
   FsEntry,
+  MachineBackupCreateInput,
+  MachineBackupInfo,
+  MachineBackupPatch,
+  MachineBackupStatus,
   QuotaChoice,
+  RestorePointInfo,
   SyncConflict,
   VaultPatch,
   VaultUiState,
@@ -30,6 +50,7 @@ import type {
 export const CHANNELS = {
   appInfo: 'lowscramble:app.info',
   openExternal: 'lowscramble:app.openExternal',
+  openLocalPath: 'lowscramble:app.openLocalPath',
 
   connectionGet: 'lowscramble:connection.get',
   connectionSet: 'lowscramble:connection.set',
@@ -66,6 +87,27 @@ export const CHANNELS = {
   syncDecide: 'lowscramble:sync.decide',
   syncUnstage: 'lowscramble:sync.unstage',
 
+  directTargetList: 'lowscramble:direct.target.list',
+  directTargetCreate: 'lowscramble:direct.target.create',
+  directTargetUpdate: 'lowscramble:direct.target.update',
+  directTargetRemove: 'lowscramble:direct.target.remove',
+  directFolderAdd: 'lowscramble:direct.folder.add',
+  directFolderUpdate: 'lowscramble:direct.folder.update',
+  directFolderRemove: 'lowscramble:direct.folder.remove',
+  directSyncNow: 'lowscramble:direct.sync.now',
+  directSyncCancel: 'lowscramble:direct.sync.cancel',
+
+  backupList: 'lowscramble:backup.list',
+  backupCreate: 'lowscramble:backup.create',
+  backupUpdate: 'lowscramble:backup.update',
+  backupRemove: 'lowscramble:backup.remove',
+  backupNow: 'lowscramble:backup.now',
+  backupCancel: 'lowscramble:backup.cancel',
+  backupRestorePoints: 'lowscramble:backup.restorePoints',
+  backupBrowse: 'lowscramble:backup.browse',
+  backupRestore: 'lowscramble:backup.restore',
+  backupRestoreCancel: 'lowscramble:backup.restore.cancel',
+
   conflictList: 'lowscramble:conflict.list',
   conflictResolve: 'lowscramble:conflict.resolve',
 
@@ -90,6 +132,8 @@ export const CHANNELS = {
   /** Bind (or clear) which daemon reaches a storage device, and at which path. */
   devicesBind: 'lowscramble:devices.bind',
   devicesAutoBind: 'lowscramble:devices.autobind',
+  /** One-shot `status` fetch against a device, for the multi-device overview screen. */
+  overviewFetchStatus: 'lowscramble:overview.fetchStatus',
 
   /**
    * The window is `frame: false` (a custom titlebar replaces the OS chrome, see
@@ -187,7 +231,7 @@ export interface DeviceCandidate {
   role: DeviceRole;
   /** Set for a `storage` device the user has bound to a host daemon. Absent = not set up yet. */
   via?: StorageBinding;
-  /** Tailscale hostname, e.g. `home-server`, `laptop`, `nas`. */
+  /** Tailscale hostname, e.g. `homeserver`, `workstation`, `NasBox`. */
   hostname: string;
   /** Lower-cased OS from `tailscale status` (`linux`/`windows`/…). Absent for the local entry. */
   os?: string;
@@ -231,6 +275,11 @@ export type Platform =
 export interface AppInfo {
   name: string;
   version: string;
+  /**
+   * Which build {@link version} is — the app's OWN stamp, never the daemon's (that one rides on
+   * `DaemonStatus.build`). Absent on an unstamped build; a client renders that, it does not throw.
+   */
+  build?: BuildStamp;
   electron: string;
   chrome: string;
   node: string;
@@ -256,10 +305,10 @@ export interface UpdateState {
   error?: string;
   /**
    * `'auto'` on Windows (NSIS) and Linux running as the AppImage — {@link LowScrambleBridge.update}'s
-   * `install()` drains the local daemon then restarts into the new build. `'manual'` on macOS
-   * (unsigned — Gatekeeper/Squirrel.Mac both refuse an unsigned in-place update) and Linux `.deb`
-   * installs (electron-updater has no update mechanism for `.deb`) — `install()` there just opens
-   * the release page for a manual download.
+   * `install()` drains this device's local daemon (ADR-0013) and then restarts into the new build.
+   * `'manual'` on macOS (unsigned — Gatekeeper and Squirrel.Mac both refuse an unsigned in-place
+   * update) and on Linux `.deb` installs (electron-updater has no `.deb` mechanism), where
+   * `install()` opens the release page for a manual download instead.
    */
   installCapability: 'auto' | 'manual';
 }
@@ -287,6 +336,13 @@ export interface LowScrambleBridge {
     info(): Promise<AppInfo>;
     /** Opens `url` in the user's browser. Rejected unless the scheme is `https:`. */
     openExternal(url: string): Promise<boolean>;
+    /**
+     * Opens `path` in the OS file manager (Explorer/Finder/…). Refused — `ok: false` with a
+     * message — unless the daemon this window is currently driving is on this machine; a tailnet
+     * daemon's paths belong to a different filesystem. `error` is also set when the OS itself could
+     * not open the path (e.g. an unmounted NAS folder).
+     */
+    openLocalPath(path: string): Promise<{ ok: boolean; error?: string }>;
   };
 
   connection: {
@@ -308,12 +364,12 @@ export interface LowScrambleBridge {
   update: {
     /** Current state, for the initial paint before the first `onUpdateState` push arrives. */
     getState(): Promise<UpdateState>;
-    /** Manual "Check now" — a no-op response if this is an unpackaged dev build. */
+    /** Manual "Check now". Reports an error state rather than throwing on an unpackaged dev build. */
     checkNow(): Promise<void>;
     /**
      * "Restart to update" (auto platforms — drains the local daemon first, ADR-0013) or "Download"
-     * (manual platforms — opens the release page). Never both prompts the user AND acts silently:
-     * the caller decides which label to show from `installCapability`.
+     * (manual platforms — opens the release page). The caller picks the label from
+     * {@link UpdateState.installCapability}; this method never guesses which one the user meant.
      */
     install(): Promise<{ ok: boolean; error?: string }>;
     getAutoCheck(): Promise<boolean>;
@@ -346,6 +402,12 @@ export interface LowScrambleBridge {
    * `null` means nothing conventional matched and the caller should fall back to asking.
    */
   autoBindDevice(deviceId: string): Promise<AutoBindResult | null>;
+  /**
+   * One-shot `status` fetch against ANY known device — the multi-device overview screen's building
+   * block. Unlike `connection.set`, this never changes which daemon the window is actually driving:
+   * it opens a disposable client, fetches once, and is safe to call for every device in parallel.
+   */
+  fetchDeviceStatus(input: ConnectionInput): R<DaemonStatus>;
 
   status(): R<DaemonStatus>;
   login(email: string, password: string): R<{ needsVerification: boolean }>;
@@ -380,6 +442,79 @@ export interface LowScrambleBridge {
   /** End a standing "a slice every day" arrangement. Idempotent. */
   syncUnstage(vaultId: string, pairId: string): R<{ ok: true }>;
 
+  /**
+   * Direct sync targets — the user's own SSH-reachable machines (a NAS, a home server), reached
+   * over Tailscale with no Scramble Cloud in the path. One-way local→remote only.
+   */
+  directTargets(): R<{ targets: DirectTargetStatus[] }>;
+  directTargetCreate(input: DirectTargetCreateInput): R<{ target: DirectTarget }>;
+  directTargetUpdate(targetId: string, patch: DirectTargetPatch): R<{ target: DirectTarget }>;
+  directTargetRemove(targetId: string): R<{ ok: true }>;
+  directFolderAdd(input: DirectFolderAddInput): R<{ pair: DirectFolderPair }>;
+  directFolderUpdate(
+    targetId: string,
+    pairId: string,
+    patch: DirectFolderPatch,
+  ): R<{ pair: DirectFolderPair }>;
+  directFolderRemove(targetId: string, pairId: string): R<{ ok: true }>;
+  directSyncNow(targetId: string, pairId?: string): R<{ jobIds: string[] }>;
+  directSyncCancel(targetId: string, pairId?: string): R<{ cancelled: string[] }>;
+
+  /**
+   * Machine backups — a whole machine captured into a restic repository, with dated restore points.
+   *
+   * Every one of these addresses the daemon this window is currently connected to, which is also
+   * the daemon that will run restic: a machine backs ITSELF up. Configuring homeserver means pointing
+   * the connection switcher at homeserver first — its data never routes through this laptop.
+   */
+  machineBackups(): R<{ machines: MachineBackupStatus[] }>;
+  machineBackupCreate(input: MachineBackupCreateInput): R<{ machine: MachineBackupInfo }>;
+  /** `patch.enabled` is the pause switch. It RESUMES rather than restarting — see the ipc contract. */
+  machineBackupUpdate(machineId: string, patch: MachineBackupPatch): R<{ machine: MachineBackupInfo }>;
+  /** Forgets the configuration only. The repository and every restore point in it are left intact. */
+  machineBackupRemove(machineId: string): R<{ ok: true }>;
+  machineBackupNow(machineId: string): R<{ runId: string }>;
+  machineBackupCancel(machineId: string): R<{ cancelled: boolean }>;
+  /**
+   * List the repository's restore points.
+   *
+   * Deliberately its own call rather than a field on `status()`: listing a restic repository is a
+   * network round-trip over the single-core bridge, and `status()` is polled by every connected
+   * client. Ask for it when a user opens a machine's panel, never on a poll.
+   */
+  machineRestorePoints(
+    machineId: string,
+    limit?: number,
+  ): R<{ machineId: string; restorePoints: RestorePointInfo[] }>;
+
+  /**
+   * List ONE directory inside a restore point. Never recursive — a whole-partition snapshot holds
+   * millions of entries, so a client browses down rather than asking for the tree.
+   */
+  machineBrowse(
+    machineId: string,
+    snapshotId: string,
+    path?: string,
+  ): R<ControlResultMap['backup.browse']>;
+
+  /**
+   * Restore from a restore point.
+   *
+   * **`target` is a path on the daemon that owns the machine**, not on the machine showing this
+   * window — same rule as every machine-backup op, and why a restore needs no key to travel.
+   */
+  machineRestore(input: {
+    machineId: string;
+    snapshotId: string;
+    target: string;
+    include?: string[];
+    dryRun?: boolean;
+    verify?: boolean;
+    allowNonEmpty?: boolean;
+  }): R<{ restoreId: string; dryRun: boolean }>;
+
+  machineRestoreCancel(machineId: string): R<{ cancelled: boolean }>;
+
   conflicts(vaultId?: string): R<{ conflicts: SyncConflict[] }>;
   conflictResolve(
     vaultId: string,
@@ -389,7 +524,11 @@ export interface LowScrambleBridge {
   ): R<{ ok: true }>;
 
   settingsGet(): R<{ device: unknown; global: unknown }>;
-  settingsSet(patch: DeviceSettingsPatch): R<{ ok: true }>;
+  /**
+   * `restartRequired` names patched fields that are saved but NOT live yet (the binary paths a
+   * long-lived child was spawned from). Render it — "saved" and "in effect" are different facts.
+   */
+  settingsSet(patch: DeviceSettingsPatch): R<{ ok: true; restartRequired?: string[] }>;
 
   fsList(path: string): R<{ path: string; parent?: string; entries: FsEntry[] }>;
   fsRoots(): R<{ roots: FsEntry[] }>;

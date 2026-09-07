@@ -55,5 +55,4 @@ account-level key material.
 
 ## Reporting
 
-Please use GitHub's private security advisory feature to report vulnerabilities, rather than
-opening a public issue.
+Please use GitHub's private security advisory feature to report vulnerabilities.

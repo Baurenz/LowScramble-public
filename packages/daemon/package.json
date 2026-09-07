@@ -1,10 +1,12 @@
 {
   "name": "@lowscramble/daemon",
-  "version": "0.1.0",
+  "version": "0.3.2",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
+  "//prebuild": "Stamps this artefact with the commit + build time it was produced from. version.ts reads the result at runtime; it is gitignored, and a build without it simply reports itself unstamped.",
   "scripts": {
+    "prebuild": "node ../../scripts/build-stamp.mjs build-stamp.json",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsc -b && node --test \"dist/**/*.test.js\"",

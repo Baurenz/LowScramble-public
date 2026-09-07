@@ -4,7 +4,7 @@ import { parseCli, parseSettingsPatch, DEFAULT_ACTIVITY_LIMIT, type ParseContext
 import { resolveTarget } from './connect.js';
 import { UsageError, EXIT_USAGE, EXIT_UNREACHABLE, controlErrorExitCode } from './errors.js';
 
-const CTX: ParseContext = { cwd: '/home/user/work', env: {} };
+const CTX: ParseContext = { cwd: '/home/sam/work', env: {} };
 const ctxWith = (env: NodeJS.ProcessEnv): ParseContext => ({ cwd: CTX.cwd, env });
 
 function plan(argv: string[], ctx: ParseContext = CTX): ReturnType<typeof parseCli>['plan'] {
@@ -98,7 +98,7 @@ test('folder add absolutises a relative local path against the cwd', () => {
   assert.deepEqual(plan(['folder', 'add', 'v1', 'photos']), {
     kind: 'folder.add',
     vaultId: 'v1',
-    localPath: '/home/user/work/photos',
+    localPath: '/home/sam/work/photos',
   });
   assert.deepEqual(plan(['folder', 'add', 'v1', '/srv/photos', '--remote', 'pics', '--mode', 'backup']), {
     kind: 'folder.add',
@@ -177,7 +177,7 @@ test('activity limit defaults and validates', () => {
 // ── settings ─────────────────────────────────────────────────────────────────
 
 test('settings set coerces values into a typed patch', () => {
-  assert.deepEqual(parseSettingsPatch('deviceName', 'example-host'), { deviceName: 'example-host' });
+  assert.deepEqual(parseSettingsPatch('deviceName', 'homeserver'), { deviceName: 'homeserver' });
   assert.deepEqual(parseSettingsPatch('autoSyncEnabled', 'off'), { autoSyncEnabled: false });
   assert.deepEqual(parseSettingsPatch('auto-sync-enabled', 'yes'), { autoSyncEnabled: true });
   assert.deepEqual(parseSettingsPatch('launchAtLogin', 'true'), { launchAtLogin: true });

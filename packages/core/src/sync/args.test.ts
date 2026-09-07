@@ -22,9 +22,9 @@ import {
 } from './args.js';
 import { DEFAULT_EXCLUDES } from '../vaults/types.js';
 
-const LOCAL = '/home/user/Photos';
+const LOCAL = '/home/sam/Photos';
 const REMOTE = 'v_9f1c:photos';
-const WORKDIR = '/home/user/.config/scramblesync/state/vault-1/pair-1';
+const WORKDIR = '/home/sam/.config/scramblesync/state/vault-1/pair-1';
 
 /** `--exclude a --exclude b …` for the merged default set, so the tests stay readable. */
 function defaultExcludeArgs(extra: readonly string[] = []): string[] {
@@ -384,6 +384,68 @@ describe('buildBackupArgs — mode: backup (one-way, non-destructive)', () => {
     );
     assert.throws(() => backupDirFor('v_9f1c', '/', '2026-07-22'), SyncArgsError);
     assert.equal(backupDirFor('v_9f1c', 'a/b', '2026-07-22'), 'v_9f1c:_trash/2026-07-22/a/b');
+  });
+
+  it('parks the trash under trashRoot when the remote is not scoped to what we manage', () => {
+    // A direct SSH target's remote IS the whole filesystem root — on a Synology, the volume root
+    // beside the shares. The trash has to land inside the folder we actually manage instead.
+    assert.equal(
+      backupDirFor('d_abc', 'share/PRIMARY_SHARE', '2026-08-15', 'share'),
+      'd_abc:share/_trash/2026-08-15/PRIMARY_SHARE',
+    );
+    assert.equal(
+      backupDirFor('d_abc', 'dj-library/engine-library', '2026-08-15', 'dj-library'),
+      'd_abc:dj-library/_trash/2026-08-15/engine-library',
+    );
+    // A subpath outside the root keeps its full shape rather than being silently re-rooted.
+    assert.equal(
+      backupDirFor('d_abc', 'elsewhere/thing', '2026-08-15', 'base'),
+      'd_abc:base/_trash/2026-08-15/elsewhere/thing',
+    );
+    // Empty root is the vault default and must be byte-identical to the pre-existing behaviour.
+    assert.equal(backupDirFor('v_9f1c', 'a/b', '2026-07-22', ''), 'v_9f1c:_trash/2026-07-22/a/b');
+  });
+
+  it('refuses a pair mapped to its own trash root — the trash would sit inside the destination', () => {
+    assert.throws(
+      () => backupDirFor('d_abc', 'share', '2026-08-15', 'share'),
+      SyncArgsError,
+    );
+    // The non-obvious direction: the root is a DESCENDANT of the pair, so the computed trash
+    // (`dj-library/backups/_trash/…`) lands inside the pair's own destination (`dj-library`).
+    // Checking only `subpath === root` let this through to rclone's own exit-7 abort.
+    assert.throws(
+      () => backupDirFor('d_abc', 'dj-library', '2026-08-16', 'dj-library/backups'),
+      SyncArgsError,
+    );
+    // A shared PREFIX that is not a path segment is not an overlap and must still be allowed.
+    assert.equal(
+      backupDirFor('d_abc', 'Photography/x', '2026-08-16', 'Photo'),
+      'd_abc:Photo/_trash/2026-08-16/Photography/x',
+    );
+    assert.throws(
+      () =>
+        buildBackupArgs({
+          localPath: LOCAL,
+          remoteName: 'd_abc',
+          remoteSubpath: 'share',
+          trashRoot: 'share',
+        }),
+      SyncArgsError,
+    );
+  });
+
+  it('emits the trashRoot-scoped --backup-dir on the finished argv', () => {
+    const args = buildBackupArgs({
+      localPath: LOCAL,
+      remoteName: 'd_abc',
+      remoteSubpath: 'share/PRIMARY_SHARE',
+      trashDate: '2026-08-15',
+      trashRoot: 'share',
+    });
+    const at = args.indexOf('--backup-dir');
+    assert.notEqual(at, -1);
+    assert.equal(args[at + 1], 'd_abc:share/_trash/2026-08-15/PRIMARY_SHARE');
   });
 
   it('treats --max-delete as a COUNT here (plain rclone sync semantics)', () => {

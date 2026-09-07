@@ -22,13 +22,13 @@ const F = {
   conflictWarning:
     '{"time":"2026-07-22T18:36:36.111583595Z","level":"notice","msg":"- \\u001b[34mWARNING\\u001b[0m  \\u001b[35mNew or changed in both paths\\u001b[0m       - \\u001b[36mf0.txt\\u001b[0m","source":"bisync/deltas.go:391"}',
   renamePath1:
-    '{"time":"2026-07-22T18:36:36.111636927Z","level":"notice","msg":"- \\u001b[36mPath1\\u001b[0m    \\u001b[35mRenaming Path1 copy\\u001b[0m                - \\u001b[36m/home/user/Photos/f0.txt.conflict1\\u001b[0m","source":"bisync/resolve.go:318"}',
+    '{"time":"2026-07-22T18:36:36.111636927Z","level":"notice","msg":"- \\u001b[36mPath1\\u001b[0m    \\u001b[35mRenaming Path1 copy\\u001b[0m                - \\u001b[36m/home/sam/Photos/f0.txt.conflict1\\u001b[0m","source":"bisync/resolve.go:318"}',
   renamePath2:
-    '{"time":"2026-07-22T18:36:36.111964267Z","level":"notice","msg":"- \\u001b[34mPath2\\u001b[0m    \\u001b[35mRenaming Path2 copy\\u001b[0m                - \\u001b[36m/home/user/Photos/f0.txt.conflict2\\u001b[0m","source":"bisync/resolve.go:318"}',
+    '{"time":"2026-07-22T18:36:36.111964267Z","level":"notice","msg":"- \\u001b[34mPath2\\u001b[0m    \\u001b[35mRenaming Path2 copy\\u001b[0m                - \\u001b[36m/home/sam/Photos/f0.txt.conflict2\\u001b[0m","source":"bisync/resolve.go:318"}',
   bisyncSuccessful:
     '{"time":"2026-07-22T18:36:36.115239192Z","level":"info","msg":"\\u001b[32mBisync successful\\u001b[0m","source":"bisync/operations.go:218"}',
   tooManyDeletes:
-    '{"time":"2026-07-22T18:36:36.230200111Z","level":"error","msg":"too many deletes (>50%, 6 of 11) on Path1 \\"/home/user/Photos/\\". Run with --force if desired.","object":"Safety abort","objectType":"string","source":"bisync/deltas.go:557"}',
+    '{"time":"2026-07-22T18:36:36.230200111Z","level":"error","msg":"too many deletes (>50%, 6 of 11) on Path1 \\"/home/sam/Photos/\\". Run with --force if desired.","object":"Safety abort","objectType":"string","source":"bisync/deltas.go:557"}',
   abortPleaseRetry:
     '{"time":"2026-07-22T18:36:36.230230812Z","level":"notice","msg":"\\u001b[31mBisync aborted. Please try again.\\u001b[0m","source":"bisync/operations.go:215"}',
   failedTooManyDeletes:
@@ -44,7 +44,7 @@ const F = {
   checkFileCheckFailed:
     '{"time":"2026-07-22T18:36:36.584065982Z","level":"error","msg":"\\u001b[31mBisync critical error: check file check failed\\u001b[0m","source":"bisync/operations.go:209"}',
   emptyPath1:
-    '{"time":"2026-07-22T18:36:36.458394819Z","level":"error","msg":"Empty current Path1 listing. Cannot sync to an empty directory: /home/user/.config/scramblesync/state/v/p/x.path1.lst-new","source":"bisync/listing.go:406"}',
+    '{"time":"2026-07-22T18:36:36.458394819Z","level":"error","msg":"Empty current Path1 listing. Cannot sync to an empty directory: /home/sam/.config/scramblesync/state/v/p/x.path1.lst-new","source":"bisync/listing.go:406"}',
   retryableAbort:
     '{"time":"2026-07-22T18:49:38.342363195Z","level":"error","msg":"\\u001b[33mBisync aborted. Error is retryable without --resync due to --resilient mode.\\u001b[0m","source":"bisync/operations.go:201"}',
   copiedNew:
@@ -117,12 +117,12 @@ describe('classifyLogRecord', () => {
     assert.deepEqual(classify(F.renamePath1), {
       kind: 'conflict-rename',
       side: 1,
-      absolutePath: '/home/user/Photos/f0.txt.conflict1',
+      absolutePath: '/home/sam/Photos/f0.txt.conflict1',
     });
     assert.deepEqual(classify(F.renamePath2), {
       kind: 'conflict-rename',
       side: 2,
-      absolutePath: '/home/user/Photos/f0.txt.conflict2',
+      absolutePath: '/home/sam/Photos/f0.txt.conflict2',
     });
   });
 

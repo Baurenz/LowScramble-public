@@ -164,10 +164,28 @@ const SETTINGS_KEYS: Record<string, keyof DeviceSettingsPatch> = {
   dailyuploadpercent: 'quotaCeilingFraction',
   'daily-upload-percent': 'quotaCeilingFraction',
   quotaceilingfraction: 'quotaCeilingFraction',
+  // Where the three external binaries live, for a service manager whose PATH does not include the
+  // package manager's shim directory — the same trap `systemd/launch.sh` exists for. Settable from
+  // here precisely because the machine that needs them set is usually the headless one.
+  rclonepath: 'rclonePath',
+  'rclone-path': 'rclonePath',
+  scrambleclipath: 'scrambleCliPath',
+  'scramble-cli-path': 'scrambleCliPath',
+  resticpath: 'resticPath',
+  'restic-path': 'resticPath',
 };
 
 export function settingsKeyNames(): string[] {
-  return ['deviceName', 'bandwidthKiBps', 'autoSyncEnabled', 'launchAtLogin', 'dailyUploadPercent'];
+  return [
+    'deviceName',
+    'bandwidthKiBps',
+    'autoSyncEnabled',
+    'launchAtLogin',
+    'dailyUploadPercent',
+    'rclonePath',
+    'scrambleCliPath',
+    'resticPath',
+  ];
 }
 
 function parseBoolValue(value: string, key: string): boolean {
@@ -208,7 +226,27 @@ export function parseSettingsPatch(key: string, value: string): DeviceSettingsPa
       // so every large folder would be held with nothing on offer but "dismiss".
       return { quotaCeilingFraction: percent / 100 };
     }
+    case 'rclonePath':
+      return { rclonePath: parseBinaryPath(value) };
+    case 'scrambleCliPath':
+      return { scrambleCliPath: parseBinaryPath(value) };
+    case 'resticPath':
+      return { resticPath: parseBinaryPath(value) };
   }
+}
+
+/**
+ * A binary path, or the words that mean "go back to resolving it via `PATH`".
+ *
+ * The same "no limit" idiom `bandwidthKiBps` uses above, for the same reason: clearing a setting
+ * has to be expressible on a command line where every value is a string, and `settings set
+ * resticPath ""` is awkward to type and easy to get eaten by a shell. Absoluteness is checked by
+ * the daemon, not here — one definition of the rule, and it is the side that has to spawn the thing.
+ */
+function parseBinaryPath(value: string): string | null {
+  return ['none', 'null', 'default', 'path', ''].includes(value.trim().toLowerCase())
+    ? null
+    : value.trim();
 }
 
 function arg(args: readonly string[], i: number, name: string, usage: string): string {

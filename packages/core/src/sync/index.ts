@@ -26,6 +26,7 @@
 
 export * from './types.js';
 export * from './args.js';
+export * from './folderSize.js';
 export * from './logParse.js';
 export * from './runner.js';
 export * from './ConflictStore.js';

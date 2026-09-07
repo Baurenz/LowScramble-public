@@ -15,14 +15,14 @@ import { configPaths, configRoot } from '@lowscramble/core';
 import { DaemonUsageError, parseDaemonArgs, resolveControlToken, USAGE } from './config.js';
 import { Daemon } from './daemon.js';
 import { Logger } from './logging.js';
-import { DAEMON_VERSION } from './version.js';
+import { DAEMON_BUILD, DAEMON_VERSION } from './version.js';
 
 export { Daemon } from './daemon.js';
 export { createControlHandler, CONTROL_OPS } from './handler.js';
 export type { DaemonPorts } from './ports.js';
 export { Logger, nullLogger } from './logging.js';
 export { parseDaemonArgs, resolveControlToken } from './config.js';
-export { DAEMON_VERSION } from './version.js';
+export { DAEMON_BUILD, DAEMON_VERSION } from './version.js';
 
 /** Grace period for an orderly shutdown before the process exits regardless. */
 const SHUTDOWN_TIMEOUT_MS = 20_000;
@@ -40,7 +40,18 @@ async function main(argv: readonly string[]): Promise<number> {
     return 0;
   }
   if (config.version) {
+    // The bare version stays on the FIRST line, alone, because that is what anything already
+    // parsing this output reads. The build stamp is additive on a second line — with every
+    // workspace now sharing one version number, it is the only way to tell two 0.3.0 daemons
+    // apart, which is exactly the situation a tailnet of machines produces.
     process.stdout.write(`${DAEMON_VERSION}\n`);
+    process.stdout.write(
+      DAEMON_BUILD === undefined
+        ? 'built: unstamped (no build-stamp.json — this artefact was not produced by `npm run build`)\n'
+        : `built ${DAEMON_BUILD.builtAt} from ${DAEMON_BUILD.commit}${
+            DAEMON_BUILD.dirty === true ? ' (uncommitted changes)' : ''
+          }\n`,
+    );
     return 0;
   }
 

@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { FolderPair, Vault } from '@lowscramble/core';
+import type { DirectFolderPair, DirectTarget, FolderPair, Vault } from '@lowscramble/core';
 import type {
   ControlOp,
   ControlRequest,
   ControlResponse,
   DaemonStatus,
+  DeviceSettingsPatch,
+  MachineBackupInfo,
+  MachineBackupStatus,
   VaultCreateInput,
 } from '@lowscramble/ipc';
 import { CONTROL_OPS, createControlHandler } from './handler.js';
@@ -35,6 +38,48 @@ const PAIR: FolderPair = {
   mode: 'sync',
   enabled: true,
   excludes: [],
+};
+
+const DIRECT_TARGET: DirectTarget = {
+  id: 't1',
+  displayName: 'homeserver',
+  host: '100.80.0.42',
+  sshUser: 'sam',
+  sshKeyPath: '/home/test/.ssh/id_rsa',
+  defaultRemoteBasePath: '',
+  createdAt: '2026-08-15T10:00:00.000Z',
+  updatedAt: '2026-08-15T10:00:00.000Z',
+};
+
+const DIRECT_PAIR: DirectFolderPair = {
+  id: 'dp1',
+  targetId: 't1',
+  localPath: '/data/dj',
+  remoteSubpath: 'dj-library',
+  enabled: true,
+  excludes: [],
+};
+
+const MACHINE_INFO: MachineBackupInfo = {
+  id: 'm1',
+  displayName: 'Workstation (Windows)',
+  os: 'windows',
+  repoPath: 'machine-backups/workstation-windows',
+  sourcePaths: ['C:/'],
+  excludes: [],
+  enabled: true,
+  dailyBudgetBytes: 68 * 1024 ** 3,
+  reserveBytes: 2 * 1024 ** 3,
+  retention: { keepDaily: 3, keepWeekly: 2 },
+  executor: { kind: 'self' },
+  createdAt: '2026-08-16T10:00:00.000Z',
+  updatedAt: '2026-08-16T10:00:00.000Z',
+};
+
+const MACHINE_STATUS: MachineBackupStatus = {
+  ...MACHINE_INFO,
+  executedBy: 'testhost',
+  protection: 'none',
 };
 
 const STATUS: DaemonStatus = {
@@ -69,10 +114,35 @@ function fakePorts(overrides: Partial<DaemonPorts> = {}): DaemonPorts {
     resync: async () => 'job-2',
     decideQuotaPlan: async () => ({ accepted: true as const }),
     stopStaging: async () => undefined,
+    listDirectTargets: async () => [{ ...DIRECT_TARGET, folders: [] }],
+    createDirectTarget: async () => DIRECT_TARGET,
+    updateDirectTarget: async () => DIRECT_TARGET,
+    removeDirectTarget: async () => undefined,
+    addDirectFolder: async () => DIRECT_PAIR,
+    updateDirectFolder: async () => DIRECT_PAIR,
+    removeDirectFolder: async () => undefined,
+    directSyncNow: async () => ['job-3'],
+    directCancelSync: async () => ['job-3'],
+    listMachineBackups: async () => [MACHINE_STATUS],
+    createMachineBackup: async () => MACHINE_INFO,
+    updateMachineBackup: async () => MACHINE_INFO,
+    removeMachineBackup: async () => undefined,
+    runMachineBackup: async () => 'run-1',
+    cancelMachineBackup: async () => true,
+    listRestorePoints: async () => [],
+    browseRestorePoint: async () => ({
+      machineId: 'm1',
+      snapshotId: 'abcdef12',
+      path: '/',
+      displayPath: '/',
+      entries: [],
+    }),
+    restoreFromBackup: async () => ({ restoreId: 'r1', dryRun: false, target: '/tmp/restore' }),
+    cancelRestore: async () => true,
     listConflicts: () => [],
     resolveConflict: async () => undefined,
     getSettings: () => ({ device: {}, global: {} }),
-    patchSettings: async () => undefined,
+    patchSettings: async () => ({ ok: true }) as const,
     listDirectory: async (path) => ({ path, entries: [] }),
     listRoots: async () => [],
     listActivity: () => [],
@@ -110,6 +180,36 @@ const REQUESTS: Record<ControlOp, ControlRequest> = {
   'sync.resync': { op: 'sync.resync', vaultId: 'v1', pairId: 'p1' },
   'sync.decide': { op: 'sync.decide', vaultId: 'v1', pairId: 'p1', choice: 'dismiss' },
   'sync.unstage': { op: 'sync.unstage', vaultId: 'v1', pairId: 'p1' },
+  'direct.target.list': { op: 'direct.target.list' },
+  'direct.target.create': {
+    op: 'direct.target.create',
+    input: { displayName: 'homeserver', host: '100.80.0.42', sshUser: 'sam', sshKeyPath: '/home/test/.ssh/id_rsa' },
+  },
+  'direct.target.update': { op: 'direct.target.update', targetId: 't1', patch: { displayName: 'homeserver 2' } },
+  'direct.target.remove': { op: 'direct.target.remove', targetId: 't1' },
+  'direct.folder.add': { op: 'direct.folder.add', input: { targetId: 't1', localPath: '/data/dj' } },
+  'direct.folder.update': { op: 'direct.folder.update', targetId: 't1', pairId: 'dp1', patch: { enabled: false } },
+  'direct.folder.remove': { op: 'direct.folder.remove', targetId: 't1', pairId: 'dp1' },
+  'direct.sync.now': { op: 'direct.sync.now', targetId: 't1' },
+  'direct.sync.cancel': { op: 'direct.sync.cancel', targetId: 't1' },
+  'backup.list': { op: 'backup.list' },
+  'backup.create': {
+    op: 'backup.create',
+    input: { displayName: 'Workstation (Windows)', os: 'windows', sourcePaths: ['C:/'] },
+  },
+  'backup.update': { op: 'backup.update', machineId: 'm1', patch: { enabled: false } },
+  'backup.remove': { op: 'backup.remove', machineId: 'm1' },
+  'backup.now': { op: 'backup.now', machineId: 'm1' },
+  'backup.cancel': { op: 'backup.cancel', machineId: 'm1' },
+  'backup.restorePoints': { op: 'backup.restorePoints', machineId: 'm1' },
+  'backup.browse': { op: 'backup.browse', machineId: 'm1', snapshotId: 'abcdef12' },
+  'backup.restore': {
+    op: 'backup.restore',
+    machineId: 'm1',
+    snapshotId: 'abcdef12',
+    target: process.platform === 'win32' ? 'C:\\restore' : '/tmp/restore',
+  },
+  'backup.restore.cancel': { op: 'backup.restore.cancel', machineId: 'm1' },
   'conflict.list': { op: 'conflict.list' },
   'conflict.resolve': { op: 'conflict.resolve', vaultId: 'v1', pairId: 'p1', path: 'a.txt', keep: 'local' },
   'settings.get': { op: 'settings.get' },
@@ -210,7 +310,7 @@ void test('an unrecognised error never leaks its message, only a reference', asy
   const handle = createControlHandler({
     ports: fakePorts({
       listVaults: () => {
-        throw new Error('ENOENT: /home/user/.config/scramblesync/keystore.enc is unreadable');
+        throw new Error('ENOENT: /home/sam/.config/scramblesync/keystore.enc is unreadable');
       },
     }),
     logger: spy,
@@ -225,7 +325,7 @@ void test('an unrecognised error never leaks its message, only a reference', asy
 });
 
 void test('an errno error does not echo the path it failed on', async () => {
-  const err = Object.assign(new Error("ENOENT: no such file or directory, open '/home/user/secret'"), {
+  const err = Object.assign(new Error("ENOENT: no such file or directory, open '/home/sam/secret'"), {
     code: 'ENOENT',
   });
   const handle = createControlHandler({
@@ -237,7 +337,7 @@ void test('an errno error does not echo the path it failed on', async () => {
   });
   const response = await handle({ op: 'vault.list' });
   assert.equal(response.error?.code, 'not_found');
-  assert.ok(!(response.error?.message ?? '').includes('/home/user/secret'));
+  assert.ok(!(response.error?.message ?? '').includes('/home/sam/secret'));
 });
 
 // ── validation ───────────────────────────────────────────────────────────────
@@ -318,6 +418,52 @@ void test('excludes are bounded', async () => {
   assert.equal(response.error?.code, 'bad_request');
 });
 
+void test('a machine backup may not be given a zero reserve or a zero budget', async () => {
+  // Regression: both bounds started at 0, so `reserveBytes: 0` — what an empty number field posts —
+  // was accepted end to end and silently deleted the 2 GB hard stop that keeps a 681 GB seed out of
+  // `DailyUploadQuotaExceeded`, a NON-retryable 403 that takes every vault sync on the account down
+  // with it for the rest of the window. A zero budget is refused too: that machine never runs again
+  // and says only "waiting for quota", which is invisible until the day it is needed.
+  let touched = false;
+  const handle = createControlHandler({
+    ports: fakePorts({
+      createMachineBackup: async () => {
+        touched = true;
+        return MACHINE_INFO;
+      },
+      updateMachineBackup: async () => {
+        touched = true;
+        return MACHINE_INFO;
+      },
+    }),
+  });
+  const create = { displayName: 'Workstation (Windows)', os: 'windows' as const, sourcePaths: ['C:/'] };
+  const bad: ControlRequest[] = [
+    { op: 'backup.create', input: { ...create, reserveBytes: 0 } },
+    { op: 'backup.create', input: { ...create, dailyBudgetBytes: 0 } },
+    // A reserve below the settled 2 GB floor is refused as well: the brake only samples the
+    // account figure once a minute, so a smaller one could not be enforced even if it were allowed.
+    { op: 'backup.create', input: { ...create, reserveBytes: 100 * 1024 ** 2 } },
+    { op: 'backup.update', machineId: 'm1', patch: { reserveBytes: 0 } },
+    { op: 'backup.update', machineId: 'm1', patch: { dailyBudgetBytes: 0 } },
+  ];
+  for (const request of bad) {
+    const response = await handle(request);
+    assert.equal(response.ok, false, `${JSON.stringify(request)} should have been rejected`);
+    // Rejected, never clamped: a silently-raised reserve would leave the caller believing it had
+    // turned the guard off, and the card would then disagree with what was sent.
+    assert.equal(response.error?.code, 'bad_request');
+  }
+  assert.equal(touched, false, 'a zeroed brake floor reached a port');
+
+  // The settled defaults still pass, so the floor did not become a wall.
+  const ok = await handle({
+    op: 'backup.create',
+    input: { ...create, reserveBytes: 2 * 1024 ** 3, dailyBudgetBytes: 68 * 1024 ** 3 },
+  });
+  assert.equal(ok.ok, true);
+});
+
 void test('daemon.shutdown defaults timeoutMs to two minutes when omitted', async () => {
   let seen: number | undefined;
   const handle = createControlHandler({
@@ -392,12 +538,107 @@ void test('a "clear the limit" null bandwidth survives validation as null', asyn
     ports: fakePorts({
       patchSettings: async (patch) => {
         seen = patch.bandwidthKiBps;
+        return { ok: true } as const;
       },
     }),
   });
   const response = await handle({ op: 'settings.set', patch: { bandwidthKiBps: null } });
   assert.equal(response.ok, true);
   assert.equal(seen, null);
+});
+
+// ── settings.set never accepts a write it will not perform ───────────────────
+//
+// Regression for a bug found live: `{op:'settings.set', patch:{device:{resticPath:'…'}}}` answered
+// `ok` and persisted nothing, because `settingsPatch()` rebuilds the patch field by field and
+// anything it does not name is dropped on the floor. The daemon could not find restic at all, and
+// the only working fix was a user-level environment variable.
+
+/**
+ * Absolute on the platform running the test. Not a constant: the validator normalises through the
+ * same `resolve()` the settings loader uses, and on Windows a POSIX-absolute path picks up the
+ * current drive letter — a real difference, not a quirk to assert around.
+ */
+const RESTIC_PATH = process.platform === 'win32' ? 'C:\\Tools\\restic\\restic.exe' : '/opt/homebrew/bin/restic';
+
+void test('settings.set persists resticPath instead of silently dropping it', async () => {
+  let seen: DeviceSettingsPatch | undefined;
+  const handle = createControlHandler({
+    ports: fakePorts({
+      patchSettings: async (patch) => {
+        seen = patch;
+        return { ok: true, restartRequired: [] } as const;
+      },
+    }),
+  });
+  const response = await handle({ op: 'settings.set', patch: { resticPath: RESTIC_PATH } });
+  assert.equal(response.ok, true);
+  assert.equal(seen?.resticPath, RESTIC_PATH);
+});
+
+void test('settings.set clears a binary path when told null', async () => {
+  let seen: DeviceSettingsPatch | undefined;
+  const handle = createControlHandler({
+    ports: fakePorts({
+      patchSettings: async (patch) => {
+        seen = patch;
+        return { ok: true } as const;
+      },
+    }),
+  });
+  const response = await handle({ op: 'settings.set', patch: { resticPath: null } });
+  assert.equal(response.ok, true);
+  assert.equal(seen?.resticPath, null, 'null must survive as null — "resolve via PATH"');
+});
+
+void test('settings.set refuses a relative binary path rather than resolving it against the cwd', async () => {
+  let reached = false;
+  const handle = createControlHandler({
+    ports: fakePorts({
+      patchSettings: async () => {
+        reached = true;
+        return { ok: true } as const;
+      },
+    }),
+  });
+  const response = await handle({ op: 'settings.set', patch: { resticPath: 'restic' } });
+  assert.equal(response.ok, false);
+  assert.equal(response.error?.code, 'bad_request');
+  assert.match(response.error?.message ?? '', /resticPath/);
+  assert.equal(reached, false);
+});
+
+void test('settings.set REJECTS a field it cannot set, naming it, instead of answering ok', async () => {
+  let reached = false;
+  const handle = createControlHandler({
+    ports: fakePorts({
+      patchSettings: async () => {
+        reached = true;
+        return { ok: true } as const;
+      },
+    }),
+  });
+  // The exact shape sent live: the caller nested the device settings one level too deep, and the
+  // old validator answered `ok` having written precisely nothing.
+  const response = await handle({
+    op: 'settings.set',
+    patch: { device: { resticPath: 'C:/restic/restic.exe' } } as unknown as DeviceSettingsPatch,
+  });
+  assert.equal(response.ok, false);
+  assert.equal(response.error?.code, 'bad_request');
+  assert.match(response.error?.message ?? '', /"device"/, 'the refusal must name the offending field');
+  assert.equal(reached, false, 'a patch that cannot be honoured must never reach the port');
+});
+
+void test('settings.set reports which patched fields are not live until a restart', async () => {
+  const handle = createControlHandler({
+    ports: fakePorts({
+      patchSettings: async () => ({ ok: true, restartRequired: ['rclonePath'] }) as const,
+    }),
+  });
+  const response = await handle({ op: 'settings.set', patch: { rclonePath: '/usr/local/bin/rclone' } });
+  assert.equal(response.ok, true);
+  assert.deepEqual((response.data as { restartRequired?: string[] }).restartRequired, ['rclonePath']);
 });
 
 // ── secrets ──────────────────────────────────────────────────────────────────

@@ -18,6 +18,7 @@ export interface ReadDeviceSettings {
   /** Read-only here: `DeviceSettingsPatch` cannot express these, so they are daemon-side config. */
   rclonePath?: string;
   scrambleCliPath?: string;
+  resticPath?: string;
 }
 
 export interface ReadGlobalSettings {
@@ -54,6 +55,7 @@ export function readDeviceSettings(raw: unknown): ReadDeviceSettings {
   const quotaCeilingFraction = num(source['quotaCeilingFraction']);
   const rclonePath = str(source['rclonePath']);
   const scrambleCliPath = str(source['scrambleCliPath']);
+  const resticPath = str(source['resticPath']);
   return {
     ...(deviceName !== undefined ? { deviceName } : {}),
     ...(bandwidthKiBps !== undefined ? { bandwidthKiBps } : {}),
@@ -62,6 +64,7 @@ export function readDeviceSettings(raw: unknown): ReadDeviceSettings {
     ...(quotaCeilingFraction !== undefined ? { quotaCeilingFraction } : {}),
     ...(rclonePath !== undefined ? { rclonePath } : {}),
     ...(scrambleCliPath !== undefined ? { scrambleCliPath } : {}),
+    ...(resticPath !== undefined ? { resticPath } : {}),
   };
 }
 

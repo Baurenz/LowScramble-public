@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, ChevronsUpDown, HardDrive, Laptop, Network, Server } from 'lucide-react';
+import { Check, ChevronsUpDown, HardDrive, Laptop, LayoutGrid, Network, Server, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import {
@@ -11,6 +11,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Led } from '@/components/primitives/Led';
+import { VersionTag } from '@/components/primitives/VersionTag';
 import { summariseDaemon } from '@/lib/daemonState';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/utils';
@@ -28,6 +29,8 @@ export function DeviceSwitcher(): React.JSX.Element {
   const connection = useAppStore((s) => s.connection);
   const status = useAppStore((s) => s.status);
   const progress = useAppStore((s) => s.progress);
+  const backupProgress = useAppStore((s) => s.backupProgress);
+  const backupSpeedBps = useAppStore((s) => s.backupSpeedBps);
   const refresh = useAppStore((s) => s.refresh);
   const setRoute = useAppStore((s) => s.setRoute);
 
@@ -40,7 +43,7 @@ export function DeviceSwitcher(): React.JSX.Element {
   const setActiveDevice = useAppStore((s) => s.setActiveDevice);
   const activeDeviceId = activeDevice?.id;
 
-  const totals = aggregate(status, progress);
+  const totals = aggregate(status, progress, backupProgress, backupSpeedBps);
   const summary = summariseDaemon(connection, status, totals);
   const remote = connection?.info.mode === 'tailscale';
   const activeHost = connection?.info.host;
@@ -77,8 +80,7 @@ export function DeviceSwitcher(): React.JSX.Element {
       const via = reachVia(d);
       if (via === undefined) return false;
       // A storage device is only "active" when its host is connected AND it is the device the user
-      // picked — otherwise driving a NAS's host daemon directly would light up the NAS's storage
-      // entry too.
+      // picked — otherwise driving homeserver directly would light up NasBox too.
       if (d.role === 'storage') return activeDeviceId === d.id;
       if (activeDeviceId !== undefined && activeDeviceId !== d.id) return false;
       return via.host === undefined ? !remote : remote && via.host === activeHost;
@@ -164,9 +166,17 @@ export function DeviceSwitcher(): React.JSX.Element {
         <button
           type="button"
           className="hover:bg-surface-2/60 border-line block w-full border-b px-4 py-3.5 text-left transition-colors"
-          title="Switch which device this window manages"
         >
-          <span className="eyebrow flex items-center justify-between">
+          {/*
+            The "switch device" hint sits on the eyebrow row rather than on the button, so that the
+            native title does not fire over the version below it — a browser shows the nearest
+            ancestor's title, which would race the version's own tooltip on exactly the hover the
+            user is trying to make.
+          */}
+          <span
+            className="eyebrow flex items-center justify-between"
+            title="Switch which device this window manages"
+          >
             {activeDevice?.role === 'storage' ? 'Storage device' : remote ? 'Tailnet device' : 'This device'}
             <ChevronsUpDown className="text-ink-3 size-3" aria-hidden="true" />
           </span>
@@ -178,10 +188,46 @@ export function DeviceSwitcher(): React.JSX.Element {
                 (remote ? (activeHost ?? 'unconfigured') : 'this device')}
             </span>
           </span>
-          <span className="text-ink-3 mt-1 block truncate text-2xs">
-            {activeDevice?.role === 'storage' && activeDevice.via !== undefined
-              ? `via ${hostLabel(devices, activeDevice.via.host)} · ${activeDevice.via.rootPath}`
-              : `${summary.label}${status !== undefined ? ` · ${status.platform} · v${status.version}` : ''}`}
+          {/*
+            The version on this line is the DAEMON's, and the daemon may be on another machine and
+            another build than this app — so it is labelled `daemon`, not left as a bare number
+            under an app that has a version of its own. Hovering it says which build it is.
+          */}
+          <span className="text-ink-3 mt-1 flex min-w-0 items-baseline gap-1 text-2xs">
+            {activeDevice?.role === 'storage' && activeDevice.via !== undefined ? (
+              <span className="min-w-0 truncate">
+                via {hostLabel(devices, activeDevice.via.host)} · {activeDevice.via.rootPath}
+              </span>
+            ) : (
+              <>
+                {/*
+                  `min-w-0` on the shrinkable parts and `shrink-0` on the version: a flex item will
+                  not shrink below its content without it, so without these the rail's widest state
+                  ("Needs a decision · win32 · daemon v0.3.0") overflows a 228 px column. The
+                  version is the one part that must survive whole — a half-printed version number
+                  is worse than none, and it is what this whole line exists to state.
+                */}
+                <span className="min-w-0 truncate">{summary.label}</span>
+                {status !== undefined ? (
+                  <>
+                    <span aria-hidden="true" className="shrink-0">
+                      ·
+                    </span>
+                    <span className="min-w-0 truncate">{status.platform}</span>
+                    <span aria-hidden="true" className="shrink-0">
+                      ·
+                    </span>
+                    <VersionTag
+                      label="Daemon"
+                      lead="daemon"
+                      version={status.version}
+                      build={status.build}
+                      className="shrink-0"
+                    />
+                  </>
+                ) : null}
+              </>
+            )}
           </span>
         </button>
       </DropdownMenuTrigger>
@@ -204,6 +250,14 @@ export function DeviceSwitcher(): React.JSX.Element {
           ))
         )}
         <DropdownMenuSeparator />
+        <DropdownMenuItem className="text-2xs" onSelect={() => setRoute('backups')}>
+          <ShieldCheck className="size-3.5" aria-hidden="true" />
+          Backups — every machine…
+        </DropdownMenuItem>
+        <DropdownMenuItem className="text-2xs" onSelect={() => setRoute('overview')}>
+          <LayoutGrid className="size-3.5" aria-hidden="true" />
+          Overview — every device at once…
+        </DropdownMenuItem>
         <DropdownMenuItem className="text-2xs" onSelect={() => setRoute('settings')}>
           <Network className="size-3.5" aria-hidden="true" />
           Connection settings…

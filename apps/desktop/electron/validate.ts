@@ -1,5 +1,22 @@
 import type { CryptOptions, VaultEncryption, VaultMode } from '@lowscramble/core';
-import type { DeviceSettingsPatch, FolderPatch, QuotaChoice, VaultPatch } from '@lowscramble/ipc';
+// Values: the machine-backup brake floors, imported rather than re-typed so this gate and the
+// daemon's can never disagree about what a legal budget/reserve is.
+import { MIN_DAILY_BUDGET_BYTES, MIN_RESERVE_BYTES } from '@lowscramble/core';
+import type {
+  BackupRetention,
+  DeviceSettingsPatch,
+  DirectFolderAddInput,
+  DirectFolderPatch,
+  DirectTargetCreateInput,
+  DirectTargetPatch,
+  FolderPatch,
+  MachineBackupCreateInput,
+  MachineBackupExecutor,
+  MachineBackupPatch,
+  MachineOs,
+  QuotaChoice,
+  VaultPatch,
+} from '@lowscramble/ipc';
 
 /**
  * Argument validation for everything arriving from the renderer.
@@ -161,8 +178,239 @@ export function folderPatch(value: unknown, name: string): FolderPatch {
   };
 }
 
+// ── direct sync targets ──────────────────────────────────────────────────────
+
+export function directTargetCreateInput(value: unknown, name: string): DirectTargetCreateInput {
+  const obj = record(value, name);
+  const port = optInt(obj['port'], `${name}.port`, 1, 65535);
+  const knownHostsFile =
+    obj['knownHostsFile'] === undefined ? undefined : fsPath(obj['knownHostsFile'], `${name}.knownHostsFile`);
+  const basePath =
+    obj['defaultRemoteBasePath'] === undefined
+      ? undefined
+      : fsPath(obj['defaultRemoteBasePath'], `${name}.defaultRemoteBasePath`);
+  const localMirrorUnc = optStr(obj['localMirrorUnc'], `${name}.localMirrorUnc`, 512);
+  return {
+    displayName: str(obj['displayName'], `${name}.displayName`, 128),
+    host: str(obj['host'], `${name}.host`, 256),
+    sshUser: str(obj['sshUser'], `${name}.sshUser`, 128),
+    ...(port !== undefined ? { port } : {}),
+    sshKeyPath: fsPath(obj['sshKeyPath'], `${name}.sshKeyPath`),
+    ...(knownHostsFile !== undefined ? { knownHostsFile } : {}),
+    ...(basePath !== undefined ? { defaultRemoteBasePath: basePath } : {}),
+    ...(localMirrorUnc !== undefined ? { localMirrorUnc } : {}),
+  };
+}
+
+export function directTargetPatch(value: unknown, name: string): DirectTargetPatch {
+  const obj = record(value, name);
+  const displayName = optStr(obj['displayName'], `${name}.displayName`, 128);
+  const host = optStr(obj['host'], `${name}.host`, 256);
+  const sshUser = optStr(obj['sshUser'], `${name}.sshUser`, 128);
+  // `null` clears back to the default; only a real value is range-checked.
+  const port = obj['port'] === null ? null : optInt(obj['port'], `${name}.port`, 1, 65535);
+  const sshKeyPath = obj['sshKeyPath'] === undefined ? undefined : fsPath(obj['sshKeyPath'], `${name}.sshKeyPath`);
+  const knownHostsFile =
+    obj['knownHostsFile'] === null
+      ? null
+      : obj['knownHostsFile'] === undefined
+        ? undefined
+        : fsPath(obj['knownHostsFile'], `${name}.knownHostsFile`);
+  const basePath =
+    obj['defaultRemoteBasePath'] === undefined
+      ? undefined
+      : fsPath(obj['defaultRemoteBasePath'], `${name}.defaultRemoteBasePath`);
+  const localMirrorUnc =
+    obj['localMirrorUnc'] === null
+      ? null
+      : obj['localMirrorUnc'] === undefined
+        ? undefined
+        : optStr(obj['localMirrorUnc'], `${name}.localMirrorUnc`, 512);
+  return {
+    ...(displayName !== undefined ? { displayName } : {}),
+    ...(host !== undefined ? { host } : {}),
+    ...(sshUser !== undefined ? { sshUser } : {}),
+    ...(port !== undefined ? { port } : {}),
+    ...(sshKeyPath !== undefined ? { sshKeyPath } : {}),
+    ...(knownHostsFile !== undefined ? { knownHostsFile } : {}),
+    ...(basePath !== undefined ? { defaultRemoteBasePath: basePath } : {}),
+    ...(localMirrorUnc !== undefined ? { localMirrorUnc } : {}),
+  };
+}
+
+export function directFolderAddInput(value: unknown, name: string): DirectFolderAddInput {
+  const obj = record(value, name);
+  const remoteSubpath =
+    obj['remoteSubpath'] === undefined ? undefined : fsPath(obj['remoteSubpath'], `${name}.remoteSubpath`);
+  const excludes = optStrArray(obj['excludes'], `${name}.excludes`);
+  const enabled = optBool(obj['enabled'], `${name}.enabled`);
+  return {
+    targetId: id(obj['targetId'], `${name}.targetId`),
+    localPath: fsPath(obj['localPath'], `${name}.localPath`),
+    ...(remoteSubpath !== undefined ? { remoteSubpath } : {}),
+    ...(excludes !== undefined ? { excludes } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+  };
+}
+
+export function directFolderPatch(value: unknown, name: string): DirectFolderPatch {
+  const obj = record(value, name);
+  const enabled = optBool(obj['enabled'], `${name}.enabled`);
+  const excludes = optStrArray(obj['excludes'], `${name}.excludes`);
+  const remoteSubpath =
+    obj['remoteSubpath'] === undefined ? undefined : fsPath(obj['remoteSubpath'], `${name}.remoteSubpath`);
+  return {
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(excludes !== undefined ? { excludes } : {}),
+    ...(remoteSubpath !== undefined ? { remoteSubpath } : {}),
+  };
+}
+
+// ── machine backups ──────────────────────────────────────────────────────────
+
+/** Mirrors the daemon's own ceilings so an obviously-bad value is refused before it crosses. */
+const MAX_SOURCE_PATHS = 64;
+const MAX_BACKUP_BYTES = 1024 ** 4;
+const MAX_RETENTION_COUNT = 3650;
+
+export function machineOs(value: unknown, name: string): MachineOs {
+  if (value !== 'windows' && value !== 'linux' && value !== 'macos' && value !== 'other') {
+    throw new ValidationError(`${name} must be "windows", "linux", "macos" or "other"`);
+  }
+  return value;
+}
+
+/**
+ * Source paths for a machine backup.
+ *
+ * Deliberately just `fsPath` per entry, with no "must not be a filesystem root" rule: capturing
+ * `C:\` is the entire point of the feature, and the daemon owns the real policy anyway — it may be
+ * running on a different OS than the window.
+ */
+function sourcePaths(value: unknown, name: string): string[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new ValidationError(`${name} must be a non-empty array of absolute paths`);
+  }
+  if (value.length > MAX_SOURCE_PATHS) throw new ValidationError(`${name} has too many entries`);
+  return value.map((entry, i) => fsPath(entry, `${name}[${String(i)}]`));
+}
+
+function retention(value: unknown, name: string): BackupRetention | undefined {
+  if (value === undefined) return undefined;
+  const obj = record(value, name);
+  return {
+    keepDaily: int(obj['keepDaily'], `${name}.keepDaily`, 0, MAX_RETENTION_COUNT),
+    keepWeekly: int(obj['keepWeekly'], `${name}.keepWeekly`, 0, MAX_RETENTION_COUNT),
+  };
+}
+
+/**
+ * Who runs restic, and whose name the snapshots carry.
+ *
+ * `mounted` is the NAS case — homeserver executes, the NAS owns the restore points — so `snapshotHost`
+ * is required rather than defaulted: left to restic's own default the snapshots would be filed
+ * under the executor, and moving the executor later would orphan the whole chain.
+ */
+function machineExecutor(value: unknown, name: string): MachineBackupExecutor | undefined {
+  if (value === undefined) return undefined;
+  const obj = record(value, name);
+  if (obj['kind'] === 'self') return { kind: 'self' };
+  if (obj['kind'] !== 'mounted') throw new ValidationError(`${name}.kind must be "self" or "mounted"`);
+  return {
+    kind: 'mounted',
+    snapshotHost: str(obj['snapshotHost'], `${name}.snapshotHost`, 200),
+    mountPath: fsPath(obj['mountPath'], `${name}.mountPath`),
+  };
+}
+
+export function machineBackupCreateInput(value: unknown, name: string): MachineBackupCreateInput {
+  const obj = record(value, name);
+  const repoPath = obj['repoPath'] === undefined ? undefined : fsPath(obj['repoPath'], `${name}.repoPath`);
+  const excludes = optStrArray(obj['excludes'], `${name}.excludes`);
+  const enabled = optBool(obj['enabled'], `${name}.enabled`);
+  // Not 0: a zero reserve deletes the hard stop that keeps a whole-machine seed out of the
+  // non-retryable daily-quota 403, and an empty number field posts exactly that.
+  const dailyBudgetBytes = optInt(
+    obj['dailyBudgetBytes'],
+    `${name}.dailyBudgetBytes`,
+    MIN_DAILY_BUDGET_BYTES,
+    MAX_BACKUP_BYTES,
+  );
+  const reserveBytes = optInt(obj['reserveBytes'], `${name}.reserveBytes`, MIN_RESERVE_BYTES, MAX_BACKUP_BYTES);
+  const keep = retention(obj['retention'], `${name}.retention`);
+  const executor = machineExecutor(obj['executor'], `${name}.executor`);
+  return {
+    displayName: str(obj['displayName'], `${name}.displayName`, 200),
+    os: machineOs(obj['os'], `${name}.os`),
+    ...(repoPath !== undefined ? { repoPath } : {}),
+    sourcePaths: sourcePaths(obj['sourcePaths'], `${name}.sourcePaths`),
+    ...(excludes !== undefined ? { excludes } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(dailyBudgetBytes !== undefined ? { dailyBudgetBytes } : {}),
+    ...(reserveBytes !== undefined ? { reserveBytes } : {}),
+    ...(keep !== undefined ? { retention: keep } : {}),
+    ...(executor !== undefined ? { executor } : {}),
+  };
+}
+
+/** `os` and `repoPath` are absent by contract — both describe restic's existing repository state. */
+export function machineBackupPatch(value: unknown, name: string): MachineBackupPatch {
+  const obj = record(value, name);
+  const displayName = optStr(obj['displayName'], `${name}.displayName`, 200);
+  const paths = obj['sourcePaths'] === undefined ? undefined : sourcePaths(obj['sourcePaths'], `${name}.sourcePaths`);
+  const excludes = optStrArray(obj['excludes'], `${name}.excludes`);
+  const enabled = optBool(obj['enabled'], `${name}.enabled`);
+  const dailyBudgetBytes = optInt(
+    obj['dailyBudgetBytes'],
+    `${name}.dailyBudgetBytes`,
+    MIN_DAILY_BUDGET_BYTES,
+    MAX_BACKUP_BYTES,
+  );
+  const reserveBytes = optInt(obj['reserveBytes'], `${name}.reserveBytes`, MIN_RESERVE_BYTES, MAX_BACKUP_BYTES);
+  const keep = retention(obj['retention'], `${name}.retention`);
+  const executor = machineExecutor(obj['executor'], `${name}.executor`);
+  return {
+    ...(displayName !== undefined ? { displayName } : {}),
+    ...(paths !== undefined ? { sourcePaths: paths } : {}),
+    ...(excludes !== undefined ? { excludes } : {}),
+    ...(enabled !== undefined ? { enabled } : {}),
+    ...(dailyBudgetBytes !== undefined ? { dailyBudgetBytes } : {}),
+    ...(reserveBytes !== undefined ? { reserveBytes } : {}),
+    ...(keep !== undefined ? { retention: keep } : {}),
+    ...(executor !== undefined ? { executor } : {}),
+  };
+}
+
+/**
+ * Every field this gate will forward. Same allowlist, same rule and same reason as the daemon's own
+ * `settingsPatch()`: this function rebuilds the patch field by field, so anything missing from the
+ * list is dropped in silence and the renderer is told `ok`.
+ *
+ * That was not hypothetical here. `quotaCeilingFraction` was absent, so the Settings screen's
+ * "size of a day" slider — which has sent that field since it was written — saved successfully and
+ * changed nothing, the failure never reaching the daemon that would have refused it.
+ */
+const DEVICE_SETTINGS_FIELDS = [
+  'deviceName',
+  'bandwidthKiBps',
+  'autoSyncEnabled',
+  'launchAtLogin',
+  'quotaCeilingFraction',
+  'rclonePath',
+  'scrambleCliPath',
+  'resticPath',
+] as const satisfies readonly (keyof DeviceSettingsPatch)[];
+
 export function deviceSettingsPatch(value: unknown, name: string): DeviceSettingsPatch {
   const obj = record(value, name);
+  const unknown = Object.keys(obj).filter(
+    (key) => !(DEVICE_SETTINGS_FIELDS as readonly string[]).includes(key),
+  );
+  if (unknown.length > 0) {
+    throw new ValidationError(
+      `${name} has field(s) this app cannot set: ${unknown.slice(0, 8).join(', ')}`,
+    );
+  }
   const deviceName = optStr(obj['deviceName'], `${name}.deviceName`, 128);
   const autoSyncEnabled = optBool(obj['autoSyncEnabled'], `${name}.autoSyncEnabled`);
   const launchAtLogin = optBool(obj['launchAtLogin'], `${name}.launchAtLogin`);
@@ -170,12 +418,39 @@ export function deviceSettingsPatch(value: unknown, name: string): DeviceSetting
   let bandwidthKiBps: number | null | undefined;
   if (rawBandwidth === null) bandwidthKiBps = null;
   else if (rawBandwidth !== undefined) bandwidthKiBps = int(rawBandwidth, `${name}.bandwidthKiBps`, 0, 10_000_000);
+  // Range-checked by the daemon, which owns the 0.05–1 rule; shape-checked here so a NaN or a
+  // string never becomes a settings write. One definition of the policy, two gates on the type.
+  const rawCeiling = obj['quotaCeilingFraction'];
+  if (rawCeiling !== undefined && (typeof rawCeiling !== 'number' || !Number.isFinite(rawCeiling))) {
+    throw new ValidationError(`${name}.quotaCeilingFraction must be a number`);
+  }
+  const quotaCeilingFraction: number | undefined = rawCeiling;
+  const rclonePath = binaryPath(obj['rclonePath'], `${name}.rclonePath`);
+  const scrambleCliPath = binaryPath(obj['scrambleCliPath'], `${name}.scrambleCliPath`);
+  const resticPath = binaryPath(obj['resticPath'], `${name}.resticPath`);
   return {
     ...(deviceName !== undefined ? { deviceName } : {}),
     ...(bandwidthKiBps !== undefined ? { bandwidthKiBps } : {}),
     ...(autoSyncEnabled !== undefined ? { autoSyncEnabled } : {}),
     ...(launchAtLogin !== undefined ? { launchAtLogin } : {}),
+    ...(quotaCeilingFraction !== undefined ? { quotaCeilingFraction } : {}),
+    ...(rclonePath !== undefined ? { rclonePath } : {}),
+    ...(scrambleCliPath !== undefined ? { scrambleCliPath } : {}),
+    ...(resticPath !== undefined ? { resticPath } : {}),
   };
+}
+
+/**
+ * A binary-path field, `null` for "resolve via PATH", or absent.
+ *
+ * Absoluteness is deliberately NOT checked here: the daemon may be on another OS entirely (the same
+ * reason `fsPath` above is permissive about shape), so this side checks only what is never
+ * legitimate over an IPC boundary and lets the machine that has to spawn the thing judge the path.
+ */
+function binaryPath(value: unknown, name: string): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  return fsPath(value, name);
 }
 
 const QUOTA_CHOICES: readonly QuotaChoice[] = ['wait', 'today-only', 'daily', 'dismiss'];

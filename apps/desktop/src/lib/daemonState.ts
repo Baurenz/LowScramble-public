@@ -115,11 +115,19 @@ export function summariseDaemon(
   return { tone: 'ok', label: 'Ready', detail: 'Everything is up to date.', busy: false };
 }
 
-/** Bridge health as its own LED — it fails independently of the daemon around it. */
+/**
+ * Bridge health as its own LED — it fails independently of the daemon around it.
+ *
+ * `starting` is a working state, not a failure: painting it red told the user something was broken
+ * about a bridge that was simply booting, every single time the daemon came up. `saturated` is the
+ * same kind of lie in the other direction — the bridge is flat out *because* it is moving their
+ * data. Both get `sync`, which is what "in flight" looks like everywhere else in the app.
+ */
 export function bridgeTone(status: DaemonStatus | undefined): Tone {
   const bridge = status?.bridge;
   if (bridge === undefined) return 'offline';
   if (!bridge.running) return 'offline';
+  if (bridge.condition === 'starting' || bridge.condition === 'saturated') return 'sync';
   return bridge.healthy ? 'ok' : 'error';
 }
 
@@ -127,5 +135,18 @@ export function bridgeLabel(status: DaemonStatus | undefined): string {
   const bridge = status?.bridge;
   if (bridge === undefined) return 'Not reported';
   if (!bridge.running) return 'Stopped';
-  return bridge.healthy ? 'Healthy' : 'Unhealthy';
+  switch (bridge.condition) {
+    case 'starting':
+      return 'Starting';
+    // Named rather than folded into "Healthy": it explains a throughput reading that looks stalled,
+    // and it is the single-core ceiling of ADR-0011 being visible rather than mysterious.
+    case 'saturated':
+      return 'Busy';
+    case 'auth-failed':
+      return 'Wrong password';
+    case 'logged-out':
+      return 'Signed out';
+    default:
+      return bridge.healthy ? 'Healthy' : 'Unhealthy';
+  }
 }

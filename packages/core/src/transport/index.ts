@@ -25,3 +25,4 @@ export * from './RcloneRemotes.js';
 export * from './BundlePatcher.js';
 export * from './FarmSupervisor.js';
 export * from './BridgeFarmProxy.js';
+export * from './DirectRemotes.js';

@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
-import { ScrambleSession, type SessionSpawn } from './session.js';
+import {
+  ACCOUNT_FIGURE_MAX_AGE_MS,
+  ScrambleSession,
+  accountFigureIsFresh,
+  type SessionSpawn,
+} from './session.js';
 
 /**
  * A fake `scramble-cli` child: enough of a ChildProcess for `#run` to spawn it, read nothing, and
@@ -123,4 +128,98 @@ void test('session: a correct verification code resolves cleanly after a login',
   assert.equal(started.needsVerification, true);
 
   await session.verify('999999');
+});
+
+// ── the account/quota snapshot and its age ───────────────────────────────────
+
+const STATUS_OUT = 'Logged in:\n  User: sam\n  Email: someone@example.org\n';
+const INFO_OUT = [
+  'Drive Usage:',
+  '  Used: 25.80 GB',
+  '  Available: 19.97 TB',
+  '',
+  'Daily Upload Quota:',
+  '  Remaining: 70 GB of 70 GB',
+  '  Uploaded:  0 B',
+  '  Reset in:  12:28',
+  '',
+].join('\n');
+
+/**
+ * A fake `scramble-cli` that answers per subcommand, and can be told to make `info` fail the way it
+ * really did — `Error: fetch failed`, i.e. the child never produces usable output.
+ */
+function fakeCli(answer: (op: string) => string | 'fail'): SessionSpawn {
+  return (_binary, args, _env) => {
+    const child = new EventEmitter() as unknown as ChildProcess;
+    const mkStream = (): EventEmitter & { setEncoding(): void } =>
+      Object.assign(new EventEmitter(), { setEncoding: (): void => {} });
+    const stdout = mkStream();
+    (child as unknown as { stdout: unknown }).stdout = stdout;
+    (child as unknown as { stderr: unknown }).stderr = mkStream();
+    (child as unknown as { stdin: unknown }).stdin = { end: (): void => {} };
+    const out = answer(args[args.length - 1] ?? '');
+    setImmediate(() => {
+      if (out === 'fail') {
+        child.emit('error', new Error('fetch failed'));
+        return;
+      }
+      stdout.emit('data', out);
+      child.emit('close', 0);
+    });
+    return child;
+  };
+}
+
+void test('session: a failed `info` keeps the numbers but NEVER re-stamps their age', async () => {
+  // Regression: the catch stored `{ value: previous, at: now }`, so a figure of any age went on
+  // being served as the account's own. `scramble-cli info` returned `fetch failed` twice in one
+  // night, and this figure is what the machine-backup brake paces a 68 GB/day upload against — an
+  // hours-old number wearing a fresh timestamp is not a stale reading, it is a wrong one.
+  let clock = 1_000_000;
+  let infoWorks = true;
+  const session = new ScrambleSession({
+    spawnImpl: fakeCli((op) => {
+      if (op === 'status') return STATUS_OUT;
+      if (op === 'info') return infoWorks ? INFO_OUT : 'fail';
+      return '';
+    }),
+    now: () => clock,
+  });
+
+  const first = await session.refreshAccount();
+  assert.equal(first?.observedAt, clock);
+  assert.equal(first?.upload?.capBytes, 70_000_000_000);
+  const readAt = clock;
+
+  // Six minutes later `info` is broken. The numbers survive — a stale storage bar still beats an
+  // empty one — but the stamp must stay where the reading was taken.
+  clock += 6 * 60_000;
+  infoWorks = false;
+  const second = await session.refreshAccount();
+  assert.equal(second?.upload?.capBytes, 70_000_000_000, 'the last good numbers were thrown away');
+  assert.equal(second?.observedAt, readAt, 'a failed refresh re-stamped the figure as fresh');
+  // Still young enough to be quoted as the account's own.
+  assert.equal(accountFigureIsFresh(second, clock), true);
+
+  // Past the max age it is visibly stale, which is what makes a caller treat it as a lower bound
+  // (`device-estimate`) and refuse to start a machine backup against it.
+  clock = readAt + ACCOUNT_FIGURE_MAX_AGE_MS + 1;
+  await session.refreshAccount();
+  const stale = session.account();
+  assert.equal(stale?.observedAt, readAt);
+  assert.equal(accountFigureIsFresh(stale, clock), false);
+
+  // And a figure that comes back is fresh again, with a stamp that finally moved.
+  infoWorks = true;
+  const healed = await session.refreshAccount();
+  assert.equal(healed?.observedAt, clock);
+  assert.equal(accountFigureIsFresh(healed, clock), true);
+});
+
+void test('session: a figure stamped in the future is refused, not treated as infinitely fresh', () => {
+  // A clock that jumped backwards must not be able to make an old figure look brand new — the
+  // decision behind it is worth a non-retryable 403.
+  assert.equal(accountFigureIsFresh({ observedAt: 5_000 }, 4_000), false);
+  assert.equal(accountFigureIsFresh(undefined, 4_000), false);
 });

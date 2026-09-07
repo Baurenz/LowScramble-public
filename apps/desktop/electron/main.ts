@@ -79,7 +79,7 @@ let paused = false;
 const connections = new ConnectionStore();
 const bridge = new DaemonBridge(connections);
 const localDaemon = new LocalDaemonSupervisor();
-const updates = new AutoUpdateController(bridge, connections);
+const updates = new AutoUpdateController(bridge, connections, () => localDaemon.stop());
 
 const isAppUrl = makeAppUrlPredicate(devServerUrl, join(import.meta.dirname, '..', 'renderer'));
 
@@ -305,17 +305,38 @@ if (gotTheLock) {
     wireBridgeToUi();
     updates.onStateChange((state) => pushToRenderer(PUSH_CHANNELS.updateState, state));
 
-    // Own a local daemon child when configured for "this device" — the desktop-user counterpart
-    // to the systemd `--user` unit (see localDaemon.ts). `false` means dev-mode couldn't find a
-    // built `packages/daemon/dist` (or this is a packaged build, not supported yet); `bridge.
-    // connect()` below still runs and reports "Unreachable" honestly rather than hanging.
-    if (connections.load().mode === 'local') {
-      const started = await localDaemon.start();
+    // Own a local daemon child ALWAYS — the desktop-user counterpart to the systemd `--user` unit
+    // (see localDaemon.ts). `false` means dev-mode couldn't find a built `packages/daemon/dist`;
+    // `bridge.connect()` below still runs and reports "Unreachable" honestly rather than hanging.
+    //
+    // **Deliberately NOT gated on `connections.load().mode === 'local'` any more.** That gate
+    // conflated two unrelated things — *which* daemon this window drives, and whether THIS machine
+    // keeps syncing and backing itself up — so pointing the GUI at another device silently stopped
+    // the local machine's own work. Found live 2026-09-07: workstation had `protection: 'none'` and zero
+    // restore points after weeks of seeding, because the window had been left on a reference Linux install and the
+    // daemon that runs workstation's own `restic backup` was therefore never started. That is precisely
+    // the failure the machine-backup docs call out as the worst kind — "a machine that has silently
+    // stopped backing itself up is invisible until the day it is needed" — and it was caused by
+    // looking at a different device.
+    //
+    // The pause switches that DO exist stay the way to stop work on purpose: `MachineBackup.enabled`
+    // per machine, `autoSyncEnabled` for folder syncs. Neither of them is "which device is on
+    // screen".
+    //
+    // NOT awaited, and that matters now that it is unconditional: `start()` probes for an existing
+    // daemon and, finding none, spawns one and polls for its socket for up to 15 s. Awaiting it
+    // used to be free because it only ran in `local` mode, where the window has nothing to show
+    // until that daemon answers anyway. Unconditional and awaited, it would delay the window by up
+    // to 15 s on every cold start for exactly the users who are driving a REMOTE daemon and do not
+    // need the local one to have finished starting.
+    void localDaemon.start().then((started) => {
       if (!started) console.warn('[local-daemon] no local daemon running and none could be started');
-    }
+    });
 
     mainWindow = createWindow();
     await bridge.connect();
+    // After the window exists and the bridge is up: the first check is fire-and-forget, and
+    // `install()` needs a live bridge to drain the daemon through.
     updates.start();
 
     app.on('activate', () => {

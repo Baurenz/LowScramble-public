@@ -3,8 +3,10 @@
  * function takes its inputs (including `now`) explicitly so it can be unit-tested without a
  * running daemon. `run.ts` is the only module allowed to print.
  */
+import { shortCommit } from '@lowscramble/ipc';
 import type {
   ActivityEntry,
+  BuildStamp,
   ControlEvent,
   DaemonStatus,
   FolderPairStatus,
@@ -134,13 +136,28 @@ function healthStyle(status: DaemonStatus, c: Colors): Style {
   }
 }
 
+/**
+ * `build 4454c3f`, or `build 4454c3f (uncommitted)` — which build a version number actually is.
+ *
+ * `undefined` for a daemon that sends no stamp (an older one, or an unstamped build): the field is
+ * dropped from the line rather than rendered as "unknown", because on one dense status line an
+ * absent build is not worth a column. The `build` word is there so the sha is never mistaken for a
+ * vault id, and the dirty marker is a word rather than a `-dirty` suffix so nobody pastes it into
+ * `git show`.
+ */
+function buildField(build: BuildStamp | undefined): string | undefined {
+  const short = shortCommit(build);
+  if (short === undefined || build === undefined) return undefined;
+  return `build ${short}${build.dirty === true ? ' (uncommitted)' : ''}`;
+}
+
 export function formatStatus(status: DaemonStatus, c: Colors, now: number): string {
   const out: string[] = [];
+  const daemonLine = [`v${status.version}`, buildField(status.build), status.host, status.platform]
+    .filter((part): part is string => part !== undefined)
+    .join(' · ');
   const fields: [string, string][] = [
-    [
-      'daemon',
-      `${healthStyle(status, c)(status.health)}  ${c.dim(`v${status.version} · ${status.host} · ${status.platform}`)}`,
-    ],
+    ['daemon', `${healthStyle(status, c)(status.health)}  ${c.dim(daemonLine)}`],
   ];
 
   if (status.loggedIn && status.account) {

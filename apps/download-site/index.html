@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LowScramble — end-to-end-encrypted sync &amp; backup for Scramble Cloud</title>
+  <meta name="description" content="Download LowScramble, a cross-platform, end-to-end-encrypted sync &amp; backup client for Scramble Cloud." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%237c6fff'/%3E%3Cpath d='M9 16a7 7 0 1 1 14 0 7 7 0 0 1-14 0Z' fill='none' stroke='%23fff' stroke-width='2'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="bg-glow" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="wrap topbar-row">
+      <a href="#" class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        LowScramble
+      </a>
+      <nav class="topnav">
+        <a href="#install">Install</a>
+        <a href="#platforms">All platforms</a>
+        <a href="https://github.com/Baurenz/LowScramble-public" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero wrap">
+      <p class="eyebrow">Free &amp; open source</p>
+      <h1>Sync &amp; back up to Scramble&nbsp;Cloud,<br />without giving up your own keys.</h1>
+      <p class="lede">
+        LowScramble is a thin desktop client over a headless sync engine — Synology Drive Client,
+        but for an end-to-end-encrypted German cloud. Cross-platform, auto-updating, and it never
+        holds your encryption keys anywhere they didn't come from.
+      </p>
+
+      <div class="download-cta">
+        <button id="primary-download" class="btn btn-primary" disabled>
+          <span class="btn-icon" id="primary-icon" aria-hidden="true"></span>
+          <span class="btn-label">
+            <strong id="primary-label">Checking latest release…</strong>
+            <small id="primary-sub">&nbsp;</small>
+          </span>
+        </button>
+        <p class="cta-note" id="cta-note">Detecting your platform…</p>
+      </div>
+
+      <div class="other-platforms" id="other-platforms" aria-label="Other platforms"></div>
+    </section>
+
+    <section class="features wrap" aria-label="Features">
+      <div class="feature">
+        <div class="feature-icon">🔒</div>
+        <h3>Your keys, your machine</h3>
+        <p>Per-vault client-side encryption keys live in your OS keychain — never on a server, never in the synced settings file.</p>
+      </div>
+      <div class="feature">
+        <div class="feature-icon">🖥️</div>
+        <h3>Windows, macOS &amp; Linux</h3>
+        <p>One engine, three platforms. A headless daemon does the work; the desktop app is a thin, hardened shell over it.</p>
+      </div>
+      <div class="feature">
+        <div class="feature-icon">🔄</div>
+        <h3>Updates itself</h3>
+        <p>Checks for new releases automatically and installs them safely — it always finishes any in-flight sync first, never mid-transfer.</p>
+      </div>
+      <div class="feature">
+        <div class="feature-icon">📖</div>
+        <h3>Fully open source</h3>
+        <p>Every line — daemon, sync engine, desktop shell — is on GitHub. Read it, audit it, build it yourself.</p>
+      </div>
+    </section>
+
+    <section class="install wrap" id="install">
+      <h2>Install</h2>
+      <div class="tabs" role="tablist" aria-label="Install instructions by platform">
+        <button class="tab" role="tab" aria-selected="true" data-tab="windows">Windows</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="mac">macOS</button>
+        <button class="tab" role="tab" aria-selected="false" data-tab="linux">Linux</button>
+      </div>
+
+      <div class="tab-panel" data-panel="windows">
+        <ol>
+          <li>Download <code>LowScramble-Setup-&lt;version&gt;.exe</code> above.</li>
+          <li>Run it. Windows SmartScreen may warn about an unrecognized publisher — this build isn't code-signed yet; click <strong>More info → Run anyway</strong> if you trust the source (it's built straight from the public repo by GitHub Actions).</li>
+          <li>Choose per-user or per-machine install, pick a folder, finish. The app updates itself from here on.</li>
+        </ol>
+      </div>
+      <div class="tab-panel is-hidden" data-panel="mac">
+        <ol>
+          <li>Download the <code>.dmg</code> above (choose the right build: <strong>Apple Silicon (arm64)</strong> or <strong>Intel (x64)</strong>).</li>
+          <li>Open it, drag LowScramble into Applications.</li>
+          <li>This build is <strong>unsigned</strong> — macOS Gatekeeper will refuse to open it normally. Right-click the app → <strong>Open</strong> → confirm, once.</li>
+          <li>Auto-update isn't available yet on macOS (Gatekeeper blocks unsigned in-place updates) — check back here for new versions until code-signing lands.</li>
+        </ol>
+      </div>
+      <div class="tab-panel is-hidden" data-panel="linux">
+        <ol>
+          <li><strong>AppImage (recommended — gets real auto-update):</strong> download it, <code>chmod +x</code>, run it directly.</li>
+          <li><strong>.deb (Ubuntu/Debian):</strong> <code>sudo dpkg -i LowScramble-*.deb</code> — note this build won't auto-update; re-download a new <code>.deb</code> from here for future versions.</li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="platforms wrap" id="platforms">
+      <h2>All builds for the latest release</h2>
+      <div id="asset-list" class="asset-list">
+        <p class="muted">Loading…</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <p>
+      <a href="https://github.com/Baurenz/LowScramble-public" target="_blank" rel="noopener">GitHub</a>
+      · <a href="https://github.com/Baurenz/LowScramble-public/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+      · <a href="https://github.com/Baurenz/LowScramble-public/blob/main/README.md" target="_blank" rel="noopener">Docs</a>
+      · MIT licensed
+    </p>
+  </footer>
+
+  <script src="script.js"></script>
+</body>
+</html>

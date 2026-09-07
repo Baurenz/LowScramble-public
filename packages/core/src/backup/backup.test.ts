@@ -1,0 +1,1282 @@
+/**
+ * Machine-backup unit tests.
+ *
+ * The argv assertions are exact-array on purpose, the same discipline `sync/args.test.ts` follows:
+ * a wrong restic flag here does not fail loudly, it produces a snapshot that is quietly missing the
+ * files a restore needs. Every fact asserted about restic's own behaviour was verified live against
+ * restic 0.19.1 on 2026-08-16 — the observations are recorded in `ResticRunner.ts`'s module docs.
+ */
+
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+
+import { SettingsStore } from '../settings/SettingsStore.js';
+import { loadDeviceDocument } from '../settings/migrations.js';
+import { DEVICE_SETTINGS_SCHEMA_VERSION } from '../settings/types.js';
+import { MachineBackupManager, MachineBackupNotFoundError } from './MachineBackupManager.js';
+import {
+  DEFAULT_DAILY_BUDGET_BYTES,
+  DEFAULT_RESERVE_BYTES,
+  DEFAULT_RETENTION,
+  MACHINE_BACKUP_REPO_ROOT,
+  MIN_DAILY_BUDGET_BYTES,
+  MIN_RESERVE_BYTES,
+  MachineBackupError,
+  NO_VSS_TAG,
+  defaultRepoPathFor,
+  defaultResticCacheDir,
+  machineTagFor,
+  detectSystemDrive,
+  isSystemDrive,
+  mergeMachineExcludes,
+  normaliseRepoPath,
+  slugifyMachineName,
+  sourcePathsOverlap,
+  type MachineBackup,
+  type MachineBackupProgress,
+} from './types.js';
+import {
+  ResticRunner,
+  type ResticSpawn,
+  buildBackupArgs,
+  buildCatConfigArgs,
+  buildForgetArgs,
+  buildInitArgs,
+  buildResticEnv,
+  buildSnapshotsArgs,
+  buildUnlockArgs,
+  classifyResticExit,
+  parseRestorePoints,
+  parseResticMessage,
+  resticRepositorySpec,
+} from './ResticRunner.js';
+
+const WINDOWS = process.platform === 'win32';
+/** A source that is a drive root on Windows and the filesystem root elsewhere. */
+const ROOT = WINDOWS ? 'C:/' : '/';
+const ABS = (p: string): string => (WINDOWS ? `C:/${p}` : `/${p}`);
+
+const BRIDGE = {
+  url: 'http://127.0.0.1:1900/',
+  user: 'admin',
+  // `obscure()`'s output shape; the builders assert it looks obscured rather than raw.
+  obscuredPass: 'YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoxMjM0NTY3ODkw',
+};
+
+// ── excludes ─────────────────────────────────────────────────────────────────
+
+void test('a Windows root source always gets the mandatory excludes, even with none configured', () => {
+  const excludes = mergeMachineExcludes({ sourcePaths: ['C:/'], os: 'windows', systemDrive: 'C:' });
+  assert.deepEqual(excludes, [
+    'C:/pagefile.sys',
+    'C:/hiberfil.sys',
+    'C:/swapfile.sys',
+    'C:/$Recycle.Bin',
+    'C:/System Volume Information',
+    'C:/Documents and Settings',
+    'C:/Users/All Users',
+    'C:/Users/Default User',
+    'C:/Users/*/Application Data',
+    'C:/Users/*/Cookies',
+    'C:/Users/*/Local Settings',
+    'C:/Users/*/My Documents',
+    'C:/Users/*/NetHood',
+    'C:/Users/*/PrintHood',
+    'C:/Users/*/Recent',
+    'C:/Users/*/SendTo',
+    'C:/Users/*/Start Menu',
+    'C:/Users/*/Templates',
+  ]);
+});
+
+void test('profile-junction excludes are NEVER applied to a non-system drive — they are real folders there', () => {
+  // The junction names are only junctions on the volume carrying the Windows profiles. On a data
+  // drive `D:\Documents and Settings` / `D:\Users\me\My Documents` are ordinary directories that may
+  // hold the only copy of something, and excluding them would drop real files with no error at all.
+  const excludes = mergeMachineExcludes({
+    sourcePaths: ['C:/', 'D:/'],
+    os: 'windows',
+    systemDrive: 'C:',
+  });
+  assert.ok(excludes.includes('C:/Documents and Settings'), excludes.join(' '));
+  assert.ok(excludes.includes('C:/Users/*/My Documents'), excludes.join(' '));
+  // D: gets the genuinely per-volume names, and NOT one junction name.
+  assert.ok(excludes.includes('D:/$Recycle.Bin'), excludes.join(' '));
+  assert.ok(!excludes.some((p) => p.startsWith('D:/Users/')), excludes.join(' '));
+  assert.ok(!excludes.includes('D:/Documents and Settings'), excludes.join(' '));
+});
+
+void test('an UNKNOWN system drive excludes no junctions at all rather than guessing C:', () => {
+  // A Windows install on another letter would otherwise lose real data silently. The cost of
+  // guessing wrong is data; the cost of not guessing is a slower walk.
+  const excludes = mergeMachineExcludes({ sourcePaths: ['C:/'], os: 'windows' });
+  assert.ok(excludes.includes('C:/pagefile.sys'), excludes.join(' '));
+  assert.ok(!excludes.includes('C:/Documents and Settings'), excludes.join(' '));
+  assert.ok(!excludes.some((p) => p.includes('My Documents')), excludes.join(' '));
+});
+
+void test('isSystemDrive compares drive letters case-insensitively and refuses an unknown drive', () => {
+  assert.equal(isSystemDrive('C:/', 'C:'), true);
+  assert.equal(isSystemDrive('c:/', 'C:'), true);
+  assert.equal(isSystemDrive('C:/', 'c:'), true);
+  assert.equal(isSystemDrive('D:/', 'C:'), false);
+  assert.equal(isSystemDrive('C:/', undefined), false);
+  assert.equal(isSystemDrive('C:/', ''), false);
+});
+
+void test('detectSystemDrive reads SystemDrive, falls back to SystemRoot, and is absent off Windows', () => {
+  assert.equal(detectSystemDrive({ SystemDrive: 'C:' }, 'win32'), 'C:');
+  assert.equal(detectSystemDrive({ SystemDrive: 'd:' }, 'win32'), 'D:');
+  assert.equal(detectSystemDrive({ SystemRoot: 'E:\\Windows' }, 'win32'), 'E:');
+  assert.equal(detectSystemDrive({}, 'win32'), undefined);
+  assert.equal(detectSystemDrive({ SystemDrive: 'C:' }, 'linux'), undefined);
+});
+
+void test('the mandatory excludes are anchored under the root, not matched by bare name', () => {
+  // An unanchored `pagefile.sys` pattern would also drop a user's own file of that name anywhere in
+  // the tree — which on a whole-machine backup is a silent data omission, not a tidy-up.
+  const excludes = mergeMachineExcludes({ sourcePaths: ['D:/'], os: 'windows' });
+  assert.ok(excludes.every((p) => p.startsWith('D:/')), excludes.join(' '));
+});
+
+void test('a Windows source that is NOT a drive root gets no root excludes', () => {
+  const excludes = mergeMachineExcludes({ sourcePaths: ['C:/Users/sam'], os: 'windows' });
+  assert.deepEqual(excludes, []);
+});
+
+void test('a Linux machine gets none of the Windows names, but does get its own root excludes', () => {
+  const excludes = mergeMachineExcludes({ sourcePaths: ['/'], os: 'linux' });
+  assert.deepEqual(excludes, ['/proc', '/sys', '/dev', '/run']);
+  assert.ok(!excludes.some((p) => p.toLowerCase().includes('pagefile')), excludes.join(' '));
+});
+
+void test('a Linux root source always gets its mandatory pseudo-filesystem excludes, even with none configured', () => {
+  const excludes = mergeMachineExcludes({ sourcePaths: ['/'], os: 'linux' });
+  assert.deepEqual(excludes, ['/proc', '/sys', '/dev', '/run']);
+});
+
+void test('a Linux source that is NOT the root gets no root excludes', () => {
+  const excludes = mergeMachineExcludes({ sourcePaths: ['/home/sam'], os: 'linux' });
+  assert.deepEqual(excludes, []);
+});
+
+void test('a macOS machine gets no Linux root excludes — /proc etc. are not verified there', () => {
+  const excludes = mergeMachineExcludes({ sourcePaths: ['/'], os: 'macos' });
+  assert.deepEqual(excludes, []);
+});
+
+void test("restic's own cache is excluded — backing up this repo's cache is circular", () => {
+  const excludes = mergeMachineExcludes({
+    sourcePaths: ['C:/'],
+    os: 'windows',
+    resticCacheDir: 'C:\\Users\\sam\\AppData\\Local\\restic',
+  });
+  assert.ok(excludes.includes('C:/Users/sam/AppData/Local/restic'), excludes.join(' '));
+});
+
+void test('caller excludes are appended after the mandatory ones and de-duplicated', () => {
+  const excludes = mergeMachineExcludes({
+    sourcePaths: ['C:/'],
+    os: 'windows',
+    excludes: ['C:/pagefile.sys', '**/node_modules/**', '**/node_modules/**'],
+  });
+  assert.equal(excludes.filter((p) => p === 'C:/pagefile.sys').length, 1);
+  assert.equal(excludes.filter((p) => p === '**/node_modules/**').length, 1);
+  assert.equal(excludes.at(-1), '**/node_modules/**');
+});
+
+void test('defaultResticCacheDir follows restic\'s own rules per platform', () => {
+  assert.equal(
+    defaultResticCacheDir({ LOCALAPPDATA: 'C:/Users/x/AppData/Local' }, 'win32'),
+    'C:/Users/x/AppData/Local/restic',
+  );
+  assert.equal(defaultResticCacheDir({ HOME: '/home/x' }, 'linux'), '/home/x/.cache/restic');
+  assert.equal(defaultResticCacheDir({ HOME: '/Users/x' }, 'darwin'), '/Users/x/Library/Caches/restic');
+  assert.equal(defaultResticCacheDir({ RESTIC_CACHE_DIR: '/tmp/rc' }, 'linux'), '/tmp/rc');
+  // Nothing to anchor to: emit no exclude rather than a guessed path that might match real data.
+  assert.equal(defaultResticCacheDir({}, 'linux'), undefined);
+});
+
+// ── backup argv ──────────────────────────────────────────────────────────────
+
+void test('a non-elevated Windows whole-partition run produces exactly this argv', () => {
+  assert.deepEqual(
+    buildBackupArgs({
+      sourcePaths: ['C:/'],
+      os: 'windows',
+      tags: ['seed'],
+      resticCacheDir: 'C:/Users/sam/AppData/Local/restic',
+      // Explicit so the assertion is the same on a CI box whose own system drive is not C:.
+      systemDrive: 'C:',
+    }),
+    [
+      'backup',
+      'C:/',
+      '--json',
+      '--exclude-cloud-files',
+      '--skip-if-unchanged',
+      '--tag',
+      'seed',
+      '--tag',
+      NO_VSS_TAG,
+      '--exclude',
+      'C:/pagefile.sys',
+      '--exclude',
+      'C:/hiberfil.sys',
+      '--exclude',
+      'C:/swapfile.sys',
+      '--exclude',
+      'C:/$Recycle.Bin',
+      '--exclude',
+      'C:/System Volume Information',
+      '--exclude',
+      'C:/Documents and Settings',
+      '--exclude',
+      'C:/Users/All Users',
+      '--exclude',
+      'C:/Users/Default User',
+      '--exclude',
+      'C:/Users/*/Application Data',
+      '--exclude',
+      'C:/Users/*/Cookies',
+      '--exclude',
+      'C:/Users/*/Local Settings',
+      '--exclude',
+      'C:/Users/*/My Documents',
+      '--exclude',
+      'C:/Users/*/NetHood',
+      '--exclude',
+      'C:/Users/*/PrintHood',
+      '--exclude',
+      'C:/Users/*/Recent',
+      '--exclude',
+      'C:/Users/*/SendTo',
+      '--exclude',
+      'C:/Users/*/Start Menu',
+      '--exclude',
+      'C:/Users/*/Templates',
+      '--exclude',
+      'C:/Users/sam/AppData/Local/restic',
+    ],
+  );
+});
+
+void test('EVERY run excludes online-only cloud files — on every platform, unconditionally', () => {
+  // A dehydrated placeholder (OneDrive Files On-Demand, iCloud Photos, Drive streaming) reports its
+  // full size while occupying no disk, and READING one downloads it. Measured on Workstation 2026-08-27:
+  // restic sized the machine at 945 GiB against 726 GiB genuinely used, the ~225 GiB gap being
+  // `Pictures\iCloud Photos`. Left in, a whole-machine backup hydrates those files and pushes them
+  // through the 70 GB/day allowance — re-uploading data the machine never held. Not optional, and
+  // not Windows-only: macOS iCloud and Linux clients dehydrate too.
+  for (const args of [
+    buildBackupArgs({ sourcePaths: [ROOT], os: WINDOWS ? 'windows' : 'linux' }),
+    buildBackupArgs({ sourcePaths: [ABS('data')], os: 'linux' }),
+    buildBackupArgs({ sourcePaths: [ABS('data')], os: 'macos' }),
+  ]) {
+    assert.ok(args.includes('--exclude-cloud-files'), args.join(' '));
+  }
+});
+
+void test('an elevated run takes the VSS snapshot and is NOT tagged no-vss', () => {
+  const args = buildBackupArgs({ sourcePaths: ['C:/'], os: 'windows', useFsSnapshot: true });
+  assert.ok(args.includes('--use-fs-snapshot'));
+  assert.equal(args.includes(NO_VSS_TAG), false);
+});
+
+void test('the no-vss tag is Windows-only — a Linux snapshot is not marked as missing VSS', () => {
+  // VSS is a Windows facility. Tagging a Linux run with it says "the files the system held open are
+  // absent", which is not true and which a client renders as a warning. Found live on homeserver: nine
+  // perfectly good restore points, every one badged `no VSS`.
+  const linux = buildBackupArgs({ os: 'linux', sourcePaths: ['/'] });
+  assert.equal(linux.includes(NO_VSS_TAG), false);
+  assert.equal(
+    linux.some((a) => a === NO_VSS_TAG),
+    false,
+  );
+
+  // The Windows case still gets it, unelevated.
+  const windows = buildBackupArgs({ os: 'windows', sourcePaths: ['C:/'] });
+  assert.ok(windows.includes(NO_VSS_TAG));
+});
+
+test('the no-vss tag is derived, and a caller may not set it by hand', () => {
+  // Otherwise a snapshot missing every locked Windows file could be labelled as a complete one.
+  assert.throws(
+    () => buildBackupArgs({ sourcePaths: ['C:/'], os: 'windows', useFsSnapshot: true, tags: [NO_VSS_TAG] }),
+    MachineBackupError,
+  );
+});
+
+void test('--use-fs-snapshot is refused on a non-Windows machine', () => {
+  // restic exits 1 on it rather than ignoring it (verified), so the run would never start.
+  assert.throws(
+    () => buildBackupArgs({ sourcePaths: ['/'], os: 'linux', useFsSnapshot: true }),
+    MachineBackupError,
+  );
+});
+
+void test('the snapshot host can be pinned — the NAS owns its snapshots, homeserver only runs them', () => {
+  const args = buildBackupArgs({ sourcePaths: [ABS('mnt/nas/share')], os: 'linux', host: 'nas' });
+  const at = args.indexOf('--host');
+  assert.notEqual(at, -1);
+  assert.equal(args[at + 1], 'nas');
+});
+
+void test('a tag with a comma is refused — restic would silently split it into two', () => {
+  assert.throws(
+    () => buildBackupArgs({ sourcePaths: [ROOT], os: 'linux', tags: ['seed,extra'] }),
+    MachineBackupError,
+  );
+});
+
+void test('overlapping source paths are refused rather than walked twice', () => {
+  assert.throws(
+    () => buildBackupArgs({ sourcePaths: [ABS('data'), ABS('data/photos')], os: 'linux' }),
+    MachineBackupError,
+  );
+});
+
+void test('a relative source path is refused', () => {
+  assert.throws(() => buildBackupArgs({ sourcePaths: ['data'], os: 'linux' }), MachineBackupError);
+});
+
+void test('no sources at all is refused', () => {
+  assert.throws(() => buildBackupArgs({ sourcePaths: [], os: 'linux' }), MachineBackupError);
+});
+
+// ── retention argv ───────────────────────────────────────────────────────────
+
+void test("Laurenz's retention is exactly --keep-daily 3 --keep-weekly 2, and never prunes", () => {
+  assert.deepEqual(buildForgetArgs({ retention: DEFAULT_RETENTION }), [
+    'forget',
+    '--json',
+    '--keep-daily',
+    '3',
+    '--keep-weekly',
+    '2',
+  ]);
+});
+
+void test('--prune is opt-in: it rewrites packs and spends the same daily allowance', () => {
+  const args = buildForgetArgs({ retention: DEFAULT_RETENTION, prune: true, host: 'nas' });
+  assert.ok(args.includes('--prune'));
+  assert.deepEqual(args.slice(-3), ['--host', 'nas', '--prune']);
+});
+
+void test('a retention policy that keeps nothing is refused', () => {
+  // It would delete every restore point the machine has on the next retention run.
+  assert.throws(
+    () => buildForgetArgs({ retention: { keepDaily: 0, keepWeekly: 0 } }),
+    MachineBackupError,
+  );
+  // Keeping only weeklies is legal, if unusual.
+  assert.ok(buildForgetArgs({ retention: { keepDaily: 0, keepWeekly: 2 } }).length > 0);
+});
+
+void test('snapshots and unlock argv', () => {
+  assert.deepEqual(buildSnapshotsArgs(), ['snapshots', '--json']);
+  assert.deepEqual(buildSnapshotsArgs({ host: 'nas', latest: 5 }), [
+    'snapshots',
+    '--json',
+    '--host',
+    'nas',
+    '--latest',
+    '5',
+  ]);
+  assert.deepEqual(buildUnlockArgs(), ['unlock']);
+  assert.deepEqual(buildUnlockArgs({ removeAll: true }), ['unlock', '--remove-all']);
+});
+
+void test('a snapshots listing without a machine tag is never emitted by a real caller, but the argv itself is exact when one is given', () => {
+  // `listRestorePoints` in the daemon always passes `machineTagFor(machineId)` — this is the argv
+  // that scoping produces. `--tag` before `--latest`, matching the flag order restic documents.
+  assert.deepEqual(buildSnapshotsArgs({ tag: machineTagFor('m-123'), host: 'nas', latest: 5 }), [
+    'snapshots',
+    '--json',
+    '--host',
+    'nas',
+    '--tag',
+    'machine:m-123',
+    '--latest',
+    '5',
+  ]);
+});
+
+void test('a comma in a tag filter is refused rather than silently becoming an AND-list', () => {
+  // restic itself splits `--tag a,b` into two required tags; letting that through here would filter
+  // by MORE than the machine's own tag, which is the opposite of loosening a scope by accident, but
+  // still wrong — and a machine id can never legitimately contain a comma, so this only ever fires
+  // on a caller bug.
+  assert.throws(() => buildSnapshotsArgs({ tag: 'machine:a,machine:b' }), MachineBackupError);
+});
+
+void test('machineTagFor: the tag every run of one machine must carry', () => {
+  assert.equal(machineTagFor('abc-123'), 'machine:abc-123');
+  // Two different machines must never collide onto the same tag.
+  assert.notEqual(machineTagFor('machine-a'), machineTagFor('machine-b'));
+});
+
+void test('the first-run pair: prove the repository is absent, then create it', () => {
+  // `cat config` is the cheapest call restic has, and its exit code is what separates "ready" from
+  // "initialise it" from "wrong passphrase" — the last of which must NEVER init, or a second empty
+  // repository appears beside the real one and the seed silently starts over into it.
+  assert.deepEqual(buildCatConfigArgs(), ['cat', 'config']);
+  assert.deepEqual(buildInitArgs(), ['init', '--json']);
+});
+
+// ── the environment ──────────────────────────────────────────────────────────
+
+void test('the repository is addressed through the bridge remote, with no config file anywhere', () => {
+  assert.equal(
+    resticRepositorySpec('scramble', 'machine-backups/workstation-windows'),
+    'rclone:scramble:machine-backups/workstation-windows',
+  );
+});
+
+void test('a repo path carrying rclone syntax is refused', () => {
+  // `:` and `,` would redefine which backend the repository lives on.
+  assert.throws(() => resticRepositorySpec('scramble', 'machine-backups/a:b'), MachineBackupError);
+  assert.throws(() => resticRepositorySpec('scramble', 'machine-backups/a,b'), MachineBackupError);
+  assert.throws(() => resticRepositorySpec('scramble', 'machine-backups/../vaults'), MachineBackupError);
+});
+
+void test('a repo path outside machine-backups/ is refused', () => {
+  // restic writes content-addressed blobs; pointed at a vault it would scatter them through folders
+  // the user browses in the Scramble web app.
+  assert.throws(() => normaliseRepoPath('vaults/photos'), MachineBackupError);
+  assert.throws(() => normaliseRepoPath(MACHINE_BACKUP_REPO_ROOT), MachineBackupError);
+  assert.equal(normaliseRepoPath('/machine-backups/workstation//'), 'machine-backups/workstation');
+});
+
+void test('the environment carries the password FILE, never a password, and scrubs ambient state', () => {
+  const env = buildResticEnv({
+    repoPath: 'machine-backups/workstation-windows',
+    passwordFile: ABS('cfg/restic-password.env'),
+    bridge: BRIDGE,
+    base: {
+      PATH: '/usr/bin',
+      // An ambient repository/password from the user's shell must not reach the child: one would
+      // point the run at a different repo, the other defeats the password-file rule entirely.
+      RESTIC_REPOSITORY: '/somewhere/else',
+      RESTIC_PASSWORD: 'leaked',
+      RCLONE_CONFIG: '/home/x/rclone.conf',
+      KEEP_ME: 'yes',
+    },
+  });
+  assert.equal(env['RESTIC_REPOSITORY'], 'rclone:scramble:machine-backups/workstation-windows');
+  assert.equal(env['RESTIC_PASSWORD_FILE'], ABS('cfg/restic-password.env'));
+  assert.equal('RESTIC_PASSWORD' in env, false);
+  assert.equal('RCLONE_CONFIG' in env, false);
+  assert.equal(env['KEEP_ME'], 'yes');
+  assert.equal(env['RCLONE_CONFIG_SCRAMBLE_TYPE'], 'webdav');
+  assert.equal(env['RCLONE_CONFIG_SCRAMBLE_URL'], 'http://127.0.0.1:1900/');
+});
+
+void test('progress frames are forced on: off a terminal restic emits none at all', () => {
+  const env = buildResticEnv({
+    repoPath: 'machine-backups/m',
+    passwordFile: ABS('pw'),
+    bridge: BRIDGE,
+    base: {},
+  });
+  assert.equal(env['RESTIC_PROGRESS_FPS'], '1');
+});
+
+void test('a relative password file is refused rather than failing later as "wrong passphrase"', () => {
+  assert.throws(
+    () =>
+      buildResticEnv({
+        repoPath: 'machine-backups/m',
+        passwordFile: 'restic-password.env',
+        bridge: BRIDGE,
+        base: {},
+      }),
+    MachineBackupError,
+  );
+});
+
+void test("an explicit rclone binary joins PATH rather than restic's word-split -o option", () => {
+  const env = buildResticEnv({
+    repoPath: 'machine-backups/m',
+    passwordFile: ABS('pw'),
+    bridge: BRIDGE,
+    rclonePath: ABS('tools/rclone/rclone.exe'),
+    base: { PATH: '/usr/bin' },
+  });
+  assert.ok((env['PATH'] ?? '').startsWith(dirname(ABS('tools/rclone/rclone.exe'))), env['PATH']);
+  assert.ok((env['PATH'] ?? '').includes('/usr/bin'), env['PATH']);
+});
+
+// ── the --json protocol ──────────────────────────────────────────────────────
+
+void test('a status frame decodes into progress fields', () => {
+  const message = parseResticMessage(
+    '{"message_type":"status","percent_done":0.5,"total_files":3,"files_done":1,' +
+      '"total_bytes":63000012,"bytes_done":31500006,"current_files":["C:/a.bin"],"seconds_remaining":12}',
+  );
+  assert.deepEqual(message, {
+    type: 'status',
+    percentDone: 0.5,
+    totalFiles: 3,
+    filesDone: 1,
+    totalBytes: 63000012,
+    bytesDone: 31500006,
+    secondsRemaining: 12,
+    currentFiles: ['C:/a.bin'],
+  });
+});
+
+void test('restic omits empty fields, and the parser must not invent them', () => {
+  // Verified live: a completed status frame carried only percent/files/bytes — no `current_files`,
+  // no `error_count`. `exactOptionalPropertyTypes` means absent must stay absent.
+  const message = parseResticMessage('{"message_type":"status","percent_done":1,"files_done":3}');
+  assert.deepEqual(message, { type: 'status', percentDone: 1, filesDone: 3 });
+});
+
+void test('a summary carries the snapshot id and the only uploaded-bytes figure restic gives', () => {
+  const message = parseResticMessage(
+    '{"message_type":"summary","data_added":60013212,"data_added_packed":60013423,' +
+      '"total_files_processed":3,"total_bytes_processed":63000012,"snapshot_id":"db680012aa"}',
+  );
+  assert.deepEqual(message, {
+    type: 'summary',
+    snapshotId: 'db680012aa',
+    dataAdded: 60013212,
+    dataAddedPacked: 60013423,
+    totalFilesProcessed: 3,
+    totalBytesProcessed: 63000012,
+  });
+});
+
+void test('exit_error carries the same code restic exits with', () => {
+  assert.deepEqual(
+    parseResticMessage('{"message_type":"exit_error","code":12,"message":"Fatal: wrong password or no key found"}'),
+    { type: 'exit-error', code: 12, message: 'Fatal: wrong password or no key found' },
+  );
+});
+
+void test('an error frame is decoded from its nested error object', () => {
+  assert.deepEqual(
+    parseResticMessage('{"message_type":"error","error":{"message":"denied"},"during":"archival","item":"C:/x"}'),
+    { type: 'error', message: 'denied', during: 'archival', item: 'C:/x' },
+  );
+});
+
+void test('a plain warning line is not a message — restic writes those even in --json mode', () => {
+  assert.equal(parseResticMessage('C:/nope does not exist, skipping'), undefined);
+  assert.equal(parseResticMessage(''), undefined);
+  assert.equal(parseResticMessage('{"broken'), undefined);
+});
+
+void test('an unknown message type is carried, never thrown on', () => {
+  // restic adds message types between releases; one of them must not end a running backup.
+  assert.deepEqual(parseResticMessage('{"message_type":"verbose_status","action":"unchanged"}'), {
+    type: 'other',
+    messageType: 'verbose_status',
+  });
+});
+
+// ── exit codes ───────────────────────────────────────────────────────────────
+
+void test('exit 3 means the snapshot WAS created — a non-elevated Windows run is not a failure', () => {
+  const verdict = classifyResticExit({ code: 3 });
+  assert.equal(verdict.ok, true);
+  assert.equal(verdict.incomplete, true);
+});
+
+void test('exit 0 is a clean restore point', () => {
+  assert.deepEqual(classifyResticExit({ code: 0 }).ok, true);
+  assert.equal(classifyResticExit({ code: 0 }).incomplete, false);
+});
+
+void test('a VSS refusal is its own failure kind, because it has a remedy', () => {
+  const verdict = classifyResticExit({
+    code: 1,
+    exitMessage:
+      'VSS error: The caller does not have sufficient backup privileges or is not an administrator: E_ACCESSDENIED',
+  });
+  assert.equal(verdict.ok, false);
+  assert.equal(verdict.failure, 'vss-denied');
+});
+
+void test('the documented exit codes map to actionable kinds', () => {
+  assert.equal(classifyResticExit({ code: 10 }).failure, 'repo-missing');
+  assert.equal(classifyResticExit({ code: 11 }).failure, 'repo-locked');
+  assert.equal(classifyResticExit({ code: 12 }).failure, 'wrong-password');
+  assert.equal(classifyResticExit({ code: 1, exitMessage: 'boom' }).failure, 'fatal');
+  assert.equal(classifyResticExit({ code: null, spawnFailed: true }).failure, 'spawn-failed');
+});
+
+// ── restore points ───────────────────────────────────────────────────────────
+
+void test('snapshots decode newest-first with the no-vss flag surfaced', () => {
+  const points = parseRestorePoints(
+    JSON.stringify([
+      {
+        time: '2026-08-14T06:34:20.0798263+02:00',
+        paths: ['C:\\'],
+        hostname: 'Workstation',
+        tags: ['seed', 'no-vss'],
+        id: 'aaaa1111bbbb2222',
+        short_id: 'aaaa1111',
+        summary: { total_bytes_processed: 3000012, total_files_processed: 2 },
+      },
+      {
+        time: '2026-08-16T06:34:31.9476797+02:00',
+        paths: ['C:\\'],
+        hostname: 'Workstation',
+        id: 'cccc3333dddd4444',
+        short_id: 'cccc3333',
+      },
+    ]),
+  );
+  assert.equal(points.length, 2);
+  assert.equal(points[0]?.shortId, 'cccc3333');
+  assert.equal(points[0]?.at, '2026-08-16T04:34:31.947Z');
+  // restic omits `tags` entirely when there are none — absent must read as "no tags", not a throw.
+  assert.deepEqual(points[0]?.tags, []);
+  assert.equal(points[0]?.vssMissing, false);
+  assert.equal(points[1]?.vssMissing, true);
+  assert.equal(points[1]?.sizeBytes, 3000012);
+});
+
+void test('unparseable snapshot output is an empty list, not a crash', () => {
+  assert.deepEqual(parseRestorePoints(''), []);
+  assert.deepEqual(parseRestorePoints('not json'), []);
+  assert.deepEqual(parseRestorePoints('{"error":"x"}'), []);
+});
+
+// ── the run pipeline ─────────────────────────────────────────────────────────
+
+/**
+ * A fake restic process. `script` lines are fed to the parser exactly as the real spawner feeds
+ * them; `exit` settles the run. `stop()` records the call and settles with a Windows-style kill so
+ * the outcome path for an interrupted run is the one under test.
+ */
+function fakeSpawn(script: string[], exit: { code: number | null; signal?: NodeJS.Signals }): {
+  spawn: ResticSpawn;
+  stops: number;
+} {
+  const state = { stops: 0 };
+  const spawn: ResticSpawn = (_spec, onLine) => {
+    let settle: (outcome: { code: number | null; signal: NodeJS.Signals | null }) => void = () => undefined;
+    const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      settle = resolve;
+    });
+    queueMicrotask(() => {
+      for (const line of script) onLine(line);
+      if (state.stops === 0) settle({ code: exit.code, signal: exit.signal ?? null });
+    });
+    return {
+      done,
+      pid: 4242,
+      stop() {
+        state.stops += 1;
+        settle({ code: null, signal: 'SIGKILL' });
+      },
+    };
+  };
+  return { spawn, stops: state.stops };
+}
+
+void test('a completed run reports the snapshot, the uploaded bytes and live progress', async () => {
+  const { spawn } = fakeSpawn(
+    [
+      'C:/nope does not exist, skipping',
+      '{"message_type":"status","percent_done":0.5,"files_done":1,"bytes_done":100,"total_bytes":200,"current_files":["C:/a.bin"]}',
+      '{"message_type":"summary","data_added_packed":1234,"total_bytes_processed":200,"total_files_processed":2,"snapshot_id":"snap1"}',
+    ],
+    { code: 0 },
+  );
+  const frames: MachineBackupProgress[] = [];
+  const run = new ResticRunner({ binary: 'restic', spawn }).backup({
+    machineId: 'm1',
+    runId: 'r1',
+    args: { sourcePaths: [ROOT], os: 'linux' },
+    env: {},
+    onProgress: (frame) => frames.push(frame),
+  });
+  const outcome = await run.done;
+
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.snapshotId, 'snap1');
+  assert.equal(outcome.uploadedBytes, 1234);
+  assert.equal(outcome.processedFiles, 2);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0]?.phase, 'uploading');
+  assert.equal(frames[0]?.currentFile, 'C:/a.bin');
+  // The plain warning belongs in the log tail, not the parser.
+  assert.ok(outcome.logTail.some((line) => line.includes('does not exist')));
+});
+
+void test('a run reporting no bytes yet is scanning, not a stalled upload', async () => {
+  const { spawn } = fakeSpawn(['{"message_type":"status","percent_done":0,"total_files":0}'], { code: 0 });
+  const frames: MachineBackupProgress[] = [];
+  await new ResticRunner({ binary: 'restic', spawn }).backup({
+    machineId: 'm1',
+    runId: 'r1',
+    args: { sourcePaths: [ROOT], os: 'linux' },
+    env: {},
+    onProgress: (frame) => frames.push(frame),
+  }).done;
+  assert.equal(frames[0]?.phase, 'scanning');
+});
+
+void test('a stopped run is not a failure, and never claims a snapshot', async () => {
+  const { spawn } = fakeSpawn(
+    ['{"message_type":"status","percent_done":0.2,"bytes_done":50}'],
+    { code: 0 },
+  );
+  const run = new ResticRunner({ binary: 'restic', spawn }).backup({
+    machineId: 'm1',
+    runId: 'r1',
+    args: { sourcePaths: [ROOT], os: 'linux' },
+    env: {},
+  });
+  run.stop('quota-brake');
+  const outcome = await run.done;
+
+  assert.equal(outcome.stopped, 'quota-brake');
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.snapshotId, undefined);
+  assert.equal(outcome.failure, undefined, 'a deliberate stop is not a failure kind');
+  assert.match(outcome.message, /allowance/);
+});
+
+void test('a stop that loses the race does not hide a restore point that really exists', async () => {
+  // The child exits 0 with a committed snapshot; the stop arrives while the outcome is still being
+  // assembled. Reporting that as "paused" would tell the user nothing can be restored when it can.
+  const { spawn } = fakeSpawn(['{"message_type":"summary","snapshot_id":"snap4"}'], { code: 0 });
+  const run = new ResticRunner({ binary: 'restic', spawn }).backup({
+    machineId: 'm1',
+    runId: 'r1',
+    args: { sourcePaths: [ROOT], os: 'linux' },
+    env: {},
+  });
+  await Promise.resolve();
+  run.stop('paused');
+  const outcome = await run.done;
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.snapshotId, 'snap4');
+  assert.equal(outcome.stopped, undefined);
+});
+
+void test('an abort signal stops the run — a backup never outlives its daemon', async () => {
+  const { spawn } = fakeSpawn([], { code: 0 });
+  const controller = new AbortController();
+  const run = new ResticRunner({ binary: 'restic', spawn }).backup({
+    machineId: 'm1',
+    runId: 'r1',
+    args: { sourcePaths: [ROOT], os: 'linux' },
+    env: {},
+    abortSignal: controller.signal,
+  });
+  controller.abort();
+  assert.equal((await run.done).stopped, 'shutdown');
+});
+
+void test('exit 3 keeps the snapshot: a non-elevated Windows run still produces a restore point', async () => {
+  const { spawn } = fakeSpawn(
+    [
+      '{"message_type":"error","error":{"message":"denied"},"item":"C:/Windows/x"}',
+      '{"message_type":"summary","snapshot_id":"snap2","data_added_packed":9}',
+      '{"message_type":"exit_error","code":3,"message":"Warning: at least one source file could not be read"}',
+    ],
+    { code: 3 },
+  );
+  const outcome = await new ResticRunner({ binary: 'restic', spawn }).backup({
+    machineId: 'm1',
+    runId: 'r1',
+    args: { sourcePaths: [ROOT], os: 'linux' },
+    env: {},
+  }).done;
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.incomplete, true);
+  assert.equal(outcome.snapshotId, 'snap2');
+  assert.equal(outcome.errors, 1);
+});
+
+void test('a failed run never carries a snapshot id, even if restic printed one', async () => {
+  const { spawn } = fakeSpawn(
+    [
+      '{"message_type":"summary","snapshot_id":"snap3"}',
+      '{"message_type":"exit_error","code":1,"message":"Fatal: unable to open repository"}',
+    ],
+    { code: 1 },
+  );
+  const outcome = await new ResticRunner({ binary: 'restic', spawn }).backup({
+    machineId: 'm1',
+    runId: 'r1',
+    args: { sourcePaths: [ROOT], os: 'linux' },
+    env: {},
+  }).done;
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.snapshotId, undefined);
+  assert.match(outcome.message, /unable to open repository/);
+});
+
+// ── naming helpers ───────────────────────────────────────────────────────────
+
+void test('a machine name slugifies to a repo path', () => {
+  assert.equal(slugifyMachineName('Workstation (Windows)'), 'workstation-windows');
+  assert.equal(defaultRepoPathFor('Workstation (Windows)'), 'machine-backups/workstation-windows');
+});
+
+void test('a name with no ASCII alphanumerics does not collapse every machine onto one slug', () => {
+  const a = slugifyMachineName('写真', 'aaaaaaaa-1111');
+  const b = slugifyMachineName('Фото', 'bbbbbbbb-2222');
+  assert.notEqual(a, b);
+});
+
+void test('sourcePathsOverlap catches containment in both directions', () => {
+  assert.equal(sourcePathsOverlap(ABS('data'), ABS('data/photos')), true);
+  assert.equal(sourcePathsOverlap(ABS('data/photos'), ABS('data')), true);
+  assert.equal(sourcePathsOverlap(ABS('data'), ABS('database')), false);
+});
+
+// ── the manager ──────────────────────────────────────────────────────────────
+
+async function openManager(): Promise<MachineBackupManager> {
+  const root = mkdtempSync(join(tmpdir(), 'lowscramble-backup-cfg-'));
+  const settings = await SettingsStore.open({ root, logger: () => undefined });
+  return new MachineBackupManager({ settings });
+}
+
+void test('a machine round-trips through device settings with the settled defaults', async () => {
+  const manager = await openManager();
+  const machine = await manager.create({
+    displayName: 'Workstation (Windows)',
+    os: 'windows',
+    sourcePaths: ['C:/'],
+  });
+  assert.equal(machine.repoPath, 'machine-backups/workstation-windows');
+  assert.deepEqual(machine.retention, DEFAULT_RETENTION);
+  assert.equal(machine.dailyBudgetBytes, DEFAULT_DAILY_BUDGET_BYTES);
+  assert.deepEqual(machine.executor, { kind: 'self' });
+  assert.equal(manager.list().length, 1);
+  assert.equal(manager.require(machine.id).displayName, 'Workstation (Windows)');
+});
+
+void test('a filesystem root is a legal source — capturing C:/ is the whole feature', async () => {
+  const manager = await openManager();
+  const machine = await manager.create({ displayName: 'Whole disk', os: 'linux', sourcePaths: ['/'] });
+  assert.equal(machine.sourcePaths.length, 1);
+});
+
+void test('an unknown machine id throws rather than returning an empty shape', async () => {
+  const manager = await openManager();
+  assert.throws(() => manager.require('nope'), MachineBackupNotFoundError);
+  assert.equal(manager.get('nope'), undefined);
+});
+
+void test('two machines may not share a repository', async () => {
+  const manager = await openManager();
+  await manager.create({
+    displayName: 'A',
+    os: 'linux',
+    sourcePaths: [ABS('a')],
+    repoPath: 'machine-backups/shared',
+  });
+  await assert.rejects(
+    () =>
+      manager.create({
+        displayName: 'B',
+        os: 'linux',
+        sourcePaths: [ABS('b')],
+        repoPath: 'machine-backups/shared',
+      }),
+    MachineBackupError,
+  );
+});
+
+void test('a repository outside machine-backups/ is refused at creation', async () => {
+  const manager = await openManager();
+  await assert.rejects(
+    () =>
+      manager.create({
+        displayName: 'A',
+        os: 'linux',
+        sourcePaths: [ABS('a')],
+        repoPath: 'vaults/photos',
+      }),
+    MachineBackupError,
+  );
+});
+
+void test('the NAS case: homeserver executes, the NAS owns the snapshots', async () => {
+  const manager = await openManager();
+  const machine = await manager.create({
+    displayName: 'Synology NAS',
+    os: 'linux',
+    sourcePaths: [ABS('mnt/nas/share')],
+    executor: { kind: 'mounted', snapshotHost: 'nas', mountPath: ABS('mnt/nas') },
+  });
+  assert.equal(machine.executor.kind, 'mounted');
+  assert.equal(machine.executor.kind === 'mounted' ? machine.executor.snapshotHost : '', 'nas');
+});
+
+void test('a mounted executor whose mount sits inside another machine\'s source is refused', async () => {
+  // Those bytes would be uploaded twice against one account-wide daily allowance.
+  const manager = await openManager();
+  await manager.create({ displayName: 'homeserver', os: 'linux', sourcePaths: ['/'] });
+  await assert.rejects(
+    () =>
+      manager.create({
+        displayName: 'Synology NAS',
+        os: 'linux',
+        sourcePaths: [ABS('elsewhere')],
+        executor: { kind: 'mounted', snapshotHost: 'nas', mountPath: ABS('mnt/nas') },
+      }),
+    MachineBackupError,
+  );
+});
+
+void test('the pause switch is an ordinary update, and nothing else changes', async () => {
+  const manager = await openManager();
+  const machine = await manager.create({ displayName: 'A', os: 'linux', sourcePaths: [ABS('a')] });
+  const paused = await manager.update(machine.id, { enabled: false });
+  assert.equal(paused.enabled, false);
+  assert.deepEqual(paused.sourcePaths, machine.sourcePaths);
+  assert.equal(paused.repoPath, machine.repoPath);
+});
+
+void test('removing a machine drops the configuration and says nothing about the repository', async () => {
+  const manager = await openManager();
+  const machine = await manager.create({ displayName: 'A', os: 'linux', sourcePaths: [ABS('a')] });
+  await manager.remove(machine.id);
+  assert.equal(manager.list().length, 0);
+});
+
+void test('recordRun persists the window counter, and an unmeasured run never erases it', async () => {
+  // Regression: the per-window spending counter was in-memory only, so a daemon restart handed the
+  // machine a second full `dailyBudgetBytes` inside the same window — and a restart is exactly what
+  // a braked seed lives through.
+  const manager = await openManager();
+  const machine = await manager.create({ displayName: 'W', os: 'linux', sourcePaths: [ABS('w')] });
+  const run = {
+    id: 'r1',
+    machineId: machine.id,
+    startedAt: '2026-08-16T10:00:00.000Z',
+    finishedAt: '2026-08-16T11:00:00.000Z',
+    phase: 'stopped' as const,
+    ok: false,
+    stopped: 'quota-brake' as const,
+    errors: 0,
+    message: 'budget spent',
+  };
+
+  await manager.recordRun(machine.id, run, { resetAt: 1_800_000_000_000, bytes: 40 * 1024 ** 3 });
+  assert.deepEqual(manager.require(machine.id).windowSpend, {
+    resetAt: 1_800_000_000_000,
+    bytes: 40 * 1024 ** 3,
+  });
+
+  // A run that moved nothing measurable passes no counter — and must LEAVE the stored one alone
+  // rather than reset the window's tally to zero.
+  await manager.recordRun(machine.id, { ...run, id: 'r2' });
+  assert.deepEqual(manager.require(machine.id).windowSpend, {
+    resetAt: 1_800_000_000_000,
+    bytes: 40 * 1024 ** 3,
+  });
+});
+
+void test('recordRun sets firstSnapshotAt once, and only when a snapshot was committed', async () => {
+  const manager = await openManager();
+  const machine = await manager.create({ displayName: 'A', os: 'linux', sourcePaths: [ABS('a')] });
+
+  // A stopped run commits nothing, however many bytes it uploaded.
+  await manager.recordRun(machine.id, {
+    id: 'r1',
+    machineId: machine.id,
+    startedAt: '2026-08-16T10:00:00.000Z',
+    finishedAt: '2026-08-16T11:00:00.000Z',
+    phase: 'stopped',
+    ok: false,
+    stopped: 'quota-brake',
+    uploadedBytes: 50 * 1024 ** 3,
+    errors: 0,
+    message: 'budget spent',
+  });
+  assert.equal(manager.isRecoverable(machine.id), false);
+  assert.equal(manager.require(machine.id).firstSnapshotAt, undefined);
+
+  await manager.recordRun(machine.id, {
+    id: 'r2',
+    machineId: machine.id,
+    startedAt: '2026-08-17T10:00:00.000Z',
+    finishedAt: '2026-08-17T12:00:00.000Z',
+    phase: 'done',
+    ok: true,
+    snapshotId: 'abc',
+    errors: 0,
+    message: 'Restore point created.',
+  });
+  assert.equal(manager.isRecoverable(machine.id), true);
+  assert.equal(manager.require(machine.id).firstSnapshotAt, '2026-08-17T12:00:00.000Z');
+
+  // A later snapshot answers "when was the last restore point", a different question.
+  await manager.recordRun(machine.id, {
+    id: 'r3',
+    machineId: machine.id,
+    startedAt: '2026-08-18T10:00:00.000Z',
+    finishedAt: '2026-08-18T10:05:00.000Z',
+    phase: 'done',
+    ok: true,
+    snapshotId: 'def',
+    errors: 0,
+    message: 'Restore point created.',
+  });
+  assert.equal(manager.require(machine.id).firstSnapshotAt, '2026-08-17T12:00:00.000Z');
+});
+
+void test('the seed total survives restarts, and stops growing once there is a restore point', async () => {
+  // A 600 GB seed spans a fortnight of daemon restarts; an in-memory sum would reset on every one
+  // and the card would claim the capture had barely begun.
+  const manager = await openManager();
+  const machine = await manager.create({ displayName: 'A', os: 'linux', sourcePaths: [ABS('a')] });
+
+  await manager.recordRun(machine.id, {
+    id: 'r1',
+    machineId: machine.id,
+    startedAt: '2026-08-16T10:00:00.000Z',
+    finishedAt: '2026-08-16T11:00:00.000Z',
+    phase: 'stopped',
+    ok: false,
+    stopped: 'quota-brake',
+    uploadedBytes: 60 * 1024 ** 3,
+    errors: 0,
+    message: 'budget spent',
+  });
+  await manager.recordRun(machine.id, {
+    id: 'r2',
+    machineId: machine.id,
+    startedAt: '2026-08-17T10:00:00.000Z',
+    finishedAt: '2026-08-17T11:00:00.000Z',
+    phase: 'stopped',
+    ok: false,
+    stopped: 'quota-brake',
+    uploadedBytes: 8 * 1024 ** 3,
+    errors: 0,
+    message: 'budget spent',
+  });
+  assert.equal(manager.require(machine.id).seedUploadedBytes, 68 * 1024 ** 3);
+
+  // The run that finally lands the snapshot still counts — those bytes were part of the seed.
+  await manager.recordRun(machine.id, {
+    id: 'r3',
+    machineId: machine.id,
+    startedAt: '2026-08-18T10:00:00.000Z',
+    finishedAt: '2026-08-18T11:00:00.000Z',
+    phase: 'done',
+    ok: true,
+    snapshotId: 'abc',
+    uploadedBytes: 2 * 1024 ** 3,
+    errors: 0,
+    message: 'Restore point created.',
+  });
+  assert.equal(manager.require(machine.id).seedUploadedBytes, 70 * 1024 ** 3);
+
+  // From here the honest reading is the restore-point date, so the seed figure is frozen.
+  await manager.recordRun(machine.id, {
+    id: 'r4',
+    machineId: machine.id,
+    startedAt: '2026-08-19T10:00:00.000Z',
+    finishedAt: '2026-08-19T10:05:00.000Z',
+    phase: 'done',
+    ok: true,
+    snapshotId: 'def',
+    uploadedBytes: 5 * 1024 ** 3,
+    errors: 0,
+    message: 'Restore point created.',
+  });
+  assert.equal(manager.require(machine.id).seedUploadedBytes, 70 * 1024 ** 3);
+});
+
+void test('recordRun for a machine removed mid-run is a no-op, not a throw', async () => {
+  const manager = await openManager();
+  await manager.recordRun('gone', {
+    id: 'r1',
+    machineId: 'gone',
+    startedAt: '2026-08-16T10:00:00.000Z',
+    phase: 'error',
+    ok: false,
+    errors: 1,
+    message: 'x',
+  });
+});
+
+// ── settings migration ───────────────────────────────────────────────────────
+
+const STORED: MachineBackup = {
+  id: 'm1',
+  displayName: 'Workstation (Windows)',
+  os: 'windows',
+  repoPath: 'machine-backups/workstation-windows',
+  sourcePaths: [WINDOWS ? 'C:\\' : '/'],
+  excludes: [],
+  enabled: true,
+  dailyBudgetBytes: DEFAULT_DAILY_BUDGET_BYTES,
+  reserveBytes: 2 * 1024 ** 3,
+  retention: DEFAULT_RETENTION,
+  executor: { kind: 'self' },
+  createdAt: '2026-08-16T10:00:00.000Z',
+  updatedAt: '2026-08-16T10:00:00.000Z',
+};
+
+function loadDevice(extra: Record<string, unknown>): ReturnType<typeof loadDeviceDocument> {
+  return loadDeviceDocument(
+    { schemaVersion: DEVICE_SETTINGS_SCHEMA_VERSION, deviceId: 'd1', deviceName: 'host', folderPairs: {}, ...extra },
+    { now: '2026-08-16T00:00:00.000Z', hostname: 'host' },
+  );
+}
+
+void test('a pre-v4 device document loads with an empty machine list', () => {
+  const { doc, report } = loadDeviceDocument(
+    { schemaVersion: 3, deviceId: 'd1', deviceName: 'host', folderPairs: {} },
+    { now: '2026-08-16T00:00:00.000Z', hostname: 'host' },
+  );
+  assert.equal(report.migrated, true);
+  assert.equal(doc.schemaVersion, DEVICE_SETTINGS_SCHEMA_VERSION);
+  assert.deepEqual(doc.machineBackups, []);
+});
+
+void test('machine backups survive a load round trip', () => {
+  const { doc } = loadDevice({ machineBackups: [STORED] });
+  assert.equal(doc.machineBackups.length, 1);
+  assert.equal(doc.machineBackups[0]?.repoPath, 'machine-backups/workstation-windows');
+  assert.equal(doc.machineBackups[0]?.retention.keepDaily, 3);
+});
+
+void test('the seed total round-trips, and an unusable one only costs the progress bar', () => {
+  const kept = loadDevice({ machineBackups: [{ ...STORED, seedUploadedBytes: 68 * 1024 ** 3 }] });
+  assert.equal(kept.doc.machineBackups[0]?.seedUploadedBytes, 68 * 1024 ** 3);
+
+  // Nothing decides anything on this figure, so a broken one is dropped without a repair line —
+  // the machine itself is untouched and the next run's bytes start the count again.
+  const broken = loadDevice({ machineBackups: [{ ...STORED, seedUploadedBytes: -1 }] });
+  assert.equal(broken.doc.machineBackups.length, 1);
+  assert.equal(broken.doc.machineBackups[0]?.seedUploadedBytes, undefined);
+});
+
+void test('the window counter round-trips, and a half-readable one is dropped rather than half-believed', () => {
+  const spend = { resetAt: 1_800_000_000_000, bytes: 40 * 1024 ** 3 };
+  const kept = loadDevice({ machineBackups: [{ ...STORED, windowSpend: spend }] });
+  assert.deepEqual(kept.doc.machineBackups[0]?.windowSpend, spend);
+
+  // A count with no reset time cannot say which window it belongs to; carrying it into the wrong
+  // one would hold a machine that has spent nothing, so it goes.
+  const noReset = loadDevice({ machineBackups: [{ ...STORED, windowSpend: { bytes: 40 } }] });
+  assert.equal(noReset.doc.machineBackups.length, 1);
+  assert.equal(noReset.doc.machineBackups[0]?.windowSpend, undefined);
+  assert.ok(noReset.report.repairs.some((line) => line.includes('windowSpend')));
+
+  const junk = loadDevice({ machineBackups: [{ ...STORED, windowSpend: 'yesterday' }] });
+  assert.equal(junk.doc.machineBackups[0]?.windowSpend, undefined);
+
+  // Zero is a legitimate count — a window that opened and has had nothing charged to it yet.
+  const zero = loadDevice({
+    machineBackups: [{ ...STORED, windowSpend: { resetAt: 1_800_000_000_000, bytes: 0 } }],
+  });
+  assert.deepEqual(zero.doc.machineBackups[0]?.windowSpend, { resetAt: 1_800_000_000_000, bytes: 0 });
+});
+
+void test('an unknown os drops the machine rather than guessing which files to exclude', () => {
+  const { doc, report } = loadDevice({ machineBackups: [{ ...STORED, os: 'plan9' }] });
+  assert.equal(doc.machineBackups.length, 0);
+  assert.ok(report.repairs.some((line) => line.includes('unknown os')));
+});
+
+void test('a repo path pointing outside machine-backups/ drops the machine', () => {
+  const { doc, report } = loadDevice({ machineBackups: [{ ...STORED, repoPath: 'vaults/photos' }] });
+  assert.equal(doc.machineBackups.length, 0);
+  assert.ok(report.repairs.some((line) => line.includes('machine-backups')));
+});
+
+void test('a retention that keeps nothing is repaired to the default, not obeyed', () => {
+  const { doc, report } = loadDevice({
+    machineBackups: [{ ...STORED, retention: { keepDaily: 0, keepWeekly: 0 } }],
+  });
+  assert.deepEqual(doc.machineBackups[0]?.retention, DEFAULT_RETENTION);
+  assert.ok(report.repairs.some((line) => line.includes('kept no snapshots')));
+});
+
+void test('a stored brake floor below the enforceable minimum is raised, never obeyed', () => {
+  // The other half of the `reserveBytes: 0` defect: the control API used to accept a zero (or a
+  // token 100 MB) reserve, so a document written by such a build carries a guard the brake cannot
+  // enforce — it samples the account's allowance once a minute, and 100 MB is a fifth of what one
+  // sample interval uploads. Nothing re-validates a field that is never edited again, so the loader
+  // is the only place that can heal it. Raised, never lowered.
+  const { doc, report } = loadDevice({
+    machineBackups: [{ ...STORED, reserveBytes: 100 * 1024 ** 2, dailyBudgetBytes: 1024 ** 2 }],
+  });
+  assert.equal(doc.machineBackups[0]?.reserveBytes, MIN_RESERVE_BYTES);
+  assert.equal(doc.machineBackups[0]?.dailyBudgetBytes, MIN_DAILY_BUDGET_BYTES);
+  assert.ok(report.repairs.some((line) => line.includes('reserveBytes')));
+  assert.ok(report.repairs.some((line) => line.includes('dailyBudgetBytes')));
+
+  // A zero was already read as "absent" by the loader's positive-integer rule; it must land on the
+  // settled default rather than on the bare minimum.
+  const zeroed = loadDevice({ machineBackups: [{ ...STORED, reserveBytes: 0 }] });
+  assert.equal(zeroed.doc.machineBackups[0]?.reserveBytes, DEFAULT_RESERVE_BYTES);
+
+  // And a machine configured above the floor keeps exactly what it was given.
+  const raised = loadDevice({ machineBackups: [{ ...STORED, reserveBytes: 10 * 1024 ** 3 }] });
+  assert.equal(raised.doc.machineBackups[0]?.reserveBytes, 10 * 1024 ** 3);
+});
+
+void test('an unusable id is reassigned, and the machine keeps its repository', () => {
+  const { doc, report } = loadDevice({ machineBackups: [{ ...STORED, id: undefined }] });
+  assert.equal(doc.machineBackups.length, 1);
+  assert.equal(doc.machineBackups[0]?.repoPath, 'machine-backups/workstation-windows');
+  assert.ok(report.repairs.some((line) => line.includes('no usable id')));
+});
+
+void test('a malformed mounted executor drops the machine instead of silently becoming self', () => {
+  // Reinterpreting it as `self` would file the NAS's restore points under homeserver's hostname and
+  // start a second, parallel snapshot chain.
+  const { doc, report } = loadDevice({
+    machineBackups: [{ ...STORED, executor: { kind: 'mounted', mountPath: ABS('mnt/nas') } }],
+  });
+  assert.equal(doc.machineBackups.length, 0);
+  assert.ok(report.repairs.some((line) => line.includes('names no usable host')));
+});
+
+void test('an absent executor is read as "this machine runs it" — the rule of the feature', () => {
+  const { doc } = loadDevice({ machineBackups: [{ ...STORED, executor: undefined }] });
+  assert.deepEqual(doc.machineBackups[0]?.executor, { kind: 'self' });
+});
+
+void test('two machines stored against one repository keep only the first', () => {
+  const { doc, report } = loadDevice({
+    machineBackups: [STORED, { ...STORED, id: 'm2', displayName: 'Clone' }],
+  });
+  assert.equal(doc.machineBackups.length, 1);
+  assert.equal(doc.machineBackups[0]?.id, 'm1');
+  assert.ok(report.repairs.some((line) => line.includes('already used by another machine')));
+});
+
+void test('a lastRun claiming a snapshot on a failed run has the id stripped', () => {
+  // Otherwise a machine that never committed anything would read as recoverable.
+  const { doc } = loadDevice({
+    machineBackups: [
+      {
+        ...STORED,
+        lastRun: {
+          id: 'r1',
+          machineId: 'm1',
+          startedAt: '2026-08-16T10:00:00.000Z',
+          phase: 'error',
+          ok: false,
+          snapshotId: 'abc',
+          errors: 3,
+          message: 'boom',
+        },
+      },
+    ],
+  });
+  assert.equal(doc.machineBackups[0]?.lastRun?.snapshotId, undefined);
+  assert.equal(doc.machineBackups[0]?.lastRun?.errors, 3);
+});

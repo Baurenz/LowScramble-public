@@ -156,8 +156,8 @@ export function normaliseVaultRemotePath(input: unknown, field = 'scrambleRemote
  * overlap check is what stops a root pair from coexisting with any other pair.
  *
  * A leading `/` is **rejected** rather than stripped: it is nearly always someone pasting a local
- * absolute path into the remote field, and silently reinterpreting `/home/user/x` as
- * `home/user/x` inside the vault would create a confusing remote tree instead of an error.
+ * absolute path into the remote field, and silently reinterpreting `/home/you/x` as
+ * `home/you/x` inside the vault would create a confusing remote tree instead of an error.
  */
 export function normaliseRemoteSubpath(input: unknown, field = 'remoteSubpath'): string {
   if (typeof input !== 'string') {
@@ -311,6 +311,17 @@ export function localPathsOverlap(a: string, b: string): boolean {
   const y = pathKey(resolve(b));
   if (x === y) return true;
   return x.startsWith(y.endsWith(sep) ? y : y + sep) || y.startsWith(x.endsWith(sep) ? x : x + sep);
+}
+
+/**
+ * True only for the SAME path — never for one containing the other.
+ *
+ * Distinguishes "this is another destination for the folder that already exists here" from "this
+ * is nested inside a different folder and must be refused" — `localPathsOverlap` alone answers only
+ * "these interact somehow", which is one bit short of that decision.
+ */
+export function localPathsEqual(a: string, b: string): boolean {
+  return pathKey(resolve(a)) === pathKey(resolve(b));
 }
 
 // ── misc field validation ────────────────────────────────────────────────────────────────────

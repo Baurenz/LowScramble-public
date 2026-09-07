@@ -9,16 +9,27 @@
  * doing it in one place is why the ports can stay this plain.
  */
 
-import type { FolderPair, Vault } from '@lowscramble/core';
+import type { DirectFolderPair, DirectTarget, FolderPair, Vault } from '@lowscramble/core';
 import type {
   ActivityEntry,
   BridgeInfo,
+  ControlResultMap,
   DaemonStatus,
   DeviceSettingsPatch,
+  DirectFolderAddInput,
+  DirectFolderPatch,
+  DirectTargetCreateInput,
+  DirectTargetPatch,
+  DirectTargetStatus,
   FolderAddInput,
   FolderPatch,
   FsEntry,
+  MachineBackupCreateInput,
+  MachineBackupInfo,
+  MachineBackupPatch,
+  MachineBackupStatus,
   QuotaChoice,
+  RestorePointInfo,
   SyncConflict,
   VaultCreateInput,
   VaultPatch,
@@ -69,6 +80,56 @@ export interface DaemonPorts {
   /** End a standing `daily` arrangement. Idempotent — a pair that is not staged is a no-op. */
   stopStaging(vaultId: string, pairId: string): Promise<void>;
 
+  // ── direct sync targets (no Scramble Cloud involved) ──────────────────────────
+  /** Targets WITH their folder pairs — the wire contract is `DirectTargetStatus[]`, not bare targets. */
+  listDirectTargets(): Promise<DirectTargetStatus[]>;
+  createDirectTarget(input: DirectTargetCreateInput): Promise<DirectTarget>;
+  updateDirectTarget(targetId: string, patch: DirectTargetPatch): Promise<DirectTarget>;
+  removeDirectTarget(targetId: string): Promise<void>;
+  addDirectFolder(input: DirectFolderAddInput): Promise<DirectFolderPair>;
+  updateDirectFolder(
+    targetId: string,
+    pairId: string,
+    patch: DirectFolderPatch,
+  ): Promise<DirectFolderPair>;
+  removeDirectFolder(targetId: string, pairId: string): Promise<void>;
+  directSyncNow(targetId: string, pairId?: string): Promise<string[]>;
+  directCancelSync(targetId: string, pairId?: string): Promise<string[]>;
+
+  // ── machine backups (restic restore points) ──────────────────────────────────
+  /** Machines WITH their live status — the wire contract is `MachineBackupStatus[]`. */
+  listMachineBackups(): Promise<MachineBackupStatus[]>;
+  createMachineBackup(input: MachineBackupCreateInput): Promise<MachineBackupInfo>;
+  /** Also the pause switch (`patch.enabled`). */
+  updateMachineBackup(machineId: string, patch: MachineBackupPatch): Promise<MachineBackupInfo>;
+  /** Forgets the configuration only — the restic repository and its snapshots are left intact. */
+  removeMachineBackup(machineId: string): Promise<void>;
+  /** Queues the work and returns the run id, not the result. */
+  runMachineBackup(machineId: string): Promise<string>;
+  /** @returns whether there was a run to stop. Stopping is lossless — restic keeps its packs. */
+  cancelMachineBackup(machineId: string): Promise<boolean>;
+  /** Lists the repository's snapshots. Costs a listing over the bridge — never call it on a poll. */
+  listRestorePoints(machineId: string, limit?: number): Promise<RestorePointInfo[]>;
+  /** Lists ONE directory inside a restore point. Never recursive — see the op's contract. */
+  browseRestorePoint(input: {
+    machineId: string;
+    snapshotId: string;
+    path?: string;
+    limit?: number;
+  }): Promise<ControlResultMap['backup.browse']>;
+  /** Queues the restore and returns its id, not its result. */
+  restoreFromBackup(input: {
+    machineId: string;
+    snapshotId: string;
+    target: string;
+    include?: string[];
+    dryRun?: boolean;
+    verify?: boolean;
+    allowNonEmpty?: boolean;
+  }): Promise<ControlResultMap['backup.restore']>;
+  /** @returns whether there was a restore to stop. What was already written stays on disk. */
+  cancelRestore(machineId: string): Promise<boolean>;
+
   // ── conflicts ────────────────────────────────────────────────────────────────
   listConflicts(vaultId?: string): SyncConflict[];
   resolveConflict(vaultId: string, pairId: string, path: string, keep: 'local' | 'remote'): Promise<void>;
@@ -76,7 +137,13 @@ export interface DaemonPorts {
   // ── settings ─────────────────────────────────────────────────────────────────
   /** Must already be stripped of anything secret-shaped — see `Daemon.getSettings`. */
   getSettings(): { device: unknown; global: unknown };
-  patchSettings(patch: DeviceSettingsPatch): Promise<void>;
+  /**
+   * Persist a validated patch. Returns which of the patched fields are saved but **not live yet**
+   * (see `ControlResultMap['settings.set']`) — never `void`: "we wrote it" and "it is in effect"
+   * are different facts, and collapsing them is the same silent lie this op used to tell by
+   * dropping fields it did not recognise.
+   */
+  patchSettings(patch: DeviceSettingsPatch): Promise<{ ok: true; restartRequired?: string[] }>;
 
   // ── browsing & diagnostics ───────────────────────────────────────────────────
   listDirectory(path: string): Promise<FsListResult>;

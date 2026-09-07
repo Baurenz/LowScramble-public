@@ -147,7 +147,7 @@ const folder: FolderPairStatus = {
 const status: DaemonStatus = {
   version: '0.1.0',
   health: 'ready',
-  host: 'example-host',
+  host: 'homeserver',
   platform: 'linux',
   loggedIn: true,
   account: { email: 'me@example.com', plan: 'premium', usedBytes: 1024 ** 3, quotaBytes: 20 * 1024 ** 4 },
@@ -198,6 +198,30 @@ test('formatStatus surfaces health, account, bridge and the vault table', () => 
   assert.match(out, /photos\s+unlocked/);
   assert.match(out, /30m00s ago/);
   assert.doesNotMatch(out, /not logged in/);
+});
+
+test('formatStatus names the build behind the version, and omits it when unstamped', () => {
+  // Every workspace ships one version now, so `v0.3.0` alone no longer identifies a build —
+  // but a daemon that sends no stamp (an older one over the tailnet) must not render "unknown"
+  // in a column of its own; the field simply is not there.
+  assert.doesNotMatch(formatStatus(status, PLAIN, NOW), /build /);
+  const stamped = formatStatus(
+    { ...status, build: { commit: '4454c3f75a1f2beedfaaf9576f865610eaae045f', builtAt: '2026-08-21T00:57:44.125Z' } },
+    PLAIN,
+    NOW,
+  );
+  assert.match(stamped, /v0\.1\.0 · build 4454c3f · homeserver · linux/);
+  assert.doesNotMatch(stamped, /uncommitted/);
+  const dirty = formatStatus(
+    {
+      ...status,
+      build: { commit: '4454c3f75a1f2beedfaaf9576f865610eaae045f', builtAt: '2026-08-21T00:57:44.125Z', dirty: true },
+    },
+    PLAIN,
+    NOW,
+  );
+  // A word, never a `-dirty` suffix on the sha: a suffixed sha gets pasted into `git show`.
+  assert.match(dirty, /build 4454c3f \(uncommitted\)/);
 });
 
 test('formatStatus calls out a logged-out daemon and lists issues', () => {

@@ -52,6 +52,8 @@ import { SecretStoreLockedError, WrongPassphraseError } from '../secrets/SecretS
 import { obscure, reveal } from '../rclone/obscure.js';
 import { SettingsStore } from '../settings/SettingsStore.js';
 import type { GlobalVaultDef } from '../settings/types.js';
+import { assertAtMostOneTwoWay, assertDestinationEndpointsDistinct, assertFoldersDoNotNest } from '../folders/validation.js';
+import { effectiveExcludes, isScramble, type ScrambleDestination, type SyncFolder } from '../folders/types.js';
 import {
   type CryptOptions,
   type FolderPair,
@@ -63,7 +65,7 @@ import {
 } from './types.js';
 import {
   VaultValidationError,
-  localPathsOverlap,
+  localPathsEqual,
   normaliseExcludes,
   normaliseIntervalSeconds,
   normaliseRemoteSubpath,
@@ -330,16 +332,14 @@ export class VaultManager {
   list(): Vault[] {
     const device = this.#settings.device();
     const global = this.#settings.global();
-    return global.vaults.map((def) =>
-      assembleVault(def, device.folderPairs[def.id] ?? [], global.updatedAt),
-    );
+    return global.vaults.map((def) => assembleVault(def, device.folders, global.updatedAt));
   }
 
   get(id: string): Vault | undefined {
     const global = this.#settings.global();
     const def = global.vaults.find((v) => v.id === id);
     if (def === undefined) return undefined;
-    return assembleVault(def, this.#settings.device().folderPairs[id] ?? [], global.updatedAt);
+    return assembleVault(def, this.#settings.device().folders, global.updatedAt);
   }
 
   /** Like {@link get}, but throws {@link VaultNotFoundError} instead of returning `undefined`. */
@@ -571,7 +571,14 @@ export class VaultManager {
 
     await this.#settings.update(
       ({ global, device }) => {
-        delete device.folderPairs[id];
+        // Drop this vault's destinations from every folder; a folder left with none is removed
+        // entirely — a folder here IS its destinations, there is nothing else to keep it for.
+        device.folders = device.folders
+          .map((f) => ({
+            ...f,
+            destinations: f.destinations.filter((d) => !(isScramble(d) && d.vaultId === id)),
+          }))
+          .filter((f) => f.destinations.length > 0);
         global.vaults = global.vaults.filter((v) => v.id !== id);
       },
       { order: 'device-first' },
@@ -588,9 +595,13 @@ export class VaultManager {
   /**
    * Add a folder pair.
    *
-   * The overlap check spans **every pair of every vault on this device**, not just the target
-   * vault's own pairs — two vaults syncing nested local trees corrupt each other's bisync
-   * baselines exactly as readily as two pairs of one vault do.
+   * Behind the same `FolderPair`-shaped API as always, this now operates on the folder-centric
+   * model: a candidate whose local path EXACTLY matches an existing `SyncFolder` becomes a second
+   * destination on that folder (this is how a folder ends up synced to both Scramble and a NAS);
+   * anything that merely overlaps — nests inside, or contains — a DIFFERENT folder is refused by
+   * `assertFoldersDoNotNest`, spanning every folder on this device regardless of which vault or
+   * direct target it targets. Two folders syncing nested local trees corrupt each other's bisync
+   * baselines exactly as readily as two destinations of one folder did before this model existed.
    */
   async addFolder(input: FolderAddOptions): Promise<FolderPair> {
     const vault = this.require(input.vaultId);
@@ -604,29 +615,57 @@ export class VaultManager {
       input.remoteSubpath ?? defaultRemoteSubpath(resolved.path),
     );
 
-    await this.#assertLocalPathIsFree(resolved.realPath, undefined);
+    const device = this.#settings.device();
+    const existingFolder = device.folders.find((f) => localPathsEqual(f.localPath, resolved.path));
+    if (existingFolder === undefined) {
+      await assertFoldersDoNotNest(device.folders, resolved.realPath, this.#probe);
+    }
+    // Vault-wide, cross-FOLDER remote-path check — `assertDestinationEndpointsDistinct` below only
+    // covers destinations of the same folder, and two unrelated folders both writing into
+    // `vaults/x/photos` would corrupt each other's bisync state exactly as two pairs of one folder
+    // would.
     this.#assertRemoteSubpathIsFree(vault.id, remoteSubpath, undefined);
 
-    const pair: FolderPair = {
+    const dest: ScrambleDestination = {
+      kind: 'scramble',
       id: this.#newId(),
-      localPath: resolved.path,
+      vaultId: vault.id,
       remoteSubpath,
       mode: input.mode ?? vault.defaultMode,
       enabled: input.enabled ?? true,
       excludes: normaliseExcludes(input.excludes),
-      // Stored only when it differs from the default, so `device.json` does not fill with
-      // `"uploadPriority": "normal"` on every pair that never expressed a preference.
-      ...(input.uploadPriority !== undefined && input.uploadPriority !== 'normal'
-        ? { uploadPriority: input.uploadPriority }
-        : {}),
     };
 
+    const folderId = existingFolder?.id ?? this.#newId();
+    const nowIso = this.#now().toISOString();
+    const candidate: SyncFolder = {
+      id: folderId,
+      displayName: existingFolder?.displayName ?? (basename(resolved.path) || resolved.path),
+      localPath: resolved.path,
+      excludes: existingFolder?.excludes ?? [],
+      enabled: existingFolder?.enabled ?? true,
+      destinations: [...(existingFolder?.destinations ?? []), dest],
+      createdAt: existingFolder?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+      // `uploadPriority` lives on the FOLDER, not the destination (it orders folders against each
+      // other for the single account-wide allowance — see folders/types.ts). An existing folder's
+      // priority is never overwritten by adding a second destination to it.
+      ...(existingFolder?.uploadPriority !== undefined
+        ? { uploadPriority: existingFolder.uploadPriority }
+        : input.uploadPriority !== undefined && input.uploadPriority !== 'normal'
+          ? { uploadPriority: input.uploadPriority }
+          : {}),
+    };
+    assertDestinationEndpointsDistinct(candidate);
+    assertAtMostOneTwoWay(candidate);
+
     await this.#settings.updateDevice((draft) => {
-      const list = draft.folderPairs[vault.id] ?? [];
-      list.push(pair);
-      draft.folderPairs[vault.id] = list;
+      const idx = draft.folders.findIndex((f) => f.id === folderId);
+      if (idx >= 0) draft.folders[idx] = structuredClone(candidate);
+      else draft.folders.push(structuredClone(candidate));
     });
 
+    const pair = projectFolderPair(candidate, dest);
     this.#emit({ type: 'folder-added', vaultId: vault.id, pair });
     this.#touchVault(vault.id);
     return pair;
@@ -647,25 +686,46 @@ export class VaultManager {
       this.#assertRemoteSubpathIsFree(vaultId, remoteSubpath, pairId);
     }
     const excludes = patch.excludes !== undefined ? normaliseExcludes(patch.excludes) : undefined;
+    const mode = patch.mode;
 
     let updated: FolderPair | undefined;
     await this.#settings.updateDevice((draft) => {
-      const list = draft.folderPairs[vaultId];
-      const target = list?.find((p) => p.id === pairId);
-      if (list === undefined || target === undefined) {
+      const folder = draft.folders.find((f) =>
+        f.destinations.some((d) => isScramble(d) && d.vaultId === vaultId && d.id === pairId),
+      );
+      const dest = folder?.destinations.find(
+        (d): d is ScrambleDestination => isScramble(d) && d.vaultId === vaultId && d.id === pairId,
+      );
+      if (folder === undefined || dest === undefined) {
         throw new FolderPairNotFoundError(vaultId, pairId);
       }
-      if (patch.mode !== undefined) target.mode = patch.mode;
-      if (patch.enabled !== undefined) target.enabled = patch.enabled;
-      if (excludes !== undefined) target.excludes = excludes;
-      if (remoteSubpath !== undefined) target.remoteSubpath = remoteSubpath;
+
+      if (remoteSubpath !== undefined && remoteSubpath !== dest.remoteSubpath) {
+        assertDestinationEndpointsDistinct({
+          ...folder,
+          destinations: folder.destinations.map((d) => (d === dest ? { ...d, remoteSubpath } : d)),
+        });
+      }
+      if (mode !== undefined && mode !== dest.mode) {
+        assertAtMostOneTwoWay({
+          ...folder,
+          destinations: folder.destinations.map((d) => (d === dest ? { ...d, mode } : d)),
+        });
+      }
+
+      if (mode !== undefined) dest.mode = mode;
+      if (patch.enabled !== undefined) dest.enabled = patch.enabled;
+      if (excludes !== undefined) dest.excludes = excludes;
+      if (remoteSubpath !== undefined) dest.remoteSubpath = remoteSubpath;
       if (patch.uploadPriority !== undefined) {
         // `normal` is stored as absence — see `addFolder`. Deleting rather than writing it keeps
-        // one representation of the default instead of two that have to stay in agreement.
-        if (patch.uploadPriority === 'normal') delete target.uploadPriority;
-        else target.uploadPriority = patch.uploadPriority;
+        // one representation of the default instead of two that have to stay in agreement. This is
+        // folder-level: it reorders the FOLDER against others, so it applies to every destination.
+        if (patch.uploadPriority === 'normal') delete folder.uploadPriority;
+        else folder.uploadPriority = patch.uploadPriority;
       }
-      updated = structuredClone(target);
+      folder.updatedAt = this.#now().toISOString();
+      updated = projectFolderPair(folder, dest);
     });
 
     if (updated === undefined) throw new FolderPairNotFoundError(vaultId, pairId);
@@ -680,16 +740,29 @@ export class VaultManager {
    * Neither the local folder nor the remote subtree is touched — this only stops syncing them.
    * The pair's bisync workdir under `state/<vaultId>/<pairId>/` is left for the caller to clean up
    * (the daemon does it), because deleting a baseline is the one thing that forces a `--resync`.
+   * Removing this vault's LAST destination for a folder that also syncs elsewhere (a NAS, say)
+   * leaves the folder in place with its other destination untouched; removing its only destination
+   * removes the folder record entirely — a folder here IS its destinations.
    */
   async removeFolder(vaultId: string, pairId: string): Promise<void> {
     this.require(vaultId);
     let found = false;
     await this.#settings.updateDevice((draft) => {
-      const list = draft.folderPairs[vaultId] ?? [];
-      const next = list.filter((p) => p.id !== pairId);
-      found = next.length !== list.length;
-      if (next.length > 0) draft.folderPairs[vaultId] = next;
-      else delete draft.folderPairs[vaultId];
+      const idx = draft.folders.findIndex((f) =>
+        f.destinations.some((d) => isScramble(d) && d.vaultId === vaultId && d.id === pairId),
+      );
+      if (idx < 0) return;
+      const folder = draft.folders[idx];
+      if (folder === undefined) return;
+      const next = folder.destinations.filter((d) => !(isScramble(d) && d.vaultId === vaultId && d.id === pairId));
+      found = next.length !== folder.destinations.length;
+      if (!found) return;
+      if (next.length > 0) {
+        folder.destinations = next;
+        folder.updatedAt = this.#now().toISOString();
+      } else {
+        draft.folders.splice(idx, 1);
+      }
     });
     if (!found) throw new FolderPairNotFoundError(vaultId, pairId);
     this.#emit({ type: 'folder-removed', vaultId, pairId });
@@ -870,49 +943,31 @@ export class VaultManager {
   }
 
   /**
-   * Reject a local path that equals, contains, or is contained by any configured pair.
+   * Reject a remote subpath already used by another of THIS VAULT's destinations, on any folder.
    *
-   * Comparison is on `realpath`s: two pairs can name the same directory through different symlinks
-   * and a string comparison would happily accept both.
+   * Local-path nesting is checked globally now (`assertFoldersDoNotNest`, spanning every folder on
+   * the device regardless of vault or direct target) — this one stays vault-scoped and pair-shaped
+   * because it is about the vault's own remote tree, which only this vault's destinations write
+   * into. `assertDestinationEndpointsDistinct` (folders/validation.ts) covers the narrower case of
+   * two destinations on the SAME folder; this covers two DIFFERENT folders both targeting this
+   * vault at overlapping remote paths, which that function cannot see.
    */
-  async #assertLocalPathIsFree(candidateRealPath: string, ignorePairId: string | undefined): Promise<void> {
-    for (const vault of this.list()) {
-      for (const pair of vault.folders) {
-        if (pair.id === ignorePairId) continue;
-        let otherReal: string;
-        try {
-          otherReal = await this.#probe.realpath(pair.localPath);
-        } catch {
-          // Path currently unavailable (unmounted share) — fall back to the configured string.
-          otherReal = pair.localPath;
-        }
-        if (localPathsOverlap(candidateRealPath, otherReal)) {
-          throw new VaultValidationError(
-            'localPath',
-            `Local path overlaps the folder already synced by vault ${JSON.stringify(vault.name)} ` +
-              `(${pair.localPath}). Nested sync roots make each bisync run see the other's ` +
-              `deletions as remote deletions and propagate them again — refusing.`,
-          );
-        }
-      }
-    }
-  }
-
   #assertRemoteSubpathIsFree(
     vaultId: string,
     candidate: string,
-    ignorePairId: string | undefined,
+    ignoreDestId: string | undefined,
   ): void {
-    const vault = this.require(vaultId);
-    for (const pair of vault.folders) {
-      if (pair.id === ignorePairId) continue;
-      if (remotePathsOverlap(candidate, pair.remoteSubpath)) {
-        throw new VaultValidationError(
-          'remoteSubpath',
-          `Remote subpath ${JSON.stringify(candidate || '<vault root>')} overlaps the pair ` +
-            `already mapped to ${JSON.stringify(pair.remoteSubpath || '<vault root>')} in this ` +
-            `vault. Two pairs writing into the same remote subtree corrupt each other's state.`,
-        );
+    for (const folder of this.#settings.device().folders) {
+      for (const dest of folder.destinations) {
+        if (!isScramble(dest) || dest.vaultId !== vaultId || dest.id === ignoreDestId) continue;
+        if (remotePathsOverlap(candidate, dest.remoteSubpath)) {
+          throw new VaultValidationError(
+            'remoteSubpath',
+            `Remote subpath ${JSON.stringify(candidate || '<vault root>')} overlaps the folder ` +
+              `already mapped to ${JSON.stringify(dest.remoteSubpath || '<vault root>')} in this ` +
+              `vault. Two folders writing into the same remote subtree corrupt each other's state.`,
+          );
+        }
       }
     }
   }
@@ -920,12 +975,48 @@ export class VaultManager {
 
 // ── helpers ──────────────────────────────────────────────────────────────────────────────────
 
-/** Merge the synced definition with this device's folder pairs into the public `Vault` shape. */
+/** Every (folder, destination) pair where the destination is a Scramble destination of `vaultId`. */
+function scrambleDestinationsFor(
+  folders: readonly SyncFolder[],
+  vaultId: string,
+): { folder: SyncFolder; dest: ScrambleDestination }[] {
+  const out: { folder: SyncFolder; dest: ScrambleDestination }[] = [];
+  for (const folder of folders) {
+    for (const dest of folder.destinations) {
+      if (isScramble(dest) && dest.vaultId === vaultId) out.push({ folder, dest });
+    }
+  }
+  return out;
+}
+
+/**
+ * Project one (folder, destination) onto the public `FolderPair` shape every existing caller
+ * already expects — `id` is the DESTINATION's id (what names the bisync workdir and every other
+ * piece of runtime state keyed on a "pair"), never the folder's.
+ */
+function projectFolderPair(folder: SyncFolder, dest: ScrambleDestination): FolderPair {
+  const priority = folder.uploadPriority;
+  return {
+    id: dest.id,
+    localPath: folder.localPath,
+    remoteSubpath: dest.remoteSubpath,
+    mode: dest.mode,
+    // Either the folder or this one destination being off is enough to stop it.
+    enabled: folder.enabled && dest.enabled,
+    excludes: effectiveExcludes(folder, dest),
+    ...(priority !== undefined && priority !== 'normal' ? { uploadPriority: priority } : {}),
+  };
+}
+
+/** Merge the synced definition with this device's folders into the public `Vault` shape. */
 function assembleVault(
   def: GlobalVaultDef,
-  folders: FolderPair[],
+  allFolders: readonly SyncFolder[],
   fallbackTimestamp: string,
 ): Vault {
+  const pairs = scrambleDestinationsFor(allFolders, def.id).map(({ folder, dest }) =>
+    projectFolderPair(folder, dest),
+  );
   return {
     id: def.id,
     name: def.name,
@@ -937,7 +1028,7 @@ function assembleVault(
     ...(def.encryption === 'passphrase' ? { cryptKeyRef: cryptKeyRef(def.id) } : {}),
     defaultMode: def.defaultMode,
     crypt: { ...def.crypt },
-    folders: folders.map((f) => ({ ...f, excludes: [...f.excludes] })),
+    folders: pairs,
     schedule: { ...def.schedule },
     // `GlobalVaultDef.createdAt`/`updatedAt` are optional so that pre-existing documents stay
     // loadable; fall back to the document-level timestamp the caller passes in.

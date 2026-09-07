@@ -9,6 +9,7 @@ import { Led } from '@/components/primitives/Led';
 import { Panel, SectionLabel } from '@/components/primitives/Panel';
 import { Slider } from '@/components/primitives/Slider';
 import { DataRow } from '@/components/primitives/Readout';
+import { buildSummary, VersionTag } from '@/components/primitives/VersionTag';
 import { ConnectionForm } from '@/components/connection/ConnectionForm';
 import { GeekMode } from '@/components/diagnostics/GeekMode';
 import { TopBar } from '@/components/shell/TopBar';
@@ -38,11 +39,11 @@ const DEFAULT_DAILY_CAP_BYTES = 70_000_000_000;
 /**
  * Settings.
  *
- * Split by *who owns the value*, because that is the distinction that actually bites here:
- * the connection and the theme belong to this window; device name, bandwidth and auto-sync belong
- * to the daemon; and the tool paths belong to the daemon but cannot be changed from here at all —
- * `DeviceSettingsPatch` has no field for them. Rather than pretend, they are shown read-only with
- * the reason.
+ * Split by *who owns the value*, because that is the distinction that actually bites here: the
+ * connection, the theme and the update preference belong to this window; device name, bandwidth,
+ * auto-sync and the three external-binary paths belong to the daemon — and of those, two only take
+ * hold when it restarts, which is why they get their own Save button and why the daemon reports
+ * `restartRequired` rather than letting this screen guess.
  */
 export function SettingsScreen(): React.JSX.Element {
   const status = useAppStore((s) => s.status);
@@ -58,6 +59,10 @@ export function SettingsScreen(): React.JSX.Element {
   /** Whole percent of the account's daily upload cap. Converted to a fraction only at save time. */
   const [dayPercent, setDayPercent] = useState(DEFAULT_DAY_PERCENT);
   const [launchAtLogin, setLaunchAtLogin] = useState(false);
+  /** The daemon's three external-binary paths. Empty string means "resolve it from PATH". */
+  const [rclonePath, setRclonePath] = useState('');
+  const [scrambleCliPath, setScrambleCliPath] = useState('');
+  const [resticPath, setResticPath] = useState('');
   const [info, setInfo] = useState<AppInfo | undefined>(undefined);
   const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -87,6 +92,9 @@ export function SettingsScreen(): React.JSX.Element {
             ? DEFAULT_DAY_PERCENT
             : Math.round(read.quotaCeilingFraction * 100),
         );
+        setRclonePath(read.rclonePath ?? '');
+        setScrambleCliPath(read.scrambleCliPath ?? '');
+        setResticPath(read.resticPath ?? '');
       }
       setLaunchAtLogin(autostart);
       setInfo(appInfo);
@@ -114,7 +122,47 @@ export function SettingsScreen(): React.JSX.Element {
         toast.error(errorLine(res.error));
         return;
       }
-      toast.success('Settings saved.');
+      // "Saved" and "in effect" are different facts, and the daemon is the only one that knows
+      // which fields it could apply live. Saying only "Settings saved." for a field that needs a
+      // restart is the same silent lie this op used to tell by dropping fields it did not know.
+      const pending = res.data?.restartRequired ?? [];
+      toast.success(
+        pending.length > 0
+          ? `Settings saved. ${pending.join(', ')} takes effect when the daemon restarts.`
+          : 'Settings saved.',
+      );
+      await refresh();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  /**
+   * Save the three binary paths as their own action, not as part of "Save device settings".
+   *
+   * Deliberately separate: two of the three only take hold when the daemon restarts, so bundling
+   * them with the live settings would make one Save button mean two different things. `''` is sent
+   * as `null` — the wire spelling of "resolve it from PATH", which is the ABSENCE of the setting
+   * rather than an empty path.
+   */
+  const saveToolPaths = async (): Promise<void> => {
+    setSaving(true);
+    try {
+      const res = await api.settingsSet({
+        rclonePath: rclonePath.trim() === '' ? null : rclonePath.trim(),
+        scrambleCliPath: scrambleCliPath.trim() === '' ? null : scrambleCliPath.trim(),
+        resticPath: resticPath.trim() === '' ? null : resticPath.trim(),
+      });
+      if (!res.ok) {
+        toast.error(errorLine(res.error));
+        return;
+      }
+      const pending = res.data?.restartRequired ?? [];
+      toast.success(
+        pending.length > 0
+          ? `Tool paths saved. ${pending.join(', ')} takes effect when the daemon restarts.`
+          : 'Tool paths saved.',
+      );
       await refresh();
     } finally {
       setSaving(false);
@@ -142,6 +190,8 @@ export function SettingsScreen(): React.JSX.Element {
     try {
       const res = await api.update.install();
       if (!res.ok) toast.error(res.error ?? 'Could not install the update.');
+      // On an auto platform a successful call quits the app, so there is nothing to say. On a
+      // manual one it opened a browser tab, which is worth confirming.
       else if (updateState?.installCapability === 'manual') toast.success('Opened the release page.');
     } finally {
       setInstallingUpdate(false);
@@ -158,12 +208,11 @@ export function SettingsScreen(): React.JSX.Element {
    * can make. The cap comes from the daemon's own account figure when it has one, and the note
    * below says plainly why the remaining share is not simply spare.
    */
-  const capBytes = status?.upload?.capBytes ?? DEFAULT_DAILY_CAP_BYTES;
-  const daySizeHint =
-    `About ${formatBytes((capBytes * dayPercent) / 100)} of the account's ` +
-    `${formatBytes(capBytes)} daily upload allowance. The rest is deliberately left alone: ` +
-    'another device or Scramble’s own apps spend from the same allowance.';
-
+  /**
+   * One line for the whole updater. `undefined` and `idle` read as "checking" on purpose: the first
+   * check fires at app start, so those two states are what a freshly-opened Settings screen sees a
+   * few hundred milliseconds before the real answer arrives — and "Up to date" would be a guess.
+   */
   const updateStatusLabel = ((): string => {
     switch (updateState?.status) {
       case undefined:
@@ -183,6 +232,12 @@ export function SettingsScreen(): React.JSX.Element {
     }
   })();
   const updateActionable = updateState?.status === 'available' || updateState?.status === 'downloaded';
+
+  const capBytes = status?.upload?.capBytes ?? DEFAULT_DAILY_CAP_BYTES;
+  const daySizeHint =
+    `About ${formatBytes((capBytes * dayPercent) / 100)} of the account's ` +
+    `${formatBytes(capBytes)} daily upload allowance. The rest is deliberately left alone: ` +
+    'another device or Scramble’s own apps spend from the same allowance.';
 
   return (
     <>
@@ -321,16 +376,36 @@ export function SettingsScreen(): React.JSX.Element {
         <section className="space-y-3">
           <SectionLabel>Tools on the daemon</SectionLabel>
           <Panel className="space-y-1 p-4">
-            <dl>
-              <DataRow label="rclone binary" value={device.rclonePath ?? 'resolved from PATH'} />
+            <ToolPathRow
+              label="rclone binary"
+              value={rclonePath}
+              onChange={setRclonePath}
+              hint="Absolute path on the daemon host. Blank resolves it from PATH. Takes effect when the daemon restarts."
+            />
+            <ToolPathRow
+              label="scramble-cli binary"
+              value={scrambleCliPath}
+              onChange={setScrambleCliPath}
+              hint="Absolute path on the daemon host. Blank resolves it from PATH. Takes effect when the daemon restarts."
+            />
+            <ToolPathRow
+              label="restic binary"
+              value={resticPath}
+              onChange={setResticPath}
+              hint="Absolute path on the daemon host, for machine restore points. Blank resolves it from PATH — which a service manager's PATH often cannot. Applies to the next backup run, no restart needed."
+            />
+            <div className="flex items-center gap-2 pt-1">
+              <Button size="xs" disabled={saving} onClick={() => void saveToolPaths()}>
+                {saving ? <Loader2 className="size-3 animate-spin" /> : null} Save tool paths
+              </Button>
+            </div>
+            <dl className="border-line border-t pt-2">
               <DataRow label="rclone version" value={status?.rclone.version ?? UNKNOWN} />
               <DataRow label="rclone rc endpoint" value={status?.rclone.rcUrl ?? 'not running'} />
-              <DataRow label="scramble-cli binary" value={device.scrambleCliPath ?? 'resolved from PATH'} />
             </dl>
             <p className="text-ink-3 pt-2 text-2xs leading-relaxed">
-              These live in the daemon's own configuration on {status?.host ?? 'the daemon host'} and are
-              read-only here — the control API has no operation for changing them. Edit
-              <span className="numeric"> device.json</span> on that machine and restart the daemon.
+              These are the daemon's own configuration on {status?.host ?? 'the daemon host'}, not this
+              window's — the paths have to make sense on <em>that</em> machine, which may not be this one.
             </p>
           </Panel>
         </section>
@@ -410,18 +485,57 @@ export function SettingsScreen(): React.JSX.Element {
                     : `${formatBytes(status.account.usedBytes)} of ${formatBytes(status.account.quotaBytes)}`
                 }
               />
-              <DataRow label="Daemon" value={status === undefined ? UNKNOWN : `v${status.version} · ${status.platform} · ${status.host}`} />
+              {/*
+                Two artefacts, one version number each — and since every workspace now ships the
+                SAME number, these two rows will usually read identically. That is the point: when
+                they do NOT, something is genuinely mismatched. Which build each one is lives
+                behind the hover, because the number alone can no longer tell them apart.
+              */}
+              <DataRow
+                label="Daemon"
+                value={
+                  status === undefined ? (
+                    UNKNOWN
+                  ) : (
+                    <span className="inline-flex items-baseline gap-1">
+                      <VersionTag label="Daemon" version={status.version} build={status.build} />
+                      <span>
+                        · {status.platform} · {status.host}
+                      </span>
+                    </span>
+                  )
+                }
+              />
               <DataRow
                 label="Desktop app"
-                value={info === undefined ? UNKNOWN : `v${info.version} · Electron ${info.electron} · Chromium ${info.chrome} · Node ${info.node}`}
+                value={
+                  info === undefined ? (
+                    UNKNOWN
+                  ) : (
+                    <span className="inline-flex items-baseline gap-1">
+                      <VersionTag label="Desktop app" version={info.version} build={info.build} />
+                      <span>
+                        · Electron {info.electron} · Chromium {info.chrome} · Node {info.node}
+                      </span>
+                    </span>
+                  )
+                }
               />
+              {/*
+                The two stamps spelled out, not only behind the hovers above: this is the panel
+                someone reads when filing "it does X on my machine", and a sha you cannot select
+                and paste is no use there. It is also the keyboard/screen-reader path to the same
+                facts, which a hover on its own is not.
+              */}
+              <DataRow label="Daemon build" value={status === undefined ? UNKNOWN : buildSummary(status.build)} />
+              <DataRow label="Desktop app build" value={info === undefined ? UNKNOWN : buildSummary(info.build)} />
             </dl>
 
             <div className="border-line space-y-2 border-t pt-3">
               <FieldRow
                 label="Automatically check for updates"
                 htmlFor="auto-check-updates"
-                description="Downloads happen quietly in the background. Installing always waits for any active sync on this device to finish first."
+                description="Downloads happen only when you ask. Installing always waits for any active sync on this device to finish first."
                 control={
                   <Switch
                     id="auto-check-updates"
@@ -431,7 +545,7 @@ export function SettingsScreen(): React.JSX.Element {
                 }
               />
               <div className="flex items-center gap-2">
-                <span className="text-ink-2 text-xs">{updateStatusLabel}</span>
+                <span className="text-ink-2 selectable text-xs">{updateStatusLabel}</span>
                 {updateActionable ? (
                   <Button
                     size="xs"
@@ -485,5 +599,42 @@ export function SettingsScreen(): React.JSX.Element {
         </section>
       </div>
     </>
+  );
+}
+
+/**
+ * One editable daemon-side binary path.
+ *
+ * A plain `Input`, not a folder picker: the picker browses THIS machine, and the daemon may be
+ * another one entirely — offering it here would let a user pick a path that cannot exist over there.
+ */
+function ToolPathRow({
+  label,
+  value,
+  onChange,
+  hint,
+}: {
+  label: string;
+  value: string;
+  onChange: (next: string) => void;
+  hint: string;
+}): React.JSX.Element {
+  const id = `tool-${label.replace(/\s+/g, '-')}`;
+  return (
+    <FieldRow
+      label={label}
+      htmlFor={id}
+      description={hint}
+      control={
+        <Input
+          id={id}
+          value={value}
+          spellCheck={false}
+          placeholder="resolved from PATH"
+          onChange={(e) => onChange(e.target.value)}
+          className="numeric w-64"
+        />
+      }
+    />
   );
 }

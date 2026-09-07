@@ -152,11 +152,11 @@ test('a fresh server reclaims a stale lock left by a dead process', { skip: proc
 // --- ADR-0007: Tailscale-bound TCP transport -------------------------------------------------
 
 test('assertTailscaleRange: accepts the 100.64.0.0/10 boundaries, rejects everything else', () => {
-  const accepted = ['100.64.0.0', '100.76.238.13', '100.100.100.100', '100.127.255.255'];
+  const accepted = ['100.64.0.0', '100.80.0.42', '100.100.100.100', '100.127.255.255'];
   const rejected = [
     '100.63.255.255', // just below the range
     '100.128.0.0', // just above the range
-    '192.0.2.25', // outside the tailnet CGNAT range (RFC 5737 documentation address)
+    '192.0.2.25', // LAN
     '127.0.0.1', // loopback
     '0.0.0.0', // wildcard
     'localhost', // not an IPv4 literal
@@ -188,7 +188,7 @@ test('ControlServer requires a token for any TCP target', () => {
       new ControlServer({
         handler: OK_HANDLER,
         target: unixTarget('ctl7'),
-        additionalTargets: [{ kind: 'tcp', host: '100.76.238.13', port: 47433 }],
+        additionalTargets: [{ kind: 'tcp', host: '100.80.0.42', port: 47433 }],
         // no token
       }),
     /bearer token is required/,
@@ -199,7 +199,7 @@ test('ControlServer rejects an out-of-tailnet-range TCP target BEFORE attempting
   const server = new ControlServer({
     handler: OK_HANDLER,
     target: unixTarget('ctl8'),
-    additionalTargets: [{ kind: 'tcp', host: '192.0.2.25', port: 47433 }], // documentation IP, not tailnet
+    additionalTargets: [{ kind: 'tcp', host: '192.0.2.25', port: 47433 }], // real LAN IP, not tailnet
     token: 'test-token',
   });
   // Must reject via the range guard, not e.g. EADDRNOTAVAIL from the OS — proving the check runs
@@ -209,7 +209,7 @@ test('ControlServer rejects an out-of-tailnet-range TCP target BEFORE attempting
 
 test('ControlClient requires a token when constructed with a TCP target', () => {
   assert.throws(
-    () => new ControlClient({ target: { kind: 'tcp', host: '100.76.238.13', port: 47433 } }),
+    () => new ControlClient({ target: { kind: 'tcp', host: '100.80.0.42', port: 47433 } }),
     /bearer token is required/,
   );
 });
@@ -226,7 +226,7 @@ test('ControlServer requires at least one unix/named-pipe target (ADR-0007 round
     () =>
       new ControlServer({
         handler: OK_HANDLER,
-        target: { kind: 'tcp', host: '100.76.238.13', port: 47433 }, // TCP as the ONLY/primary target
+        target: { kind: 'tcp', host: '100.80.0.42', port: 47433 }, // TCP as the ONLY/primary target
         token: 'test-token',
       }),
     /at least one unix\/named-pipe target is required/,

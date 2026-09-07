@@ -6,8 +6,8 @@
  *  - **Unix domain socket (Linux/macOS) / named pipe (Windows)** — the default, same-host only,
  *    kernel-enforced access control, no TCP port (ADR-0004).
  *  - **TCP bound to a Tailscale tailnet IPv4 address** — for a GUI on a different tailnet device
- *    to reach a daemon elsewhere (e.g. a headless home server). Never `0.0.0.0`, never a plain
- *    LAN/loopback address; a bearer token is mandatory on this transport (ADR-0007).
+ *    to reach a daemon elsewhere (e.g. a headless Linux server). Never `0.0.0.0`, never a plain LAN/loopback
+ *    address; a bearer token is mandatory on this transport (ADR-0007).
  *
  * Pure types + a thin client; holds no secrets.
  *
@@ -17,8 +17,15 @@
  */
 
 import type {
+  BackupRetention,
   CryptOptions,
+  DirectFolderPair,
+  DirectTarget,
   FolderPair,
+  MachineBackupExecutor,
+  MachineBackupPhase,
+  MachineBackupStopReason,
+  MachineOs,
   UploadPriority,
   Vault,
   VaultEncryption,
@@ -26,7 +33,35 @@ import type {
   diag,
 } from '@lowscramble/core';
 
-export type { UploadPriority, VaultEncryption };
+export type { UploadPriority, VaultEncryption, DirectFolderPair, DirectTarget };
+export type {
+  BackupRetention,
+  MachineBackupExecutor,
+  MachineBackupPhase,
+  MachineBackupStopReason,
+  MachineOs,
+};
+
+/**
+ * Why the bridge is in the state it is in — mirrors `BridgeCondition` in
+ * `@lowscramble/core`'s `BridgeSupervisor`, restated here because the contract package does not
+ * depend on core.
+ *
+ * On the wire because `healthy: false` alone is not enough for a client to render honestly: it
+ * lumps "spawned half a second ago" together with "wedged", and a client that shows both as
+ * **Unhealthy** with a *Restart* button offers to abort live transfers in order to fix a bridge
+ * that is merely still starting.
+ */
+export type BridgeConditionInfo =
+  | 'stopped'
+  | 'starting'
+  | 'healthy'
+  | 'saturated'
+  | 'unreachable'
+  | 'auth-failed'
+  | 'logged-out'
+  | 'degraded'
+  | 'crash-loop';
 
 export interface BridgeInfo {
   running: boolean;
@@ -36,7 +71,22 @@ export interface BridgeInfo {
   lastError?: string;
   /** Consecutive restarts in the current crash-loop window. */
   restarts: number;
+  /**
+   * Optional because a client may be driving an older daemon over the tailnet — guard at runtime
+   * and fall back to `healthy`.
+   */
+  condition?: BridgeConditionInfo;
 }
+
+/**
+ * Whether restarting the bridge could plausibly fix this condition — the single place that decides
+ * whether a client offers the action.
+ *
+ * Restarting is destructive: it aborts in-flight transfers and burns upload allowance already
+ * spent. So it is offered only where it is the actual remedy. `starting` and `saturated` are
+ * working states; `auth-failed` and `logged-out` need the user, and restarting reproduces them a
+ * few hundred milliseconds later, forever.
+ */
 
 export type VaultUiState = 'locked' | 'unlocked' | 'ciphertext-only';
 
@@ -69,6 +119,29 @@ export interface SyncProgress {
   speedBps?: number;
   /** Path currently being transferred, for the GUI's activity line. */
   currentFile?: string;
+  /**
+   * Total size of the LOCAL folder — the denominator for overall "how much of this is over there".
+   *
+   * Every other figure here is per-RUN: rclone skips whatever already matches on the destination and
+   * never counts it, so `transferredBytes`/`totalBytes` say nothing about the bytes already stored,
+   * which is exactly what a "is this folder cloned yet" reading is about. With this, a client can
+   * derive it without any new bookkeeping:
+   *
+   * ```
+   * alreadyStored = sourceTotalBytes - totalBytes      // what this run found it did not need to send
+   * storedNow     = alreadyStored + transferredBytes   // grows to sourceTotalBytes as the run finishes
+   * ```
+   *
+   * Absent when the source could not be measured cheaply (see core's `folderSize` — an unreadable or
+   * very slow path yields nothing rather than a wrong total), so a client must render the overall
+   * reading as unknown rather than assume zero.
+   */
+  sourceTotalBytes?: number;
+  /**
+   * Whether {@link sourceTotalBytes} is the whole folder or a lower bound — the measuring walk is
+   * time- and entry-bounded. `false` means "at least this much"; label it approximate.
+   */
+  sourceTotalComplete?: boolean;
 }
 
 /**
@@ -272,10 +345,384 @@ export interface VaultStatus {
   totalConflicts: number;
 }
 
+/**
+ * Per-folder-pair status for a {@link DirectTarget} — the direct-sync counterpart to
+ * {@link FolderPairStatus}. Deliberately much smaller: a direct pair is always one-way backup, has
+ * no crypt/lock state, no quota hold, no bisync baseline, and no conflicts (one-way sync never has
+ * one to resolve).
+ */
+export interface DirectFolderPairStatus {
+  pairId: string;
+  targetId: string;
+  localPath: string;
+  remoteSubpath: string;
+  enabled: boolean;
+  excludes: string[];
+  progress?: SyncProgress;
+  /**
+   * Set on every attempt, success or failure — so a failed last run is visible, not hidden.
+   *
+   * `cancelled` marks a run that was stopped deliberately. It has `ok: false` (nothing completed)
+   * but is not a fault, and must not be rendered as one.
+   */
+  lastSync?: { at: string; ok: boolean; summary: string; cancelled?: boolean };
+  /**
+   * The local folder ROOT's own mtime — a cheap O(1) approximation of "last locally changed", not a
+   * recursive newest-file scan (too expensive to run on every status poll for a folder the size of
+   * `PRIMARY_SHARE`). On most filesystems this bumps when an entry is added/removed/renamed
+   * directly inside the folder, but not necessarily for a content change several levels deep.
+   */
+  localLastModified?: string; // ISO 8601
+}
+
+/** One {@link DirectTarget}, with live status for each of its folder pairs. */
+export interface DirectTargetStatus extends DirectTarget {
+  folders: DirectFolderPairStatus[];
+}
+
+// ── machine backups (restic restore points — see core's backup/types.ts) ──────────────────────
+
+/**
+ * One machine's backup configuration, as a client sees it.
+ *
+ * Mirrors core's `MachineBackup` minus the runtime fields, which live on
+ * {@link MachineBackupStatus} instead — the same split as `DirectTarget` vs `DirectTargetStatus`.
+ */
+export interface MachineBackupInfo {
+  id: string;
+  displayName: string;
+  os: MachineOs;
+  /** restic repository path inside the Scramble remote, e.g. `machine-backups/workstation-windows`. */
+  repoPath: string;
+  sourcePaths: string[];
+  /** The machine's own extra patterns. The mandatory ones are added by the daemon at run time. */
+  excludes: string[];
+  /**
+   * The pause switch. Off = no run is started; a run in flight is stopped.
+   *
+   * It **resumes** rather than restarting: restic keeps every pack it already uploaded, so a client
+   * must present this as "pause", never as "cancel and start over".
+   */
+  enabled: boolean;
+  dailyBudgetBytes: number;
+  /** Stop when the ACCOUNT reports this little of the daily allowance left. */
+  reserveBytes: number;
+  retention: BackupRetention;
+  executor: MachineBackupExecutor;
+  createdAt: string; // ISO 8601
+  updatedAt: string; // ISO 8601
+}
+
+/**
+ * How far the first, still-incomplete capture has got.
+ *
+ * **Never a protection reading.** Until the first run completes there is no snapshot and nothing can
+ * be restored, so this figure answers "how long until there is one", not "how safe am I".
+ */
+export interface MachineSeedProgress {
+  /**
+   * Repository bytes written by runs that reached restic's final summary — **exact, and usually
+   * stuck at 0 during a paced seed**.
+   *
+   * `summary.data_added_packed` is the only figure restic ever gives for "bytes uploaded", and an
+   * interrupted run prints no summary at all. Every night of a quota-braked seed is interrupted, so
+   * this stays 0 for the whole fortnight. It is kept because when it does move it is the one exact
+   * upload number there is — but it is **not** the seed's progress reading, and a client must never
+   * render it as one. {@link capturedBytes} is.
+   */
+  uploadedBytes: number;
+  /**
+   * ESTIMATE — how much of the machine is already in the repository, in SOURCE bytes.
+   *
+   * The honest numerator for "how far has the first copy got", and the one that actually moves:
+   * everything restic had walked when a run stopped is in the repository (packs and index survive
+   * an interrupt — that is what makes the pacing lossless), so the walk's high-water mark answers
+   * the question that {@link uploadedBytes} cannot. Same unit as {@link estimatedTotalBytes}, which
+   * is the other half of why it and not `uploadedBytes` belongs in that ratio.
+   *
+   * Far fewer bytes than this actually left the machine — dedup and compression sit in between — so
+   * it must never be shown as bytes uploaded or as allowance spent.
+   */
+  capturedBytes?: number;
+  /**
+   * ESTIMATE, and it must be labelled as one wherever it is shown. Compression and dedup mean
+   * stored bytes ≠ source bytes, and the true figure is only known when the first snapshot lands.
+   */
+  estimatedTotalBytes?: number;
+  /** Whole days of allowance still needed at this machine's budget, when it can be computed. */
+  daysNeeded?: number;
+}
+
+/**
+ * Why a machine will not make progress unaided. `undefined` is the normal case.
+ *
+ * A union rather than booleans, same as {@link PairHold}: the states are mutually exclusive and a
+ * client must never render two at once. Only `error` is a fault.
+ */
+export type MachineBackupHold =
+  /** The user turned it off — travel, mobile data. Nothing is wrong. */
+  | { kind: 'paused' }
+  /** Resumes by itself; nobody has to act. */
+  | { kind: 'waiting-for-quota'; until: number; cause: 'reserve-reached' | 'budget-spent' }
+  /**
+   * The account's own allowance figure could not be read, so the run was **refused**.
+   *
+   * Deliberately a hold rather than a best-effort run: without the server's number there is no
+   * brake, and an unbraked run walks into `DailyUploadQuotaExceeded` — a non-retryable 403 that
+   * would also take the vault syncs down with it for the rest of the window.
+   */
+  | { kind: 'quota-unreadable'; message: string }
+  | { kind: 'error'; since: string; message: string };
+
+/** A live progress frame for a machine backup. Transient — wiped on reconnect, like `SyncProgress`. */
+export interface MachineBackupProgressInfo {
+  machineId: string;
+  runId: string;
+  phase: MachineBackupPhase;
+  filesDone: number;
+  totalFiles?: number;
+  /**
+   * SOURCE bytes restic has walked — **not** bytes uploaded. Dedup and compression sit between the
+   * two, so this must never be presented as quota spent.
+   */
+  bytesDone: number;
+  totalBytes?: number;
+  /** 0–1, restic's own figure. */
+  percentDone?: number;
+  currentFile?: string;
+  errors: number;
+  etaSeconds?: number;
+  /** Sample of paths that could not be read this run, most recent last. `errors` is the true count. */
+  unreadable?: string[];
+}
+
+/** The most recent run. `ok: false` with `stopped` set is a pause, not a failure. */
+export interface MachineBackupRunInfo {
+  id: string;
+  startedAt: string; // ISO 8601
+  finishedAt?: string; // ISO 8601
+  phase: MachineBackupPhase;
+  ok: boolean;
+  /** Ended early on purpose (pause, quota brake, shutdown). Must not be painted as a fault. */
+  stopped?: MachineBackupStopReason;
+  /** Present only when a snapshot was actually committed. */
+  snapshotId?: string;
+  /** Bytes written into the repository — the closest restic gets to "uploaded". */
+  uploadedBytes?: number;
+  /** A snapshot exists, but some files could not be read (locked Windows files without VSS). */
+  incomplete?: boolean;
+  errors: number;
+  message: string;
+  /** Sample of paths that could not be read this run, most recent last. `errors` is the true count. */
+  unreadable?: string[];
+}
+
+/** One dated restore point — a row in the "which days can I go back to" list. */
+export interface RestorePointInfo {
+  id: string;
+  /** First 8 hex chars — what restic itself shows and what a user would type. */
+  shortId: string;
+  at: string; // ISO 8601
+  /** Hostname stamped into the snapshot: the OWNER machine, not whichever daemon ran restic. */
+  host: string;
+  tags: string[];
+  /**
+   * The snapshot was taken without a VSS filesystem snapshot, so every file Windows held open is
+   * missing from it. It is a real backup of everything readable and **not a restorable Windows** —
+   * a client must show the difference rather than listing it as an ordinary restore point.
+   */
+  vssMissing: boolean;
+  /** Source bytes in the snapshot, when it carries a summary. */
+  sizeBytes?: number;
+  filesProcessed?: number;
+}
+
+/**
+ * One entry inside a restore point, as `restic ls` reports it.
+ *
+ * Carries BOTH spellings of the path on purpose. `path` is restic's own form (`/C/Users/me/x`)
+ * and is the only thing that may be sent back in a restore request — restic rejects anything else
+ * outright. `displayPath` is the same location written the way the user knows it
+ * (`C:\Users\me\x`) and exists so a client never has to reconstruct one from the other and get
+ * it subtly wrong.
+ */
+export interface SnapshotEntryInfo {
+  /** restic's own path. Send THIS back in `backup.restore`, never `displayPath`. */
+  path: string;
+  /** The same location, written for a human. Display only. */
+  displayPath: string;
+  name: string;
+  kind: 'file' | 'dir' | 'link' | 'other';
+  sizeBytes?: number;
+  modifiedAt?: string;
+}
+
+/** Live progress of a restore. Transient — deleted the moment the restore settles. */
+export interface RestoreProgressInfo {
+  machineId: string;
+  restoreId: string;
+  phase: 'queued' | 'restoring' | 'done' | 'stopped' | 'error';
+  filesDone: number;
+  totalFiles?: number;
+  bytesDone: number;
+  totalBytes?: number;
+  /** 0–1, restic's own figure. */
+  percentDone?: number;
+  /** Entries left alone because the target already held them identically. */
+  filesSkipped?: number;
+  errors: number;
+  /** Sample of paths that could not be written. `errors` is the true count. */
+  failed?: string[];
+  /** Nothing was written — this was a preflight. */
+  dryRun?: boolean;
+}
+
+/**
+ * How a restore ended.
+ *
+ * Held in daemon memory only, never persisted: a restore is an interactive act with a human in
+ * front of it, and inventing a durable record of one would imply a history this feature does not
+ * keep. A daemon restart forgets it, which is honest — the files it wrote are still on disk.
+ */
+export interface RestoreRunInfo {
+  restoreId: string;
+  snapshotId: string;
+  /** Absolute directory on the executing daemon that restic extracted into. */
+  target: string;
+  startedAt: string; // ISO 8601
+  finishedAt?: string; // ISO 8601
+  ok: boolean;
+  /** Files came back, but some entries errored. */
+  incomplete: boolean;
+  /** Nothing was written — this was a `--dry-run` preflight. */
+  dryRun: boolean;
+  restoredFiles?: number;
+  restoredBytes?: number;
+  skippedFiles?: number;
+  totalBytes?: number;
+  errors: number;
+  failed?: string[];
+  /** One line, already written for display. */
+  message: string;
+}
+
+/** One machine, with everything a client needs to render its card. */
+export interface MachineBackupStatus extends MachineBackupInfo {
+  /** Hostname of the daemon that actually runs restic for this machine. */
+  executedBy: string;
+  /**
+   * The single red/green reading, and the reason this is not a percentage.
+   *
+   * `none` means **nothing can be restored** — not "partly protected". An interrupted run commits
+   * no snapshot however many bytes it uploaded, so a client must say so plainly ("No restore point
+   * yet — this machine cannot be recovered") and show {@link seed} separately as the estimate it is.
+   */
+  protection: 'none' | 'protected';
+  /** When this machine first became recoverable at all. Absent while `protection` is `none`. */
+  firstSnapshotAt?: string;
+  latestRestorePoint?: RestorePointInfo;
+  /** How many restore points the repository holds, when it has been listed. */
+  restorePoints?: number;
+  /** Present while the first capture is still incomplete. */
+  seed?: MachineSeedProgress;
+  progress?: MachineBackupProgressInfo;
+  lastRun?: MachineBackupRunInfo;
+  hold?: MachineBackupHold;
+  /** Epoch ms of the next scheduled attempt, when one exists. */
+  nextRunAt?: number;
+  /**
+   * A restore running right now, on the daemon that owns this machine.
+   *
+   * In `status` as well as on the event stream for the same reason `progress` is: the renderer's
+   * live map is wiped on reconnect, and reopening the window during a two-hour restore must not
+   * make it look like nothing is happening.
+   */
+  restore?: RestoreProgressInfo;
+  /** How the most recent restore ended. In-memory only — see {@link RestoreRunInfo}. */
+  lastRestore?: RestoreRunInfo;
+}
+
+/**
+ * The one place that decides whether a machine's card is red or green.
+ *
+ * A function rather than a field comparison at each call site, for the reason the whole feature
+ * exists: every other tempting signal — bytes uploaded, a recent successful-looking run, a seed
+ * percentage — can be true while nothing is restorable.
+ */
+
+export interface MachineBackupCreateInput {
+  displayName: string;
+  os: MachineOs;
+  /** Omit to derive `machine-backups/<slug>` from the display name. */
+  repoPath?: string;
+  sourcePaths: string[];
+  excludes?: string[];
+  /** Default true. */
+  enabled?: boolean;
+  dailyBudgetBytes?: number;
+  reserveBytes?: number;
+  retention?: BackupRetention;
+  /** Omit for `{ kind: 'self' }` — every daemon backs up itself. */
+  executor?: MachineBackupExecutor;
+}
+
+/**
+ * Everything a client may change after creation.
+ *
+ * `repoPath` and `os` are absent on purpose: both describe restic's existing state rather than a
+ * preference, and changing either strands or misreads the restore points already in the repository.
+ */
+export interface MachineBackupPatch {
+  displayName?: string;
+  sourcePaths?: string[];
+  excludes?: string[];
+  /** The pause switch — see {@link MachineBackupInfo.enabled}. */
+  enabled?: boolean;
+  dailyBudgetBytes?: number;
+  reserveBytes?: number;
+  retention?: BackupRetention;
+  executor?: MachineBackupExecutor;
+}
+
 export type DaemonHealth = 'starting' | 'ready' | 'degraded' | 'logged-out';
+
+/**
+ * WHICH build an artefact actually is — the answer a bare version number cannot give.
+ *
+ * Every workspace in this repo now carries the SAME version (one release, one number), which is
+ * exactly what makes this necessary: `0.3.0` is no longer enough to tell two builds apart, and the
+ * daemon on the far end of a tailnet connection is very often a different build of the same
+ * version than the GUI driving it.
+ *
+ * Written by `scripts/build-stamp.mjs` into the artefact at build time and read back at runtime —
+ * never a literal in source, which would say whatever someone last remembered to type, and never
+ * `Date.now()` at import, which answers "when did this process start".
+ */
+export interface BuildStamp {
+  /**
+   * The full git commit sha this artefact was built from, or `'unknown'` when git could not be
+   * consulted at build time (a source tarball, no git on PATH). Full, not shortened: a client may
+   * abbreviate it for display, but only the full sha is unambiguous enough to check out.
+   */
+  commit: string;
+  /** ISO 8601, UTC — the instant the build ran. */
+  builtAt: string;
+  /**
+   * The working tree had uncommitted changes at build time, so {@link commit} alone does not
+   * describe this build. Absent rather than `false` when the tree was clean.
+   */
+  dirty?: boolean;
+}
 
 export interface DaemonStatus {
   version: string;
+  /**
+   * Which build {@link version} actually is. Optional in three real situations, all of which a
+   * client must render as "unstamped" rather than treat as an error: an OLDER daemon reached over
+   * the tailnet does not send the field at all, a build produced without the generator has no
+   * stamp, and a corrupt stamp file is dropped rather than trusted. Guard at runtime.
+   */
+  build?: BuildStamp;
   health: DaemonHealth;
   /** Hostname of the machine the daemon runs on — the GUI may be on a different one. */
   host: string;
@@ -291,6 +738,17 @@ export interface DaemonStatus {
   bridge: BridgeInfo;
   rclone: { running: boolean; version?: string; rcUrl?: string };
   vaults: VaultStatus[];
+  /**
+   * SSH-reachable machines this device syncs straight to — no Scramble Cloud involved. Optional
+   * because a client may be driving an older daemon over the tailnet — guard at runtime.
+   */
+  directTargets?: DirectTargetStatus[];
+  /**
+   * Whole machines this daemon captures into a restic repository. Optional for the same reason as
+   * {@link directTargets} — guard at runtime; an older daemon over the tailnet simply omits it, and
+   * a client must degrade to "this daemon does not do machine backups" rather than throwing.
+   */
+  machineBackups?: MachineBackupStatus[];
   /** Set when `health` is `degraded`. */
   issues: string[];
 }
@@ -360,6 +818,65 @@ export interface FolderPatch {
   uploadPriority?: UploadPriority;
 }
 
+export interface DirectTargetCreateInput {
+  displayName: string;
+  host: string;
+  sshUser: string;
+  /** Omit for 22. */
+  port?: number;
+  sshKeyPath: string;
+  knownHostsFile?: string;
+  /** Omit for the SFTP session's own root. */
+  defaultRemoteBasePath?: string;
+  /**
+   * Files sent at once. Omit for rclone's default (4).
+   *
+   * Lower is faster against a NAS with one spinning disk — see core's `DirectTarget.transfers`.
+   */
+  transfers?: number;
+  /** See core's `DirectTarget.localMirrorUnc`. */
+  localMirrorUnc?: string;
+}
+
+export interface DirectTargetPatch {
+  displayName?: string;
+  host?: string;
+  sshUser?: string;
+  /** `null` clears back to the default (22). */
+  port?: number | null;
+  sshKeyPath?: string;
+  /** `null` clears it. */
+  knownHostsFile?: string | null;
+  defaultRemoteBasePath?: string;
+  /** `null` clears it back to rclone's default. */
+  transfers?: number | null;
+  /** `null` clears it. See core's `DirectTarget.localMirrorUnc`. */
+  localMirrorUnc?: string | null;
+}
+
+export interface DirectFolderAddInput {
+  targetId: string;
+  localPath: string;
+  /** Omit to derive from the local folder's basename. */
+  remoteSubpath?: string;
+  excludes?: string[];
+  enabled?: boolean;
+}
+
+export interface DirectFolderPatch {
+  enabled?: boolean;
+  excludes?: string[];
+  remoteSubpath?: string;
+}
+
+/**
+ * A partial write to {@link DeviceSettings}. **Every field the daemon is willing to persist is
+ * listed here, and a field the daemon does NOT know is refused** (`bad_request`, naming it) rather
+ * than dropped — an accepted-but-ignored write is worse than a rejection, because the caller has no
+ * way to tell the difference from a successful one. Adding a settable field means adding it here,
+ * to `settingsPatch()`'s allowlist in the daemon's `handler.ts`, and to `Daemon.patchSettings` —
+ * all three, or the field is not settable.
+ */
 export interface DeviceSettingsPatch {
   deviceName?: string;
   bandwidthKiBps?: number | null;
@@ -373,6 +890,29 @@ export interface DeviceSettingsPatch {
    * Clamped by the daemon rather than trusted — a hand-sent `0` would make every run refuse itself.
    */
   quotaCeilingFraction?: number;
+  /**
+   * Absolute path to the rclone binary; `null` (or `''`) clears it and resolves via `PATH`.
+   *
+   * Takes effect on the next daemon start — see {@link ControlResultMap}`['settings.set']`'s
+   * `restartRequired`. The long-lived `rclone rcd` child and both `SyncEngine`s are handed this
+   * path when they are constructed, and rclone reads its environment once, at exec (ADR-0010).
+   */
+  rclonePath?: string | null;
+  /**
+   * Absolute path to the `scramble-cli` binary; `null` (or `''`) clears it and resolves via `PATH`.
+   * Restart-scoped for the same reason as {@link DeviceSettingsPatch.rclonePath}: the WebDAV bridge
+   * is a supervised long-lived child spawned from this path at daemon start.
+   */
+  scrambleCliPath?: string | null;
+  /**
+   * Absolute path to the restic binary, for machine backups; `null` (or `''`) resolves via `PATH`.
+   *
+   * Unlike the two above this one applies **immediately** — restic is a one-shot spawned per run,
+   * so the next run picks it up. That matters: a daemon that cannot find restic at all reports
+   * "restic could not be started", and needing a restart (or a user-level env var) to fix the very
+   * setting that fixes it is a trap.
+   */
+  resticPath?: string | null;
 }
 
 /** Requests the daemon accepts. Interactive steps (2FA) are handled out-of-band by the daemon. */
@@ -416,6 +956,76 @@ export type ControlRequest =
    * and a staged pair has none — the question was answered, which is why it is staged.
    */
   | { op: 'sync.unstage'; vaultId: string; pairId: string }
+  // ── direct sync targets (no Scramble Cloud involved — see core's direct/types.ts) ─────────────
+  | { op: 'direct.target.list' }
+  | { op: 'direct.target.create'; input: DirectTargetCreateInput }
+  | { op: 'direct.target.update'; targetId: string; patch: DirectTargetPatch }
+  | { op: 'direct.target.remove'; targetId: string }
+  | { op: 'direct.folder.add'; input: DirectFolderAddInput }
+  | { op: 'direct.folder.update'; targetId: string; pairId: string; patch: DirectFolderPatch }
+  | { op: 'direct.folder.remove'; targetId: string; pairId: string }
+  | { op: 'direct.sync.now'; targetId: string; pairId?: string }
+  | { op: 'direct.sync.cancel'; targetId: string; pairId?: string }
+  // ── machine backups (restic restore points — see core's backup/types.ts) ──────────────────────
+  | { op: 'backup.list' }
+  | { op: 'backup.create'; input: MachineBackupCreateInput }
+  /** Also the pause switch: `patch.enabled`. See {@link MachineBackupInfo.enabled}. */
+  | { op: 'backup.update'; machineId: string; patch: MachineBackupPatch }
+  /**
+   * Forget the machine's configuration. **The restic repository is left intact** — its snapshots
+   * are the only thing that can bring the machine back, so removing a row from a list must never
+   * destroy them. Deleting a repository is a separate, explicit act.
+   */
+  | { op: 'backup.remove'; machineId: string }
+  | { op: 'backup.now'; machineId: string }
+  /**
+   * Stop the run in flight. Cheap and lossless: restic commits no snapshot but keeps every pack it
+   * uploaded, so the next run resumes from there.
+   */
+  | { op: 'backup.cancel'; machineId: string }
+  /**
+   * List the machine's restore points.
+   *
+   * Costs a repository listing over the single-core bridge, so a client asks for it when the user
+   * opens the panel — not on every status poll.
+   */
+  | { op: 'backup.restorePoints'; machineId: string; limit?: number }
+  /**
+   * List what is inside one restore point, one directory at a time.
+   *
+   * `path` is a directory to look inside — OS spelling or restic's own; the daemon translates. Left
+   * out, the listing starts at the snapshot root. Deliberately NOT recursive: a whole-partition
+   * snapshot holds millions of entries, and a client that asked for all of them would hang on a
+   * repository listing over the single-core bridge.
+   */
+  | { op: 'backup.browse'; machineId: string; snapshotId: string; path?: string; limit?: number }
+  /**
+   * Restore from a restore point into a directory the user chose.
+   *
+   * **`target` is a path on the daemon that owns the machine**, not on the machine showing the GUI
+   * — the same rule every machine-backup op follows, and the reason a restore needs no key to
+   * travel: each repository's passphrase stays on the device that wrote it.
+   *
+   * The daemon refuses a target that is not an empty or non-existent directory unless
+   * `allowNonEmpty` is set, because restic reconstructs the full source tree underneath it and
+   * would otherwise overwrite whatever is already there. `dryRun` writes nothing at all and reports
+   * what the real run would do — verified live, the target is left untouched.
+   */
+  | {
+      op: 'backup.restore';
+      machineId: string;
+      snapshotId: string;
+      target: string;
+      /** Restore only these paths. Absent or empty restores the whole snapshot. */
+      include?: string[];
+      dryRun?: boolean;
+      /** Re-read every restored file and check it against the repository. Slower; worth it on a real recovery. */
+      verify?: boolean;
+      /** Proceed even though the target directory already holds files. */
+      allowNonEmpty?: boolean;
+    }
+  /** Stop the restore in flight. Whatever was already written stays on disk. */
+  | { op: 'backup.restore.cancel'; machineId: string }
   // ── conflicts (ADR-0005) ───────────────────────────────────────────────────
   | { op: 'conflict.list'; vaultId?: string }
   | { op: 'conflict.resolve'; vaultId: string; pairId: string; path: string; keep: 'local' | 'remote' }
@@ -470,10 +1080,51 @@ export interface ControlResultMap {
   /** `jobId` when the choice started work now; `resumesAt` (epoch ms) when it scheduled it. */
   'sync.decide': { accepted: true; jobId?: string; resumesAt?: number };
   'sync.unstage': { ok: true };
+  'direct.target.list': { targets: DirectTargetStatus[] };
+  'direct.target.create': { target: DirectTarget };
+  'direct.target.update': { target: DirectTarget };
+  'direct.target.remove': { ok: true };
+  'direct.folder.add': { pair: DirectFolderPair };
+  'direct.folder.update': { pair: DirectFolderPair };
+  'direct.folder.remove': { ok: true };
+  'direct.sync.now': { jobIds: string[] };
+  'direct.sync.cancel': { cancelled: string[] };
+  'backup.list': { machines: MachineBackupStatus[] };
+  'backup.create': { machine: MachineBackupInfo };
+  'backup.update': { machine: MachineBackupInfo };
+  'backup.remove': { ok: true };
+  'backup.now': { runId: string };
+  'backup.cancel': { cancelled: boolean };
+  'backup.restorePoints': { machineId: string; restorePoints: RestorePointInfo[] };
+  /** `path`/`parent` are restic's own spelling; `displayPath` is the same location for a human. */
+  'backup.browse': {
+    machineId: string;
+    snapshotId: string;
+    path: string;
+    displayPath: string;
+    parent?: string;
+    entries: SnapshotEntryInfo[];
+    /** The listing hit its cap — there are more entries than these. */
+    truncated?: boolean;
+  };
+  /**
+   * `target` is the ABSOLUTE path the daemon resolved and is writing into, echoed back on purpose:
+   * the caller supplied a string, and "where did my files actually go" must be answerable without
+   * reading the daemon's log.
+   */
+  'backup.restore': { restoreId: string; dryRun: boolean; target: string };
+  'backup.restore.cancel': { cancelled: boolean };
   'conflict.list': { conflicts: SyncConflict[] };
   'conflict.resolve': { ok: true };
   'settings.get': { device: unknown; global: unknown };
-  'settings.set': { ok: true };
+  /**
+   * `restartRequired` names the patched fields that were **persisted but are not live yet** —
+   * today the two binary paths handed to long-lived children at daemon start. Reported rather than
+   * assumed: "saved" and "in effect" are different facts, and a client that cannot tell them apart
+   * shows the same silent lie this op used to tell by dropping unknown fields. Absent or empty
+   * means everything in the patch took effect immediately.
+   */
+  'settings.set': { ok: true; restartRequired?: string[] };
   'fs.list': { path: string; parent?: string; entries: FsEntry[] };
   'fs.roots': { roots: FsEntry[] };
   'activity.list': { entries: ActivityEntry[] };
@@ -511,6 +1162,8 @@ export interface ControlResponse<T = unknown> {
 /** Events the daemon streams to clients (progress, bridge up/down, vault state changes). */
 export type ControlEvent =
   | { type: 'sync.progress'; progress: SyncProgress }
+  | { type: 'backup.progress'; progress: MachineBackupProgressInfo }
+  | { type: 'backup.restore.progress'; progress: RestoreProgressInfo }
   | { type: 'bridge.status'; bridge: BridgeInfo }
   | { type: 'vault.state'; vaultId: string; state: VaultUiState }
   | { type: 'conflict.new'; conflict: SyncConflict }
@@ -521,3 +1174,6 @@ export type ControlEvent =
 export * from './socketPath.js';
 export * from './server.js';
 export * from './client.js';
+
+/** Pure predicates the renderer calls at runtime — kept Node-free; see `guards.ts`. */
+export * from './guards.js';
