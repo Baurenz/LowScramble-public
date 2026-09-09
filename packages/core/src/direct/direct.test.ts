@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import { isDirect } from '../folders/types.js';
 import { SettingsStore } from '../settings/SettingsStore.js';
 import { loadDeviceDocument } from '../settings/migrations.js';
 import { DEVICE_SETTINGS_SCHEMA_VERSION } from '../settings/types.js';
@@ -260,13 +261,19 @@ void test('a pre-v3 device document loads with empty direct-target collections',
   assert.equal(report.migrated, true);
   assert.equal(doc.schemaVersion, DEVICE_SETTINGS_SCHEMA_VERSION);
   assert.deepEqual(doc.directTargets, []);
-  assert.deepEqual(doc.directFolderPairs, {});
+  // v5 collapsed `directFolderPairs` into `folders` — a document that had no direct pairs to
+  // migrate must produce no folders either, rather than a phantom one.
+  assert.deepEqual(doc.folders, []);
 });
 
 void test('direct targets survive a load round trip', () => {
   const { doc } = loadDeviceDocument(
     {
-      schemaVersion: DEVICE_SETTINGS_SCHEMA_VERSION,
+      // Pinned at 4 ON PURPOSE: this is the LEGACY input shape, and `directFolderPairs` only means
+      // anything below v5. Written as `DEVICE_SETTINGS_SCHEMA_VERSION`, the same literal would
+      // claim to be a v5 document carrying a key v5 does not read — the loader would ignore the
+      // pair entirely and the test would prove nothing.
+      schemaVersion: 4,
       deviceId: 'd1',
       deviceName: 'host',
       folderPairs: {},
@@ -288,8 +295,20 @@ void test('direct targets survive a load round trip', () => {
   );
   assert.equal(doc.directTargets.length, 1);
   assert.equal(doc.directTargets[0]?.host, '100.80.0.42');
-  assert.equal(doc.directFolderPairs[TARGET.id]?.length, 1);
-  assert.equal(doc.directFolderPairs[TARGET.id]?.[0]?.remoteSubpath, 'dj-library/engine-library');
+
+  // The pair itself now lives as a DESTINATION on the folder that owns the local path. Same fact,
+  // new shape: the direct pair for this target survived the load with its remote root intact.
+  const dests = doc.folders.flatMap((f) => f.destinations).filter(isDirect);
+  assert.equal(dests.length, 1);
+  const dest = dests[0];
+  assert.ok(dest);
+  assert.equal(dest.targetId, TARGET.id);
+  assert.equal(dest.remoteSubpath, 'dj-library/engine-library');
+  // `p1` is carried through verbatim rather than regenerated — it keys the destination's own
+  // baseline/workdir, so a fresh id would strand it (folders/derive.ts).
+  assert.equal(dest.id, 'p1');
+  // A direct pair had no `mode` field at all, and every one that exists today is one-way.
+  assert.equal(dest.mode, 'backup');
 });
 
 void test('a target with no host is dropped with a repair note rather than loaded half-formed', () => {
@@ -310,7 +329,8 @@ void test('a target with no host is dropped with a repair note rather than loade
 void test('folder pairs keyed by an unknown target id are dropped', () => {
   const { doc, report } = loadDeviceDocument(
     {
-      schemaVersion: DEVICE_SETTINGS_SCHEMA_VERSION,
+      // Legacy shape ⇒ legacy version, same reasoning as the round-trip test above.
+      schemaVersion: 4,
       deviceId: 'd1',
       deviceName: 'host',
       folderPairs: {},
@@ -329,7 +349,13 @@ void test('folder pairs keyed by an unknown target id are dropped', () => {
     },
     { now: '2026-08-15T00:00:00.000Z', hostname: 'host' },
   );
-  assert.deepEqual(doc.directFolderPairs, {});
+  // Dropped means dropped: nothing in the migrated document points at the ghost target, and the
+  // orphaned pair leaves no folder behind either (a folder IS its destinations).
+  assert.deepEqual(
+    doc.folders.flatMap((f) => f.destinations).filter((d) => isDirect(d) && d.targetId === 'ghost-target'),
+    [],
+  );
+  assert.deepEqual(doc.folders, []);
   assert.ok(report.repairs.some((line) => line.includes('no such direct target')));
 });
 

@@ -102,6 +102,30 @@ export interface WebdavRemoteInput {
   vendor?: string;
 }
 
+/**
+ * Which characters rclone must escape before handing a filename to the Scramble bridge.
+ *
+ * rclone's `webdav` backend defaults to `identity` — no escaping at all — for every vendor except
+ * `sharepoint-ntlm` (verified against v1.74.4: `rclone config providers` names `identity` as the
+ * default for `vendor: other`, which is what {@link webdavRemote} sends). Scramble's own server
+ * enforces NTFS-style name rules underneath its WebDAV surface, so an unescaped `identity` remote
+ * lets rclone hand it a `:`, `|` or `"` and the upload is refused outright — `Upload file failed:
+ * File name contains invalid characters` — with **no retry that could ever succeed**, discovered
+ * live 2026-09-08 on real DJ-set filenames (`Aysun - PREMIERE | Aysun - ...`).
+ *
+ * This is `sharepoint-ntlm`'s own default set — the preset rclone ships for exactly this class of
+ * backend — not a hand-rolled escape scheme: rclone substitutes each forbidden character for a
+ * lookalike in a Unicode private range and reverses the substitution transparently on every list/
+ * read, so the ORIGINAL name is exactly what comes back through rclone (a live two-way sync, a
+ * browse, a restore) with no side-table to keep in sync and no way for it to drift. The one honest
+ * caveat: the Scramble WEB APP is not rclone, so a name that needed escaping shows the substituted
+ * lookalike character there, not the original byte-for-byte name — cosmetic only, and irrelevant to
+ * anything that goes back through LowScramble itself.
+ */
+export const WEBDAV_ENCODING =
+  'Slash,LtGt,DoubleQuote,Colon,Question,Asterisk,Pipe,Hash,Percent,BackSlash,Del,Ctl,' +
+  'LeftSpace,LeftTilde,RightSpace,RightPeriod,InvalidUtf8';
+
 /** The base remote: the local `scramble-cli webdav` bridge. */
 export function webdavRemote(input: WebdavRemoteInput): RcloneRemoteDef {
   assertObscured(input.obscuredPass, 'webdav bridge password');
@@ -112,6 +136,7 @@ export function webdavRemote(input: WebdavRemoteInput): RcloneRemoteDef {
       vendor: input.vendor ?? 'other',
       user: input.user,
       pass: input.obscuredPass,
+      encoding: WEBDAV_ENCODING,
     },
   };
 }

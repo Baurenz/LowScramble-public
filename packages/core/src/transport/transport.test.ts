@@ -110,6 +110,7 @@ test('baseRemoteEnv produces exactly the webdav keys rclone expects', () => {
     obscuredPass: pass,
   });
   assert.deepEqual(Object.keys(env).sort(), [
+    'RCLONE_CONFIG_SCRAMBLE_ENCODING',
     'RCLONE_CONFIG_SCRAMBLE_PASS',
     'RCLONE_CONFIG_SCRAMBLE_TYPE',
     'RCLONE_CONFIG_SCRAMBLE_URL',
@@ -120,6 +121,14 @@ test('baseRemoteEnv produces exactly the webdav keys rclone expects', () => {
   assert.equal(env['RCLONE_CONFIG_SCRAMBLE_URL'], DEFAULT_BRIDGE_URL);
   assert.equal(env['RCLONE_CONFIG_SCRAMBLE_USER'], 'admin');
   assert.equal(env['RCLONE_CONFIG_SCRAMBLE_VENDOR'], 'other');
+  // Without this, rclone's webdav backend defaults to NO escaping at all for `vendor: other` — a
+  // `:` or `|` in a filename reaches the Scramble bridge raw and the upload fails outright with no
+  // retry that could succeed. Pin the characters that matter, not the whole preset string, so this
+  // doesn't false-positive if rclone reorders its own default token list in a future version.
+  const encoding = env['RCLONE_CONFIG_SCRAMBLE_ENCODING'] ?? '';
+  for (const token of ['Colon', 'Pipe', 'DoubleQuote', 'Asterisk', 'Question', 'LtGt']) {
+    assert.ok(encoding.includes(token), `encoding is missing ${token}: ${encoding}`);
+  }
   // The env carries the OBSCURED form — rclone treats an env-injected password as already
   // obscured, so the raw passphrase must never appear (CODEBASE.md gotcha).
   assert.equal(env['RCLONE_CONFIG_SCRAMBLE_PASS'], pass);

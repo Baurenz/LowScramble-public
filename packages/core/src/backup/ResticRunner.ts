@@ -421,17 +421,25 @@ export function buildBackupArgs(input: ResticBackupArgsInput): string[] {
   const args = ['backup', ...sources, '--json'];
   if (input.host !== undefined) args.push('--host', assertHost(input.host));
   if (useFsSnapshot) args.push('--use-fs-snapshot');
-  // ALWAYS, on every platform that has such files. A dehydrated cloud placeholder (OneDrive Files
-  // On-Demand, iCloud Photos, Google Drive streaming) reports its FULL size while occupying almost
-  // no disk, and READING one makes the OS download it. Without this flag a whole-machine backup
-  // therefore: (1) sizes the machine wrongly — measured on Workstation 2026-08-27, 945 GiB claimed
-  // against 726 GiB genuinely used, the ~225 GiB difference being `Pictures\iCloud Photos` alone,
-  // which also inflated "days of allowance" by ~30 %; and far worse (2) silently HYDRATES those
-  // files, pulling hundreds of GB down from Apple/Microsoft and pushing them straight back up
-  // through the daily upload allowance — spending a scarce, shared 70 GB/day budget re-uploading
-  // data the machine never actually held. Neither is a trade-off worth offering as an option: a
-  // file that is not on this disk is not this machine's data to back up.
-  args.push('--exclude-cloud-files');
+  // A dehydrated cloud placeholder (OneDrive Files On-Demand, iCloud Photos, Google Drive
+  // streaming) reports its FULL size while occupying almost no disk, and READING one makes the OS
+  // download it. Without this flag a whole-machine backup therefore: (1) sizes the machine wrongly
+  // — measured on Workstation 2026-08-27, 945 GiB claimed against 726 GiB genuinely used, the ~225 GiB
+  // difference being `Pictures\iCloud Photos` alone, which also inflated "days of allowance" by
+  // ~30 %; and far worse (2) silently HYDRATES those files, pulling hundreds of GB down from
+  // Apple/Microsoft and pushing them straight back up through the daily upload allowance —
+  // spending a scarce, shared 70 GB/day budget re-uploading data the machine never actually held.
+  //
+  // **WINDOWS ONLY, and this gate is load-bearing.** The flag was originally pushed unconditionally
+  // under a comment claiming "every platform that has such files". That was wrong twice over: the
+  // placeholder mechanism it detects is a Windows file attribute (`RECALL_ON_DATA_ACCESS`), and the
+  // flag does not exist at all on the restic homeserver runs (0.18.1 — verified 2026-09-07:
+  // `restic backup --help` does not list it). An unknown flag is rejected during argv parsing, so
+  // restic exits 1 before emitting a single `--json` line; `classifyResticExit` then falls through
+  // to its default arm and every Linux and NAS run reports the generic "The backup failed." for
+  // ever. It stayed latent only because the reference install's deployed `dist` predated the change — which means
+  // the very act of shipping the next build there would have broken both of those machines.
+  if (input.os === 'windows') args.push('--exclude-cloud-files');
   if (input.oneFileSystem === true) args.push('--one-file-system');
   if (input.skipIfUnchanged !== false) args.push('--skip-if-unchanged');
   if (input.dryRun === true) args.push('--dry-run');
@@ -731,6 +739,15 @@ export function classifyResticExit(input: {
   /** restic's `exit_error` message, when one was seen. */
   exitMessage?: string;
   spawnFailed?: boolean;
+  /**
+   * Which platform produced this exit, when the caller knows.
+   *
+   * Only exit 3 reads differently per OS, and it reads *wrongly* without this: on Windows the
+   * unreadable files are the ones the system holds open and the remedy is an elevated VSS run,
+   * while on Linux they are files the backup user may not open and VSS does not exist. Observed
+   * live 2026-09-08 on a Linux machine, which was being told to "run elevated for a VSS snapshot".
+   */
+  os?: MachineOs;
 }): ResticExitVerdict {
   if (input.spawnFailed === true) {
     return { ok: false, incomplete: false, failure: 'spawn-failed', message: 'restic could not be started.' };
@@ -744,8 +761,11 @@ export function classifyResticExit(input: {
         ok: true,
         incomplete: true,
         message:
-          'Restore point created, but some files could not be read — on Windows that means the ' +
-          'files the system holds open. Run elevated for a VSS snapshot to include them.',
+          input.os === 'windows' || input.os === undefined
+            ? 'Restore point created, but some files could not be read — on Windows that means the ' +
+              'files the system holds open. Run elevated for a VSS snapshot to include them.'
+            : 'Restore point created, but some files could not be read — files the backup user has ' +
+              'no permission to open. Everything readable is in the restore point.',
       };
     case RESTIC_EXIT.repoMissing:
       return {
@@ -1092,6 +1112,7 @@ export class ResticRunner {
     const done = proc.done.then((outcome): ResticBackupOutcome => {
       const exited = classifyResticExit({
         code: outcome.code,
+        os: options.args.os,
         ...(exitMessage !== undefined ? { exitMessage } : {}),
         ...(outcome.spawnError !== undefined ? { spawnFailed: true } : {}),
       });

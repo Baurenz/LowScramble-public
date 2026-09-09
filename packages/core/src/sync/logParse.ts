@@ -351,7 +351,19 @@ export class RunLogAccumulator {
     }
     if (record === null) return null;
 
-    this.#tail.push(record.stats !== undefined ? `[stats] ${record.msg.trim()}` : record.msg);
+    // A per-object error line's `msg` is often generic ("object not found") with the actual path
+    // only in the separate `object` field — the tail used to drop that field entirely, so a real
+    // failure read back as an unattributable one-word reason with no way to say WHICH file. Found
+    // live 2026-09-09 chasing a recurring "object not found" with no way to tell which of 4,600+
+    // files it was. `'Safety abort'` is excluded: that's a classified signal already carrying its
+    // own message, not a real path worth repeating here.
+    const tailLine =
+      record.stats !== undefined
+        ? `[stats] ${record.msg.trim()}`
+        : record.level === 'error' && record.object !== undefined && record.object !== 'Safety abort'
+          ? `${record.object}: ${record.msg.trim()}`
+          : record.msg;
+    this.#tail.push(tailLine);
     if (this.#tail.length > this.#tailLimit) this.#tail.shift();
 
     let signal: BisyncSignal | null;

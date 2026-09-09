@@ -24,11 +24,13 @@ import {
   defaultRepoPathFor,
   normaliseRepoPath,
   normaliseSourcePath,
+  pathIsWithin,
   sourcePathsOverlap,
   type BackupRetention,
   type MachineBackup,
   type MachineBackupExecutor,
   type MachineBackupRun,
+  type MachineRetentionOutcome,
   type MachineOs,
   type MachineWindowSpend,
 } from './types.js';
@@ -178,18 +180,25 @@ export class MachineBackupManager {
     }
     // A mount path the executor also backs up as its own source would put the owner's whole
     // filesystem inside the executor's snapshot as well: the same bytes uploaded twice, against a
-    // 70 GB/day account-wide cap.
+    // 70 GB/day account-wide cap. Not an error, though, when that machine already EXCLUDES the
+    // mount path from its own walk — that is precisely the standard, expected way to prepare a
+    // machine to host a `mounted` executor for something reached through it, and refusing it here
+    // would make the safe, correct setup impossible. What the guard must still catch is the mount
+    // path landing inside a source it is NOT excluded from.
     if (executor.kind === 'mounted') {
       for (const machine of existing) {
         for (const source of machine.sourcePaths) {
-          if (sourcePathsOverlap(executor.mountPath, source)) {
-            throw new MachineBackupError(
-              'executor',
-              `Mount path ${JSON.stringify(executor.mountPath)} sits inside ` +
-                `${JSON.stringify(machine.displayName)}'s source ${JSON.stringify(source)} — those ` +
-                `bytes would be uploaded twice, against one account-wide daily allowance.`,
-            );
-          }
+          if (!sourcePathsOverlap(executor.mountPath, source)) continue;
+          const covered = machine.excludes.some((ex) => pathIsWithin(executor.mountPath, ex));
+          if (covered) continue;
+          throw new MachineBackupError(
+            'executor',
+            `Mount path ${JSON.stringify(executor.mountPath)} sits inside ` +
+              `${JSON.stringify(machine.displayName)}'s source ${JSON.stringify(source)} and is not ` +
+              `excluded there — those bytes would be uploaded twice, against one account-wide daily ` +
+              `allowance. Add ${JSON.stringify(executor.mountPath)} to ${JSON.stringify(machine.displayName)}'s ` +
+              `excludes first.`,
+          );
         }
       }
     }
@@ -324,6 +333,27 @@ export class MachineBackupManager {
       }
     });
     this.#emit({ type: 'run-recorded', machineId: id, run });
+  }
+
+  /**
+   * Record how the last `restic forget` went.
+   *
+   * Persisted rather than logged because retention is the only thing that decides which days a user
+   * can actually go back to, and its failures are silent by construction: `forget` runs after the
+   * backup has already succeeded, so a broken policy shows up nowhere on a card that says
+   * "Protected". Found live 2026-09-07 — a stale exclusive lock had failed every retention run on
+   * one machine for fourteen days, and the only trace was a `warn` line nobody reads.
+   *
+   * Deliberately NOT a `hold`: nothing is wrong with the *backup*, restore points are still being
+   * created, and no user action is required to keep the machine protected. It is a fact to show,
+   * not a reason to stop.
+   */
+  async recordRetention(id: string, outcome: MachineRetentionOutcome): Promise<void> {
+    await this.#settings.updateDevice((draft) => {
+      const machine = draft.machineBackups.find((m) => m.id === id);
+      if (machine === undefined) return; // machine removed mid-run — nothing to record onto
+      machine.lastRetention = { ...outcome };
+    });
   }
 }
 

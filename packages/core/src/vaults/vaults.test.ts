@@ -547,10 +547,18 @@ test('remove() drops the definition, the folder pairs and the key', async () => 
   await h.manager.remove(v.id);
   assert.equal(h.manager.get(v.id), undefined);
   assert.equal(h.secrets.values.has(cryptKeyRef(v.id)), false);
+  // v5 keeps folders in a flat `folders` array rather than a map keyed by vault id, so "the pairs
+  // went too" is now: nothing left on disk points at this vault, and a folder that had no other
+  // destination is gone with it. (The old `Object.hasOwn(device.folderPairs, …)` form was a cast,
+  // so it kept compiling after the migration and simply threw at runtime.)
   const device = JSON.parse(await readFile(join(h.root, 'device.json'), 'utf8')) as {
-    folderPairs: Record<string, unknown>;
+    folders: { destinations: { kind: string; vaultId?: string }[] }[];
   };
-  assert.equal(Object.hasOwn(device.folderPairs, v.id), false);
+  assert.equal(
+    device.folders.some((f) => f.destinations.some((d) => d.kind === 'scramble' && d.vaultId === v.id)),
+    false,
+  );
+  assert.deepEqual(device.folders, [], 'the folder had no other destination, so it goes too');
 });
 
 test('remove({deleteRemote}) destroys the remote FIRST and aborts the whole removal on failure', async () => {

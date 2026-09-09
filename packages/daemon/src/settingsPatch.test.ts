@@ -9,17 +9,19 @@
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { DeviceSettings } from '@lowscramble/core';
+import { DEVICE_SETTINGS_SCHEMA_VERSION, type DeviceSettings } from '@lowscramble/core';
 import { applyBinaryPath } from './daemon.js';
 
 function draft(): DeviceSettings {
   return {
-    schemaVersion: 4,
+    // The constant, never a literal: a hard-coded version here silently became a *lie* at v5 (the
+    // fixture claimed v4 while carrying whatever shape the type had), which is exactly the drift
+    // that let the v4→v5 folder migration land with these tests uncompiled.
+    schemaVersion: DEVICE_SETTINGS_SCHEMA_VERSION,
     deviceId: 'd1',
     deviceName: 'test',
-    folderPairs: {},
+    folders: [],
     directTargets: [],
-    directFolderPairs: {},
     machineBackups: [],
     autoSyncEnabled: true,
     launchAtLogin: false,

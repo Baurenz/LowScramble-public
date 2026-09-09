@@ -367,8 +367,34 @@ export interface MachineBackup {
   windowSpend?: MachineWindowSpend;
   /** Outcome of the most recent attempt, success or not. */
   lastRun?: MachineBackupRun;
+  /**
+   * How the most recent retention pass (`restic forget`) went.
+   *
+   * Absent until one has run. See {@link MachineRetentionOutcome} for why this is persisted at all
+   * rather than left in the log.
+   */
+  lastRetention?: MachineRetentionOutcome;
   createdAt: string; // ISO 8601
   updatedAt: string; // ISO 8601
+}
+
+/**
+ * How the last `restic forget` ended.
+ *
+ * Retention failures are silent by construction: `forget` runs *after* the backup has already
+ * committed its snapshot, so a card can read "Protected" while the policy that decides which days
+ * are reachable has not run in a fortnight. That is not hypothetical — verified live 2026-09-07, a
+ * stale exclusive lock (`PID 37429`, dead since 35 minutes after that machine's last boot) had
+ * failed every single retention pass since 2026-08-24, and the only trace was a `warn` line.
+ *
+ * Deliberately not modelled as a hold: restore points are still being created and the machine is
+ * still protected, so this must not stop anything or demand action. It is a fact the GUI can show.
+ */
+export interface MachineRetentionOutcome {
+  at: string; // ISO 8601
+  ok: boolean;
+  /** One line, already written for display. */
+  message: string;
 }
 
 /**
@@ -745,6 +771,19 @@ export function sourcePathsOverlap(a: string, b: string): boolean {
   const y = normaliseForCompare(b);
   if (x === y) return true;
   return x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
+}
+
+/**
+ * True when `path` is `ancestor` itself, or sits inside it.
+ *
+ * Directional, unlike {@link sourcePathsOverlap} — used to ask "does an EXCLUDE on this machine
+ * already cover that path", where the two are not interchangeable: an exclude on `/mnt/nas` covers
+ * `/mnt/nas/share`, but an exclude on `/mnt/nas/share` does not cover the wider `/mnt/nas`.
+ */
+export function pathIsWithin(path: string, ancestor: string): boolean {
+  const x = normaliseForCompare(path);
+  const y = normaliseForCompare(ancestor);
+  return x === y || x.startsWith(`${y}/`);
 }
 
 function normaliseForCompare(path: string): string {

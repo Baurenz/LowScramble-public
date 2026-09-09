@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, ChevronsUpDown, HardDrive, Laptop, LayoutGrid, Network, Server, ShieldCheck } from 'lucide-react';
+import { Check, ChevronsUpDown, Cloud, HardDrive, Laptop, LayoutGrid, Network, Server, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import {
@@ -65,6 +65,8 @@ export function DeviceSwitcher(): React.JSX.Element {
    */
   const reachVia = useCallback(
     (d: DeviceCandidate): { host?: string; port?: number } | undefined => {
+      // Not reachable by definition — `switchTo` short-circuits this role before it would ever ask.
+      if (d.role === 'account') return undefined;
       if (d.role === 'storage') {
         if (d.via === undefined) return undefined;
         return d.via.host === 'local' ? {} : { host: d.via.host, port: d.via.port };
@@ -89,6 +91,14 @@ export function DeviceSwitcher(): React.JSX.Element {
   );
 
   const switchTo = async (d: DeviceCandidate): Promise<void> => {
+    // The account isn't a host — there is nothing to dial, so it never touches `connection.set` or
+    // `activeDevice`. It just opens the one screen that already reads every reachable daemon's
+    // vaults and machine backups side by side.
+    if (d.role === 'account') {
+      setOpen(false);
+      setRoute('overview');
+      return;
+    }
     // A storage device with no host yet can't be driven — but which daemon reaches it is a FACT
     // about the machines, not a preference, and the daemons can already see it. Look it up instead
     // of making the user do it; the form below is only the fallback for an unusual mount point.
@@ -307,7 +317,8 @@ function DeviceRow({
   disabled: boolean;
 }): React.JSX.Element {
   const storage = device.role === 'storage';
-  const Icon = storage ? HardDrive : device.kind === 'local' ? Laptop : Server;
+  const account = device.role === 'account';
+  const Icon = account ? Cloud : storage ? HardDrive : device.kind === 'local' ? Laptop : Server;
   // Every device is now selectable. A storage device with no host yet opens its setup form rather
   // than connecting — "not configured" is a step, not a dead end, which is the whole point of
   // listing devices rather than daemons.
@@ -329,15 +340,17 @@ function DeviceRow({
           {device.isThisDevice ? <span className="text-ink-3 font-normal">· this device</span> : null}
         </span>
         <span className={cn('truncate text-2xs', needsSetup ? 'text-ink-3' : 'text-ink-2')}>
-          {storage
-            ? device.via !== undefined
-              ? `storage · via ${hostLabel(devices, device.via.host)} · ${device.via.rootPath}`
-              : 'storage · tap to choose which device reaches it'
-            : device.kind === 'local'
-              ? 'Unix socket · no token needed'
-              : device.hasToken
-                ? `${device.host} · token saved`
-                : `${device.host} · needs a token`}
+          {account
+            ? 'every vault and machine backup, whichever device holds it'
+            : storage
+              ? device.via !== undefined
+                ? `storage · via ${hostLabel(devices, device.via.host)} · ${device.via.rootPath}`
+                : 'storage · tap to choose which device reaches it'
+              : device.kind === 'local'
+                ? 'Unix socket · no token needed'
+                : device.hasToken
+                  ? `${device.host} · token saved`
+                  : `${device.host} · needs a token`}
         </span>
       </span>
       {active ? <Check className="text-signal size-3.5 shrink-0" aria-hidden="true" /> : null}

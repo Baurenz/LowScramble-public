@@ -335,6 +335,31 @@ describe('RunLogAccumulator', () => {
     assert.deepEqual(acc.observations().conflictPaths, ['f0.txt']);
   });
 
+  it('a per-object error puts the PATH in the tail, not just the generic reason', () => {
+    // Found live 2026-09-09: "object not found" repeated across many runs on a 4,600-file folder
+    // with no way to tell which file — msg alone is often this generic, and the path only ever
+    // lived in the separate `object` field, which the tail used to drop on the floor entirely.
+    const acc = new RunLogAccumulator();
+    acc.push(
+      '{"time":"2026-09-09T03:28:07Z","level":"error","msg":"object not found","object":"dj_lowlowry_losless/RIOS.mp3","source":"operations/operations.go:1"}',
+    );
+    assert.equal(acc.observations().logTail.at(-1), 'dj_lowlowry_losless/RIOS.mp3: object not found');
+  });
+
+  it('an info-level object line (a successful transfer) is NOT prefixed — only errors are', () => {
+    const acc = new RunLogAccumulator();
+    acc.push(
+      '{"time":"2026-07-22T18:36:36Z","level":"info","msg":"Copied (new)","object":"f0.txt","source":"x.go:1"}',
+    );
+    assert.equal(acc.observations().logTail.at(-1), 'Copied (new)');
+  });
+
+  it("a Safety abort's pseudo-object is not repeated — it already carries its own message", () => {
+    const acc = new RunLogAccumulator();
+    acc.push(F.tooManyDeletes);
+    assert.ok(!(acc.observations().logTail.at(-1) ?? '').startsWith('Safety abort:'));
+  });
+
   it('survives garbage without throwing and keeps a bounded tail', () => {
     const acc = new RunLogAccumulator({ logTailLines: 3 });
     for (const line of ['', '{', 'null', '[]', F.unknownFlag, F.movedIntoBackupDir]) {

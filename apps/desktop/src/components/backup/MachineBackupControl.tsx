@@ -185,7 +185,12 @@ export function MachineBackupControl({
             </p>
             <p className="text-ink-3 text-2xs leading-relaxed">
               {recoverable
-                ? 'A restore point is a complete, dated copy of this machine. Restoring one puts every file back exactly as it was on that day.'
+                ? // A mounted executor (the NAS, run by homeserver) is the one case where "this machine"
+                  // is genuinely ambiguous — is it the reference install's files, or the NAS's? Say whose files these
+                  // are and who merely runs the job, right here, rather than only in the "Run by" fact
+                  // further down: found live 2026-09-08, this exact ambiguity read as "homeserver backed
+                  // up onto the NAS" from the header alone.
+                  `A restore point is a complete, dated copy of ${machine.executor.kind === 'mounted' ? machine.displayName : 'this machine'}. Restoring one puts every file back exactly as it was on that day.${machine.executor.kind === 'mounted' ? ` These are ${machine.displayName}'s own files — ${machine.executedBy} only runs the backup because ${machine.displayName} can't; nothing of ${machine.executedBy}'s is stored here.` : ''}`
                 : 'restic writes nothing you can restore until a run finishes. Everything already uploaded is kept and counts towards the first one — but until it completes, there is nothing to go back to.'}
             </p>
           </div>
@@ -245,6 +250,23 @@ export function MachineBackupControl({
               Kept: {retentionSentence(machine.retention)}. Older ones are dropped automatically, and
               the two-week end rolls forward — it always means two weeks before today.
             </p>
+
+            {/*
+              A FAILED retention pass, stated plainly. This is the one failure mode the rest of this
+              panel cannot show: `restic forget` runs after the snapshot is already committed, so the
+              card above says "Protected" and means it, while the policy that decides which days are
+              reachable may not have run in weeks. Found live 2026-09-07 — a stale repository lock had
+              failed every pass on one machine for fourteen days, logged as a warning and surfaced
+              nowhere. Deliberately not red and not a hold: nothing is broken, nothing is lost, and
+              the only consequence is MORE restore points than the policy asks for.
+            */}
+            {machine.lastRetention !== undefined && !machine.lastRetention.ok ? (
+              <p className="text-state-warn text-2xs leading-relaxed">
+                The retention policy has not run since {formatRelative(machine.lastRetention.at)} —{' '}
+                {machine.lastRetention.message} You may have more restore points than the list above
+                promises, never fewer.
+              </p>
+            ) : null}
           </section>
 
           {/* ── actions ─────────────────────────────────────────────────── */}

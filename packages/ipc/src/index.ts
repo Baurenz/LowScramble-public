@@ -627,6 +627,16 @@ export interface MachineBackupStatus extends MachineBackupInfo {
   seed?: MachineSeedProgress;
   progress?: MachineBackupProgressInfo;
   lastRun?: MachineBackupRunInfo;
+  /**
+   * How the last retention pass (`restic forget`) went.
+   *
+   * On the wire because a retention failure is invisible everywhere else: `forget` runs after the
+   * snapshot is already committed, so the card reads "Protected" while the policy that decides
+   * which days are reachable may not have run for weeks. Verified live 2026-09-07 — a stale
+   * exclusive lock had failed every pass on one machine for fourteen days, logged as a `warn` and
+   * surfaced nowhere. Not a `hold`: nothing needs to stop and nobody must act.
+   */
+  lastRetention?: { at: string; ok: boolean; message: string };
   hold?: MachineBackupHold;
   /** Epoch ms of the next scheduled attempt, when one exists. */
   nextRunAt?: number;

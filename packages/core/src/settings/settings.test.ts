@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
+import { isScramble } from '../folders/types.js';
 import { AsyncQueue, writeFileAtomic } from './atomicWrite.js';
 import { SyncSafetyError, assertGlobalIsSyncSafe, globalSyncSafetyViolation } from './guards.js';
 import {
@@ -312,7 +313,7 @@ test('a v3 vault that says scramble is taken at its word', () => {
   assert.equal(globalSyncSafetyViolation(doc), undefined, 'and it is still sync-safe');
 });
 
-test('a v1 device document migrates folderMappings → folderPairs, inheriting the vault mode', () => {
+test('a v1 device document migrates folderMappings → folders, inheriting the vault mode', () => {
   let n = 0;
   const v1 = {
     deviceId: 'device-1',
@@ -335,15 +336,19 @@ test('a v1 device document migrates folderMappings → folderPairs, inheriting t
   assert.equal(doc.deviceId, 'device-1');
   assert.equal(doc.autoSyncEnabled, true);
   assert.equal(doc.launchAtLogin, false);
-  const pairs = doc.folderPairs['vault-a'];
-  assert.ok(pairs);
-  assert.equal(pairs.length, 1);
-  const pair = pairs[0];
-  assert.ok(pair);
-  assert.equal(pair.id, 'pair-1');
-  assert.equal(pair.mode, 'backup', 'a v1 folder inherits the direction the v1 vault had');
-  assert.equal(pair.enabled, true);
-  assert.deepEqual(pair.excludes, []);
+  // v5: the mapping arrives as ONE folder carrying ONE Scramble destination — the two hops
+  // (v1 `folderMappings` → v2 `folderPairs` → v5 `folders`) run in a single load.
+  assert.equal(doc.folders.length, 1);
+  const folder = doc.folders[0];
+  assert.ok(folder);
+  assert.equal(folder.localPath, IS_WINDOWS ? 'C:\\data\\photos' : '/data/photos');
+  const dest = folder.destinations.find(isScramble);
+  assert.ok(dest, 'the mapping must survive as a Scramble destination, not vanish');
+  assert.equal(dest.vaultId, 'vault-a', 'the vault it was keyed under is now referenced by id');
+  assert.equal(dest.id, 'pair-1');
+  assert.equal(dest.mode, 'backup', 'a v1 folder inherits the direction the v1 vault had');
+  assert.equal(dest.enabled, true);
+  assert.deepEqual(dest.excludes, []);
 });
 
 test('malformed fields are repaired, not fatal — and every repair is reported', () => {
@@ -382,7 +387,9 @@ test('a folder pair whose localPath is currently unreachable is KEPT, not droppe
     },
     { now: '2026-07-22T12:00:00.000Z', hostname: 'h' },
   );
-  assert.equal(doc.folderPairs['v']?.length, 1, 'an unmounted share must not silently delete config');
+  assert.equal(doc.folders.length, 1, 'an unmounted share must not silently delete config');
+  assert.equal(doc.folders[0]?.localPath, missing, 'and it keeps pointing at the path that is away');
+  assert.equal(doc.folders[0]?.destinations.find(isScramble)?.vaultId, 'v');
 });
 
 test('an id that is not a safe path segment is repaired AT LOAD, not left to poison later saves', () => {
@@ -441,14 +448,22 @@ test('a folder pair with an unusable id keeps its folders and is reassigned a ne
   );
 
   // Reassigned, NOT dropped — the localPath the user configured is preserved.
-  const pair = doc.folderPairs['good']?.[0];
-  assert.ok(pair);
-  assert.equal(pair.id, 'fresh-id');
-  assert.equal(pair.remoteSubpath, 'photos');
-  assert.doesNotThrow(() => pairStateDir('good', pair.id, '/base'));
+  const dest = doc.folders[0]?.destinations.find(isScramble);
+  assert.ok(dest);
+  assert.equal(dest.vaultId, 'good');
+  assert.equal(dest.id, 'fresh-id');
+  assert.equal(dest.remoteSubpath, 'photos');
+  // The id still has to be usable as the bisync workdir segment — that is the whole reason it was
+  // reassigned rather than kept.
+  assert.doesNotThrow(() => pairStateDir('good', dest.id, '/base'));
 
-  // A vault-id KEY that cannot name a real vault is dropped outright.
-  assert.equal(doc.folderPairs['../evil'], undefined);
+  // A vault-id KEY that cannot name a real vault is dropped outright — nothing in the migrated
+  // document references it, and its pair contributes no folder.
+  assert.equal(doc.folders.length, 1);
+  assert.equal(
+    doc.folders.some((f) => f.destinations.some((d) => isScramble(d) && d.vaultId === '../evil')),
+    false,
+  );
   assert.ok(report.repairs.some((r) => r.includes('reassigned')));
   assert.ok(report.repairs.some((r) => r.includes('no vault can carry that id')));
 });
@@ -638,17 +653,20 @@ test('uploadPriority round-trips, and an unreadable one falls back to normal sil
       { now: '2026-07-27T12:00:00.000Z', hostname: 'h' },
     );
 
-  assert.equal(load('first').doc.folderPairs['v1']?.[0]?.uploadPriority, 'first');
-  assert.equal(load('last').doc.folderPairs['v1']?.[0]?.uploadPriority, 'last');
+  // v5 lifts the priority off the pair onto the FOLDER: it orders folders against one another for
+  // the ONE account-wide allowance, and a folder's direct destinations have no allowance to be
+  // ordered within (see `folders/derive.ts`). Same value, one level up.
+  assert.equal(load('first').doc.folders[0]?.uploadPriority, 'first');
+  assert.equal(load('last').doc.folders[0]?.uploadPriority, 'last');
   // `normal` is stored as ABSENCE, so there is one representation of the default rather than two
   // that have to stay in agreement.
-  assert.equal(load('normal').doc.folderPairs['v1']?.[0]?.uploadPriority, undefined);
+  assert.equal(load('normal').doc.folders[0]?.uploadPriority, undefined);
 
   // A garbage value must not cost the pair. It orders runs and nothing else, so the worst a wrong
   // one does is start a folder in the wrong order once — not worth a repair note, and certainly not
   // worth dropping the folder over.
   const junk = load({ evil: true });
-  assert.equal(junk.doc.folderPairs['v1']?.length, 1, 'the pair must survive a bad priority');
-  assert.equal(junk.doc.folderPairs['v1']?.[0]?.uploadPriority, undefined);
+  assert.equal(junk.doc.folders.length, 1, 'the pair must survive a bad priority');
+  assert.equal(junk.doc.folders[0]?.uploadPriority, undefined);
   assert.deepEqual(junk.report.repairs, []);
 });

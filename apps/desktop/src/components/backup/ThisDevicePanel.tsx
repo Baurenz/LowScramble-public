@@ -31,6 +31,16 @@ export function ThisDevicePanel({
   onRemove: (machine: MachineBackupStatus) => void;
 }): React.JSX.Element {
   const status = useAppStore((s) => s.status);
+  const activeDevice = useAppStore((s) => s.activeDevice);
+  /**
+   * The name the RAIL is showing, when that is not this daemon.
+   *
+   * Picking a storage device (the NAS) connects to the host that mounts it, so the rail reads
+   * "NasBox" while every machine on this screen belongs to the host — homeserver. Read live
+   * 2026-09-08 as "homeserver is backed up onto the NAS", which is the exact inverse of the truth.
+   * Naming both sides here is the cheapest place to make that unmistakable.
+   */
+  const storageName = activeDevice?.role === 'storage' ? activeDevice.hostname : undefined;
 
   return (
     <Panel>
@@ -39,10 +49,13 @@ export function ThisDevicePanel({
         <div className="min-w-0 flex-1">
           <p className="text-ink truncate text-xs font-medium">{status?.host ?? 'This device'}</p>
           <p className="numeric text-ink-3 truncate text-2xs">
-            {status?.platform ?? 'unknown platform'} · the daemon this window is driving
+            {status?.platform ?? 'unknown platform'} ·{' '}
+            {storageName !== undefined
+              ? `the daemon that reaches ${storageName} — these restore points are its own`
+              : 'the daemon this window is driving'}
           </p>
         </div>
-        <Chip tone="neutral">This device</Chip>
+        <Chip tone="neutral">{storageName !== undefined ? `Host of ${storageName}` : 'This device'}</Chip>
         {machines.length > 0 ? (
           <Button size="xs" variant="ghost" onClick={onSetUp}>
             <ShieldPlus className="size-3" /> Add

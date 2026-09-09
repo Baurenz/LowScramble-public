@@ -16,7 +16,7 @@ import { execFile } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { existsSync } from 'node:fs';
 import { assertTailscaleRange, DEFAULT_TAILSCALE_PORT } from '@lowscramble/ipc';
-import type { DeviceCandidate, StorageBinding } from './bridge-api.js';
+import { SCRAMBLE_CLOUD_DEVICE_ID, type DeviceCandidate, type StorageBinding } from './bridge-api.js';
 
 /** Only these can actually run the Node daemon — filters out phones/tablets on the tailnet. */
 const DAEMON_CAPABLE_OS = new Set(['linux', 'windows', 'macos', 'darwin']);
@@ -193,7 +193,23 @@ export async function discoverDevices(
     if (d.hasDaemon) return 1;
     return d.via !== undefined ? 2 : 3;
   };
-  return [local, ...tailnet].sort(
-    (a, b) => rank(a) - rank(b) || a.hostname.localeCompare(b.hostname),
-  );
+  // Not a machine — the account itself. Always present, always first: every row below it answers
+  // "which host do I reach", and this one answers a different question. `kind`/`online`/`hasDaemon`
+  // are unused for this role (`DeviceSwitcher` never dials it) but stay populated with harmless
+  // values rather than `as any`-ing the type just for this one entry.
+  const account: DeviceCandidate = {
+    id: SCRAMBLE_CLOUD_DEVICE_ID,
+    kind: 'local',
+    role: 'account',
+    hostname: 'Scramble Cloud',
+    online: true,
+    isThisDevice: false,
+    hasDaemon: false,
+    hasToken: false,
+  };
+
+  return [
+    account,
+    ...[local, ...tailnet].sort((a, b) => rank(a) - rank(b) || a.hostname.localeCompare(b.hostname)),
+  ];
 }

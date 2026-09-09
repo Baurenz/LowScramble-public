@@ -8,10 +8,10 @@
  */
 
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 
 import { SettingsStore } from '../settings/SettingsStore.js';
 import { loadDeviceDocument } from '../settings/migrations.js';
@@ -264,19 +264,28 @@ void test('a non-elevated Windows whole-partition run produces exactly this argv
   );
 });
 
-void test('EVERY run excludes online-only cloud files — on every platform, unconditionally', () => {
+void test('a WINDOWS run excludes online-only cloud files — and no other platform may be sent the flag', () => {
   // A dehydrated placeholder (OneDrive Files On-Demand, iCloud Photos, Drive streaming) reports its
-  // full size while occupying no disk, and READING one downloads it. Measured on Workstation 2026-08-27:
-  // restic sized the machine at 945 GiB against 726 GiB genuinely used, the ~225 GiB gap being
-  // `Pictures\iCloud Photos`. Left in, a whole-machine backup hydrates those files and pushes them
-  // through the 70 GB/day allowance — re-uploading data the machine never held. Not optional, and
-  // not Windows-only: macOS iCloud and Linux clients dehydrate too.
-  for (const args of [
-    buildBackupArgs({ sourcePaths: [ROOT], os: WINDOWS ? 'windows' : 'linux' }),
-    buildBackupArgs({ sourcePaths: [ABS('data')], os: 'linux' }),
-    buildBackupArgs({ sourcePaths: [ABS('data')], os: 'macos' }),
-  ]) {
-    assert.ok(args.includes('--exclude-cloud-files'), args.join(' '));
+  // full size while occupying no disk, and READING one downloads it. Measured on Workstation
+  // 2026-08-27: restic sized the machine at 945 GiB against 726 GiB genuinely used, the ~225 GiB gap
+  // being `Pictures\iCloud Photos`. Left in, a whole-machine backup hydrates those files and pushes
+  // them through the 70 GB/day allowance — re-uploading data the machine never held.
+  assert.ok(buildBackupArgs({ sourcePaths: ['C:/'], os: 'windows' }).includes('--exclude-cloud-files'));
+
+  // The gate is the point of this test. This flag was briefly emitted unconditionally, on the
+  // assumption that "macOS iCloud and Linux clients dehydrate too" — an assumption nobody checked.
+  // Verified live 2026-09-07 against the restic that actually runs on the Linux box (0.18.1):
+  // `restic backup --help` does not list `--exclude-cloud-files` at all. restic rejects an unknown
+  // flag during argv parsing, so it exits BEFORE emitting any `--json` line, `classifyResticExit`
+  // falls through to its default arm, and every Linux and NAS run would have reported the generic
+  // "The backup failed." for ever. It never fired only because the Linux box's deployed `dist`
+  // predated the change — so shipping the next build there was itself the trigger.
+  for (const os of ['linux', 'macos', 'other'] as const) {
+    const args = buildBackupArgs({ sourcePaths: [ABS('data')], os });
+    assert.ok(
+      !args.includes('--exclude-cloud-files'),
+      `${os} must never be sent a Windows-only flag: ${args.join(' ')}`,
+    );
   }
 });
 
@@ -587,6 +596,27 @@ void test('exit 3 means the snapshot WAS created — a non-elevated Windows run 
   assert.equal(verdict.incomplete, true);
 });
 
+void test('exit 3 explains itself in the terms of the platform that produced it', () => {
+  // Seen live 2026-09-08: a Linux machine's own restore point reported "on Windows that means the
+  // files the system holds open. Run elevated for a VSS snapshot" — advice for a mechanism that
+  // does not exist on Linux, about a cause that was not the cause. The remedy there is a readable
+  // path (or `setcap cap_dac_read_search` on restic), so the sentence must not send anyone hunting
+  // for VSS.
+  const linux = classifyResticExit({ code: 3, os: 'linux' });
+  assert.ok(!linux.message.includes('VSS'), linux.message);
+  assert.ok(!linux.message.includes('Windows'), linux.message);
+  assert.match(linux.message, /permission/i);
+
+  const windows = classifyResticExit({ code: 3, os: 'windows' });
+  assert.match(windows.message, /VSS/);
+
+  // Both are still the same verdict: the snapshot exists.
+  for (const verdict of [linux, windows]) {
+    assert.equal(verdict.ok, true);
+    assert.equal(verdict.incomplete, true);
+  }
+});
+
 void test('exit 0 is a clean restore point', () => {
   assert.deepEqual(classifyResticExit({ code: 0 }).ok, true);
   assert.equal(classifyResticExit({ code: 0 }).incomplete, false);
@@ -839,8 +869,17 @@ void test('sourcePathsOverlap catches containment in both directions', () => {
 
 // ── the manager ──────────────────────────────────────────────────────────────
 
+const managerRoots: string[] = [];
+
+after(() => {
+  for (const root of managerRoots.splice(0)) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 async function openManager(): Promise<MachineBackupManager> {
   const root = mkdtempSync(join(tmpdir(), 'lowscramble-backup-cfg-'));
+  managerRoots.push(root);
   const settings = await SettingsStore.open({ root, logger: () => undefined });
   return new MachineBackupManager({ settings });
 }
@@ -929,6 +968,50 @@ void test('a mounted executor whose mount sits inside another machine\'s source 
         os: 'linux',
         sourcePaths: [ABS('elsewhere')],
         executor: { kind: 'mounted', snapshotHost: 'nas', mountPath: ABS('mnt/nas') },
+      }),
+    MachineBackupError,
+  );
+});
+
+void test('a mounted executor is allowed when the owning machine already excludes the mount', async () => {
+  // Found live 2026-09-08: this is the STANDARD way to set a machine up to host a `mounted`
+  // executor for something reached through it (homeserver backing up the NAS it mounts) — excluding
+  // the mount from its own whole-machine source is the normal preparation step, not a coincidence
+  // to be suspicious of. The guard's job is to catch the bytes ACTUALLY being walked twice, not to
+  // refuse the one configuration that proves they are not.
+  const manager = await openManager();
+  await manager.create({
+    displayName: 'homeserver',
+    os: 'linux',
+    sourcePaths: ['/'],
+    excludes: [ABS('mnt/nas')],
+  });
+  const nas = await manager.create({
+    displayName: 'Synology NAS',
+    os: 'linux',
+    sourcePaths: [ABS('elsewhere')],
+    executor: { kind: 'mounted', snapshotHost: 'nas', mountPath: ABS('mnt/nas/share') },
+  });
+  assert.equal(nas.executor.kind, 'mounted');
+});
+
+void test('a narrower exclude does not cover a wider mount path — still refused', async () => {
+  // The inverse of the case above: excluding only the SUBFOLDER does not prove the rest of the
+  // mount is safe. Directional on purpose — see `pathIsWithin`'s own doc.
+  const manager = await openManager();
+  await manager.create({
+    displayName: 'homeserver',
+    os: 'linux',
+    sourcePaths: ['/'],
+    excludes: [ABS('mnt/nas/share/only-this-subfolder')],
+  });
+  await assert.rejects(
+    () =>
+      manager.create({
+        displayName: 'Synology NAS',
+        os: 'linux',
+        sourcePaths: [ABS('elsewhere')],
+        executor: { kind: 'mounted', snapshotHost: 'nas', mountPath: ABS('mnt/nas/share') },
       }),
     MachineBackupError,
   );

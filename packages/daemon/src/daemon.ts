@@ -33,8 +33,9 @@
  * in any long-lived process.
  */
 
+import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, rm, stat } from 'node:fs/promises';
+import { lstat, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import type { Stats } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { hostname, homedir } from 'node:os';
@@ -56,6 +57,7 @@ import {
   rclone as coreRclone,
   restic as coreRestic,
   resticRestore,
+  systemLayout,
   sync as coreSync,
   transport as coreTransport,
   diag as coreDiag,
@@ -130,6 +132,7 @@ import type { Logger } from './logging.js';
 import {
   BROWSE_TIMEOUT_MS,
   MACHINE_STOP_WAIT_MS,
+  type ResticCapture,
   MACHINE_TICK_MS,
   QUOTA_POLL_MS,
   RESTIC_PASSWORD_FILE,
@@ -997,6 +1000,20 @@ export class Daemon implements DaemonPorts {
             pairId: result.pairId,
             message: `${labelForKind(result.kind)}: ${result.message}`,
           });
+          // A real failure's `message` is rclone's own one-line summary — usually just the reason
+          // ("object not found"), never the file it happened to. The `activity` feed is in-memory
+          // only and gone on restart; this is the ONE place that failure's `logTail` (which now
+          // carries the object path per error line, see `logParse.ts`) reaches the durable NDJSON
+          // log. Found live 2026-09-09: a recurring "object not found" on a 4,600-file folder with
+          // no way to tell which file, across two separate investigations, before this existed.
+          if (!result.ok && result.logTail.length > 0) {
+            this.#log.warn('folder sync failed', {
+              vaultId: result.vaultId,
+              pairId: result.pairId,
+              reason: result.message,
+              logTail: result.logTail.slice(-15),
+            });
+          }
           // Hold bookkeeping lives here rather than in the scheduler because `job.finished` fires
           // for EVERY trigger — manual, scheduled, CLI, another device. The scheduler only sees the
           // runs it started itself, so a "Sync now" refusal would otherwise record nothing at all,
@@ -2598,6 +2615,7 @@ export class Daemon implements DaemonPorts {
         // A hold rather than a silent absence: "nothing is happening" and "you turned it off" look
         // identical on a card otherwise, and the pause switch is meant to be left off for days.
         ...(hold !== undefined ? { hold } : {}),
+        ...(machine.lastRetention !== undefined ? { lastRetention: machine.lastRetention } : {}),
         ...(nextRunAt !== undefined ? { nextRunAt } : {}),
         // In `status` as well as on the event stream: the renderer's live map is wiped on
         // reconnect, and reopening the window during a long restore must not make it look idle.
@@ -3221,6 +3239,10 @@ export class Daemon implements DaemonPorts {
     // restorable Windows, so the run is tagged `no-vss` (derived by `buildBackupArgs`, never by us).
     const useFsSnapshot = machine.os === 'windows' && (await windowsRunsElevated(this.#env));
 
+    // Immediately before the walk, so the dump is always the same age as the snapshot carrying it.
+    // Cannot throw; a failure is recorded inside the dump rather than costing the run.
+    await this.#captureSystemLayout(machine);
+
     const cacheDir = defaultResticCacheDir(this.#env);
     const runId = randomUUID();
     const startedAt = new Date().toISOString();
@@ -3706,6 +3728,105 @@ export class Daemon implements DaemonPorts {
   }
 
   /**
+   * Dump the machine's disk/boot layout into a directory the backup is about to walk.
+   *
+   * restic restores files onto a filesystem that already exists; it holds none of the facts that
+   * describe how that filesystem is laid out — partition table, LVM structure, the UUIDs
+   * `/etc/fstab` mounts by, or the EFI boot entries (which live in motherboard firmware and are on
+   * no disk at all). Without them a byte-perfect restore still does not boot. These are a few
+   * kilobytes; capturing them turns "I have all my data" into "I can rebuild this machine".
+   *
+   * Runs immediately BEFORE the backup so the dump is always same-age as the snapshot carrying it,
+   * and lives under the config root, which a whole-machine source already includes.
+   *
+   * **Never throws.** A layout command that is missing, refused for want of privileges, or slow is
+   * recorded as a failure inside the dump's own README and the run continues — a machine that
+   * captured its data but not its partition table is vastly better than one that captured neither.
+   * Only ever attempted for a `self` executor: for a `mounted` one the layout of interest belongs to
+   * the *owner* machine, which this daemon cannot see through a filesystem mount.
+   */
+  async #captureSystemLayout(machine: MachineBackup): Promise<void> {
+    if (machine.executor.kind !== 'self') return;
+    // Disks are DISCOVERED, never assumed: `sfdisk --dump` needs an explicit device (verified live
+    // 2026-09-07 — it answers "sfdisk: no disk device specified" and writes nothing), and the
+    // reference machine turned out to carry two disks where one was expected. A machine whose disks
+    // cannot be listed simply gets no partition dump, recorded as missing, rather than a command
+    // that fails on every run.
+    let disks: string[] = [];
+    if (machine.os === 'linux') {
+      const found = await captureCommand(
+        systemLayout.LINUX_DISK_DISCOVERY,
+        systemLayout.SYSTEM_LAYOUT_TIMEOUT_MS,
+      );
+      if (found.code === 0) disks = systemLayout.parseDiskPaths(found.stdout);
+    }
+    const commands = systemLayout.systemLayoutCommands(machine.os, { disks });
+    if (commands.length === 0) return;
+
+    const dir = join(this.#paths.root, systemLayout.SYSTEM_LAYOUT_DIRNAME);
+    const results: systemLayout.SystemLayoutResult[] = [];
+    try {
+      await mkdir(dir, { recursive: true });
+    } catch (err) {
+      this.#log.warn('could not create the system-layout directory', { error: describe(err) });
+      return;
+    }
+
+    for (const command of commands) {
+      // Privileged reads are attempted through `sudo -n` — non-interactive, so a machine without
+      // passwordless sudo fails instantly and is RECORDED as missing rather than hanging on a
+      // password prompt no one is there to answer.
+      const argv =
+        command.needsRoot && process.platform !== 'win32'
+          ? ['sudo', '-n', ...command.argv]
+          : [...command.argv];
+      const result = await captureCommand(argv, systemLayout.SYSTEM_LAYOUT_TIMEOUT_MS);
+      const ok = result.code === 0 && result.stdout.trim().length > 0;
+      try {
+        await writeFile(
+          join(dir, command.file),
+          ok ? result.stdout.slice(0, systemLayout.SYSTEM_LAYOUT_MAX_BYTES) : '',
+          'utf8',
+        );
+      } catch {
+        /* the README below still records what happened */
+      }
+      results.push({
+        file: command.file,
+        ok,
+        ...(ok
+          ? {}
+          : {
+              error: firstLine(result.stderr) || `exit ${String(result.code ?? 'spawn-failed')}`,
+              ...(command.needsRoot ? { needsRoot: true } : {}),
+            }),
+      });
+    }
+
+    try {
+      await writeFile(
+        join(dir, 'README.md'),
+        systemLayout.systemLayoutReadme({
+          os: machine.os,
+          machineName: machine.displayName,
+          capturedAt: new Date().toISOString(),
+          commands,
+          results,
+        }),
+        'utf8',
+      );
+    } catch (err) {
+      this.#log.warn('could not write the system-layout README', { error: describe(err) });
+    }
+    const missing = results.filter((r) => !r.ok).length;
+    this.#log.info('system layout captured', {
+      machineId: machine.id,
+      captured: results.length - missing,
+      missing,
+    });
+  }
+
+  /**
    * Apply the retention policy: `restic forget --keep-daily 3 --keep-weekly 2`.
    *
    * Never `--prune`. `forget` only unlinks snapshots; `prune` rewrites pack files, which costs
@@ -3719,29 +3840,71 @@ export class Daemon implements DaemonPorts {
       retention: machine.retention,
       ...(host !== undefined ? { host } : {}),
     });
-    await this.#runResticCommand(machineId, env, args, 'retention');
+
+    let result = await this.#runResticCommand(machineId, env, args, 'retention');
+
+    // A stale exclusive lock is the ONE retention failure that recovers itself, and it was invisible
+    // for a fortnight because nothing here looked at the exit code. Found live 2026-09-07: every
+    // `restic forget` on the Linux box since 2026-08-24 had exited 11 — `repository is already
+    // locked by PID 37429`, a process that died 35 minutes after that machine last booted — so
+    // retention had NEVER once succeeded and its ten restore points were an accident of nothing ever
+    // running, not a policy outcome.
+    //
+    // The existing `restic unlock` remedy could not fire for this: it is gated on the BACKUP's
+    // outcome, and the backup succeeds — it takes a shared lock. Only `forget` needs the exclusive
+    // one. Never `--remove-all`, for the reason documented at the other unlock site: it would remove
+    // a live writer's lock too.
+    if (result?.code === coreRestic.RESTIC_EXIT.repoLocked) {
+      this.#log.info('machine backup retention hit a repository lock — clearing it and retrying once', {
+        machineId,
+      });
+      await this.#runResticCommand(machineId, env, coreRestic.buildUnlockArgs(), 'unlock-for-retention');
+      result = await this.#runResticCommand(machineId, env, args, 'retention-retry');
+    }
+
+    // Persisted, not merely logged. Retention is the only thing that decides which days a user can
+    // go back to, so "it has not worked for two weeks" has to be a fact the GUI can show — the same
+    // reason a quota refusal lives in `hold` and on disk rather than in a progress frame.
+    await this.#machines.recordRetention(machineId, {
+      at: new Date().toISOString(),
+      ok: result?.code === 0,
+      message:
+        result?.code === 0
+          ? 'Old restore points pruned.'
+          : `Could not apply the retention policy${result?.code !== undefined && result.code !== null ? ` (restic exit ${String(result.code)})` : ''}. Old restore points are still there; nothing has been lost.`,
+    });
+    this.#statusDirty();
   }
 
-  /** Run one short restic command, log what happened, and never let it fail the run that owns it. */
+  /**
+   * Run one short restic command, log what happened, and never let it fail the run that owns it.
+   *
+   * @returns the capture when the command actually ran, `undefined` when it could not be spawned —
+   * so a caller can branch on the exit code. It used to return `void`, which is precisely why a
+   * fortnight of exit-11 retention failures went unnoticed: swallowing the outcome and swallowing
+   * the *failure* are different things, and only the second one is wanted here.
+   */
   async #runResticCommand(
     machineId: string,
     env: Record<string, string>,
     args: string[],
     what: string,
-  ): Promise<void> {
+  ): Promise<ResticCapture | undefined> {
     try {
       const result = await captureRestic({ binary: this.#resticBinary(), args, env });
       if (result.code === 0) {
         this.#log.info(`machine backup ${what} finished`, { machineId });
-        return;
+        return result;
       }
       this.#log.warn(`machine backup ${what} failed`, {
         machineId,
         exitCode: result.code,
         detail: firstLine(result.stderr),
       });
+      return result;
     } catch (err) {
       this.#log.warn(`machine backup ${what} could not run`, { machineId, error: describe(err) });
+      return undefined;
     }
   }
 
@@ -4274,6 +4437,66 @@ function isDirectChildOf(path: string, parent: string): boolean {
   if (!path.startsWith(`${base}/`)) return false;
   const rest = path.slice(base.length + 1);
   return rest.length > 0 && !rest.includes('/');
+}
+
+/**
+ * Run one short, read-only informational command and capture its output.
+ *
+ * Deliberately separate from `captureRestic`: that one builds a restic environment carrying the
+ * obscured bridge password, and none of these commands has any business being handed it. This one
+ * passes the ambient environment and nothing else.
+ *
+ * Never rejects — a missing binary, a non-zero exit and a timeout all come back as a result the
+ * caller records. Nothing here may take down a backup.
+ */
+async function captureCommand(
+  argv: readonly string[],
+  timeoutMs: number,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const [binary, ...args] = argv;
+  if (binary === undefined) return { code: null, stdout: '', stderr: 'empty argv' };
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (r: { code: number | null; stdout: string; stderr: string }): void => {
+      if (settled) return;
+      settled = true;
+      resolve(r);
+    };
+    let stdout = '';
+    let stderr = '';
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch (err) {
+      done({ code: null, stdout: '', stderr: describe(err) });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* already gone */
+      }
+      done({ code: null, stdout, stderr: `timed out after ${String(timeoutMs)}ms` });
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (c: string) => {
+      stdout += c;
+    });
+    child.stderr?.on('data', (c: string) => {
+      stderr += c;
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      done({ code: null, stdout, stderr: describe(err) });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      done({ code, stdout, stderr });
+    });
+  });
 }
 
 /**

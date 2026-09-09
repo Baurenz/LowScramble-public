@@ -35,5 +35,6 @@ export * as rclone from './rclone/index.js';
 // an rclone one. Two same-named exporters in one flat namespace is a defect waiting to happen.
 export * as restic from './backup/ResticRunner.js';
 export * as resticRestore from './backup/ResticRestore.js';
+export * as systemLayout from './backup/systemLayout.js';
 export * as imaging from './imaging/index.js';
 export * as diag from './diag/index.js';
