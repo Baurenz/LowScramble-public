@@ -137,6 +137,8 @@ const api: LowScrambleBridge = {
     ipcRenderer.invoke(CHANNELS.directSyncNow, targetId, pairId),
   directSyncCancel: (targetId: string, pairId?: string) =>
     ipcRenderer.invoke(CHANNELS.directSyncCancel, targetId, pairId),
+  directSyncResync: (targetId: string, pairId: string) =>
+    ipcRenderer.invoke(CHANNELS.directSyncResync, targetId, pairId),
 
   machineBackups: () => ipcRenderer.invoke(CHANNELS.backupList),
   machineBackupCreate: (input: MachineBackupCreateInput) =>

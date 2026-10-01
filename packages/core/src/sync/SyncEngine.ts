@@ -820,7 +820,8 @@ export class SyncEngine {
     const bandwidth = this.#bandwidth();
     const common = {
       localPath: pair.localPath,
-      excludes: pair.excludes,
+      // The pair's own excludes, then what this destination cannot store (`SyncTarget.excludes`).
+      excludes: [...pair.excludes, ...(target.excludes ?? [])],
       statsIntervalMs: this.#opts.statsIntervalMs,
       ...(bandwidth !== undefined && bandwidth > 0 ? { bandwidthKiBps: bandwidth } : {}),
       ...(target.transfers !== undefined ? { transfers: target.transfers } : {}),

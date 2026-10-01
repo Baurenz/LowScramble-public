@@ -694,7 +694,16 @@ function LastRun({ machine }: { machine: MachineBackupStatus }): React.JSX.Eleme
           <UnreadableChip
             errors={run.errors}
             unreadable={run.unreadable}
-            label={`${formatCount(run.errors)} files could not be read — Windows had them open`}
+            // States the FACT (a count, with the paths in the tooltip) and never a cause. The old
+            // label asserted "Windows had them open", which was wrong twice: it is rendered for
+            // every machine, so a Linux box's own restore points announced a Windows explanation
+            // (the same defect `classifyResticExit` took an `os` parameter to fix in core, left
+            // unfixed here); and on Windows itself the cause is usually NOT an open file —
+            // verified live 2026-09-21, every remaining path on an elevated VSS run was a 0-byte
+            // app-execution-alias reparse point, and before that they were plain ACL denials.
+            // Telling someone their files are "held open" when they are not is what turns a
+            // healthy snapshot into a scare.
+            label={`${formatCount(run.errors)} files could not be read`}
           />
         </>
       ) : null}

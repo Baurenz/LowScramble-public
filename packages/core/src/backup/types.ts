@@ -259,6 +259,46 @@ export const WINDOWS_DUPLICATE_JUNCTION_NAMES: readonly string[] = [
  * pseudo-filesystem — some systems keep it as real, persistent storage on the root filesystem —
  * so dropping it here would be a guess, not a verified fact the way these four are.
  */
+/**
+ * Per-profile Windows paths that hold nothing readable — excluded under every `Users/*` profile.
+ *
+ * `AppData\Local\Microsoft\WindowsApps` is the app-execution-alias directory: the stubs that make
+ * `winget`, `notepad` or `pwsh` work as commands. Every entry is a **0-byte reparse point**
+ * (`IO_REPARSE_TAG_APPEXECLINK`), not an executable — opening one fails with "The file cannot be
+ * accessed by the system" for EVERY caller, at every privilege level, because there is no content
+ * behind it to open. Windows recreates them when the Store app is installed.
+ *
+ * Same technical-necessity category as {@link WINDOWS_ROOT_EXCLUDES}, and NOT the "regenerable
+ * trees" judgment call this module declines to make: nothing is being traded away, because there is
+ * nothing there. Verified live 2026-09-21 on Workstation — an ELEVATED VSS run still reported exactly
+ * these 170 paths as unreadable (`winget.exe`: `Length 0`, `Attributes Archive, ReparsePoint`), which
+ * is what made an otherwise-complete snapshot keep announcing that files were missing.
+ *
+ * The real Store payloads live in `C:\Program Files\WindowsApps` — a different path, genuinely full
+ * of content, and readable once the run is elevated. It is deliberately NOT excluded here.
+ */
+export const WINDOWS_PROFILE_UNREADABLE_PATHS: readonly string[] = [
+  'AppData/Local/Microsoft/WindowsApps',
+];
+
+/**
+ * The same app-execution-alias stubs, in the one profile that does NOT live under `Users\` — the
+ * SYSTEM account's (`C:\Windows\System32\config\systemprofile`), so {@link WINDOWS_PROFILE_UNREADABLE_PATHS}
+ * and its `Users/*` prefix never reached it.
+ *
+ * Verified live 2026-10-01 on Workstation: after the per-user exclude shipped, an elevated VSS run still
+ * reported 6 unreadable paths, every one a `Length 0`, `Archive, ReparsePoint` `.exe` under this
+ * directory (`ActionsMcpHost.exe`, `ShellMcpServers.Packaging.exe`, …) — the same
+ * `IO_REPARSE_TAG_APPEXECLINK` placeholders, nothing behind them to read. Only the path that was
+ * actually observed is listed; `Windows\ServiceProfiles\*` has the same layout in principle but was
+ * not checked, and an exclude is a promise that nothing real is skipped.
+ *
+ * Relative to the system drive root, applied only there (see `mergeMachineExcludes`).
+ */
+export const WINDOWS_SYSTEM_PROFILE_UNREADABLE_PATHS: readonly string[] = [
+  'Windows/System32/config/systemprofile/AppData/Local/Microsoft/WindowsApps',
+];
+
 export const LINUX_ROOT_EXCLUDES: readonly string[] = ['proc', 'sys', 'dev', 'run'];
 
 /** Why a run stopped early. **None of these is a failure** — see the module docs. */
@@ -641,6 +681,12 @@ export function mergeMachineExcludes(input: MachineExcludeInput): string[] {
       add(excludePathFor(source, 'Users/Default User'));
       for (const name of WINDOWS_DUPLICATE_JUNCTION_NAMES) {
         add(excludePathFor(source, `Users/*/${name}`));
+      }
+      for (const path of WINDOWS_PROFILE_UNREADABLE_PATHS) {
+        add(excludePathFor(source, `Users/*/${path}`));
+      }
+      for (const path of WINDOWS_SYSTEM_PROFILE_UNREADABLE_PATHS) {
+        add(excludePathFor(source, path));
       }
     }
   }

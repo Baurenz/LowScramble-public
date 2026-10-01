@@ -117,6 +117,20 @@ win:
       arch:
         - x64
   icon: build/icon.ico
+  # The machine-backup's VSS snapshot (`ResticBackupArgsInput.useFsSnapshot`, `windowsRunsElevated`
+  # in `packages/daemon/src/machineBackups.ts`) needs the DAEMON process elevated, and the daemon on
+  # Windows is a child the Electron app itself spawns (`LocalDaemonSupervisor`) — so the whole app
+  # runs elevated, or none of it does. Confirmed live 2026-09-21: every one of ~2,253 "unreadable"
+  # files on a real machine backup (WindowsApps, Config.Msi, DumpStack.log, WER\ReportArchive) is a
+  # plain UAC access-denial, not a sharing violation — `icacls` itself was denied reading some of
+  # these ACLs unelevated, and `WER\ReportArchive`'s own ACL already grants
+  # `BUILTIN\Administrators:(F)`, which an unelevated admin-group token still can't use. Laurenz's
+  # explicit choice (over a scoped Scheduled-Task helper that would leave only the backup elevated):
+  # the whole app prompts UAC on every launch. One known consequence, not yet worked around: a
+  # `launchAtLogin` start (`electron/autostart.ts`, the plain `HKCU\...\Run` key) still fires the
+  # UAC consent prompt at every login rather than launching silently — Windows shows it automatically
+  # for a Run-key entry whose manifest requires elevation, it does not just fail.
+  requestedExecutionLevel: requireAdministrator
 
 nsis:
   # electron-builder's own NSIS default is "${productName} Setup ${version}.${ext}" — WITH spaces.
@@ -124,7 +138,12 @@ nsis:
   # electron-builder itself defaults away from that convention, so it needs an explicit override.
   artifactName: ${productName}-Setup-${version}.${ext}
   oneClick: false
-  perMachine: false
+  # Paired with `win.requestedExecutionLevel: requireAdministrator` above — a per-user install
+  # (`perMachine: false`, the prior setting) is what you use to AVOID needing admin at all, so
+  # pairing it with an always-elevated exe fights itself: the installer targets %LOCALAPPDATA% while
+  # the app it installs demands a UAC-elevated token to even launch. `true` installs to Program
+  # Files instead, which is also where the real machine's existing install already lives.
+  perMachine: true
   allowToChangeInstallationDirectory: true
   deleteAppDataOnUninstall: false
 

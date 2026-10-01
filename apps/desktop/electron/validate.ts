@@ -242,12 +242,14 @@ export function directFolderAddInput(value: unknown, name: string): DirectFolder
   const obj = record(value, name);
   const remoteSubpath =
     obj['remoteSubpath'] === undefined ? undefined : fsPath(obj['remoteSubpath'], `${name}.remoteSubpath`);
+  const mode = optVaultMode(obj['mode'], `${name}.mode`);
   const excludes = optStrArray(obj['excludes'], `${name}.excludes`);
   const enabled = optBool(obj['enabled'], `${name}.enabled`);
   return {
     targetId: id(obj['targetId'], `${name}.targetId`),
     localPath: fsPath(obj['localPath'], `${name}.localPath`),
     ...(remoteSubpath !== undefined ? { remoteSubpath } : {}),
+    ...(mode !== undefined ? { mode } : {}),
     ...(excludes !== undefined ? { excludes } : {}),
     ...(enabled !== undefined ? { enabled } : {}),
   };
@@ -259,10 +261,12 @@ export function directFolderPatch(value: unknown, name: string): DirectFolderPat
   const excludes = optStrArray(obj['excludes'], `${name}.excludes`);
   const remoteSubpath =
     obj['remoteSubpath'] === undefined ? undefined : fsPath(obj['remoteSubpath'], `${name}.remoteSubpath`);
+  const mode = optVaultMode(obj['mode'], `${name}.mode`);
   return {
     ...(enabled !== undefined ? { enabled } : {}),
     ...(excludes !== undefined ? { excludes } : {}),
     ...(remoteSubpath !== undefined ? { remoteSubpath } : {}),
+    ...(mode !== undefined ? { mode } : {}),
   };
 }
 

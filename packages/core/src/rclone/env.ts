@@ -126,6 +126,38 @@ export const WEBDAV_ENCODING =
   'Slash,LtGt,DoubleQuote,Colon,Question,Asterisk,Pipe,Hash,Percent,BackSlash,Del,Ctl,' +
   'LeftSpace,LeftTilde,RightSpace,RightPeriod,InvalidUtf8';
 
+/**
+ * Names the Scramble bridge cannot store at all, excluded from every Scramble-bound sync.
+ *
+ * {@link WEBDAV_ENCODING} handles the ASCII punctuation Scramble refuses. This is the OTHER class,
+ * which no rclone encoding token covers (verified against `rclone convmv --help`'s full mask list):
+ * any code point outside the Basic Multilingual Plane — emoji, mathematical alphanumerics, the
+ * things SoundCloud/YouTube titles are full of. The bridge accepts the upload and then cannot find
+ * the object under that name, so rclone reports `Failed to copy: object not found` and retries the
+ * same bytes three times per run, every run, forever. Measured live 2026-09-22: 181 MiB re-sent
+ * per attempt for two files, ~1.3 GB of the day's allowance burned in 2.5 h on uploads that could
+ * never land, plus a "sync job failed" notification each time.
+ *
+ * Why an exclude and not a rename: rclone's `--name-transform command=` (the only reversible
+ * transform that could touch ONLY these characters) execs one process per path segment — ~15k
+ * spawns per run of this library, every 15 min — and accepts a bare program path with no
+ * arguments (verified: `command=node script.mjs` never invoked the script). Renaming on disk would
+ * break every DJ-database link to the file and be propagated by the two-way NAS mirror. So these
+ * files stay off the Scramble file-sync copy only — they are still in the SFTP mirror (which stores
+ * such names fine) and in the restic restore points (content-addressed, names never reach WebDAV).
+ *
+ * Two patterns on purpose. rclone anchors a `{{regex}}` filter as `(^|/)(…)$`, i.e. a whole path
+ * segment, so the `.*` on both sides is what makes it "contains". The `/**` form is what turns it
+ * into a DIRECTORY rule as well — without it an astral-named folder is still created empty by
+ * backup mode's `--create-empty-src-dirs` and fails on the MKCOL instead. Both verified live with
+ * `--dump filters` and a local↔local sync: astral files and dirs skipped, `Café 写真 ：` (BMP)
+ * untouched.
+ */
+export const WEBDAV_UNSYNCABLE_NAME_EXCLUDES: readonly string[] = [
+  String.raw`{{.*[\x{10000}-\x{10FFFF}].*}}`,
+  String.raw`{{.*[\x{10000}-\x{10FFFF}].*}}/**`,
+];
+
 /** The base remote: the local `scramble-cli webdav` bridge. */
 export function webdavRemote(input: WebdavRemoteInput): RcloneRemoteDef {
   assertObscured(input.obscuredPass, 'webdav bridge password');

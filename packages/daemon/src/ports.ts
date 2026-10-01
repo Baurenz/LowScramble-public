@@ -95,6 +95,8 @@ export interface DaemonPorts {
   removeDirectFolder(targetId: string, pairId: string): Promise<void>;
   directSyncNow(targetId: string, pairId?: string): Promise<string[]>;
   directCancelSync(targetId: string, pairId?: string): Promise<string[]>;
+  /** Re-establish a two-way direct pair's bisync baseline. Mirrors `resync` for vault pairs. */
+  directResync(targetId: string, pairId: string): Promise<string>;
 
   // ── machine backups (restic restore points) ──────────────────────────────────
   /** Machines WITH their live status — the wire contract is `MachineBackupStatus[]`. */

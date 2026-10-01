@@ -748,6 +748,16 @@ export function classifyResticExit(input: {
    * live 2026-09-08 on a Linux machine, which was being told to "run elevated for a VSS snapshot".
    */
   os?: MachineOs;
+  /**
+   * Whether THIS run already took a VSS snapshot — i.e. it was already elevated.
+   *
+   * Without it, exit 3 tells an elevated run to "run elevated for a VSS snapshot", which is advice
+   * it has already taken and cannot take again. Observed live 2026-09-21 on Workstation: the first
+   * successful elevated run still ended with that line, so a snapshot that had just gone from 2,253
+   * unreadable files to 170 read as though elevation had never happened. What remains at that point
+   * is not lockable content at all — see {@link WINDOWS_PROFILE_UNREADABLE_PATHS}.
+   */
+  useFsSnapshot?: boolean;
 }): ResticExitVerdict {
   if (input.spawnFailed === true) {
     return { ok: false, incomplete: false, failure: 'spawn-failed', message: 'restic could not be started.' };
@@ -756,17 +766,22 @@ export function classifyResticExit(input: {
   switch (input.code) {
     case RESTIC_EXIT.ok:
       return { ok: true, incomplete: false, message: 'Restore point created.' };
-    case RESTIC_EXIT.sourceUnreadable:
+    case RESTIC_EXIT.sourceUnreadable: {
+      const onWindows = input.os === 'windows' || input.os === undefined;
       return {
         ok: true,
         incomplete: true,
-        message:
-          input.os === 'windows' || input.os === undefined
-            ? 'Restore point created, but some files could not be read — on Windows that means the ' +
-              'files the system holds open. Run elevated for a VSS snapshot to include them.'
-            : 'Restore point created, but some files could not be read — files the backup user has ' +
-              'no permission to open. Everything readable is in the restore point.',
+        message: !onWindows
+          ? 'Restore point created, but some files could not be read — files the backup user has ' +
+            'no permission to open. Everything readable is in the restore point.'
+          : input.useFsSnapshot === true
+            ? 'Restore point created. A few paths could not be read even with a VSS snapshot — ' +
+              'those are placeholders with no content behind them, not files being withheld. ' +
+              'Everything real on this machine is in the restore point.'
+            : 'Restore point created, but some files could not be read — on Windows that means the ' +
+              'files the system holds open. Run elevated for a VSS snapshot to include them.',
       };
+    }
     case RESTIC_EXIT.repoMissing:
       return {
         ok: false,
@@ -1113,6 +1128,8 @@ export class ResticRunner {
       const exited = classifyResticExit({
         code: outcome.code,
         os: options.args.os,
+        // So an already-elevated run is never told to "run elevated" — see the field's own doc.
+        ...(options.args.useFsSnapshot !== undefined ? { useFsSnapshot: options.args.useFsSnapshot } : {}),
         ...(exitMessage !== undefined ? { exitMessage } : {}),
         ...(outcome.spawnError !== undefined ? { spawnFailed: true } : {}),
       });

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Check, ChevronsUpDown, Cloud, HardDrive, Laptop, LayoutGrid, Network, Server, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
+import type { DaemonStatus } from '@lowscramble/ipc';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -10,13 +11,21 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Led } from '@/components/primitives/Led';
+import { Led, TONE_TEXT } from '@/components/primitives/Led';
 import { VersionTag } from '@/components/primitives/VersionTag';
 import { summariseDaemon } from '@/lib/daemonState';
+import { healthOf } from '@/screens/BackupsScreen';
+import { formatAbsolute, formatRelative } from '@/lib/format';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/utils';
-import { aggregate, useAppStore } from '@/store/useAppStore';
+import { aggregate, useAppStore, type Tone } from '@/store/useAppStore';
 import type { DeviceCandidate } from '../../../electron/bridge-api';
+
+/** What the switcher independently knows about ONE `role: 'daemon'` device's own daemon. */
+interface DeviceHealth {
+  status?: DaemonStatus;
+  loading: boolean;
+}
 
 /**
  * The rail's top block: which machine this window is driving, and a switcher to change it.
@@ -39,6 +48,12 @@ export function DeviceSwitcher(): React.JSX.Element {
   const [switching, setSwitching] = useState(false);
   /** The storage device currently being set up, if any — shows the inline binding form. */
   const [binding, setBinding] = useState<DeviceCandidate | undefined>();
+  /**
+   * Per-daemon health, keyed by device id — the same independent, disposable probe
+   * `OverviewScreen`/`BackupsScreen` run, just scoped to this dropdown so the badges are ready by
+   * the time a user actually looks at the list rather than only on the dedicated screens.
+   */
+  const [health, setHealth] = useState<Record<string, DeviceHealth>>({});
   const activeDevice = useAppStore((s) => s.activeDevice);
   const setActiveDevice = useAppStore((s) => s.setActiveDevice);
   const activeDeviceId = activeDevice?.id;
@@ -49,7 +64,41 @@ export function DeviceSwitcher(): React.JSX.Element {
   const activeHost = connection?.info.host;
 
   const refreshDevices = useCallback(() => {
-    void api.listDevices().then(setDevices);
+    void (async () => {
+      const found = await api.listDevices();
+      setDevices(found);
+
+      // Only `daemon`-role devices have a status of their own to probe — a `storage` device is
+      // reached THROUGH one of these, and `account` isn't a host at all (see DeviceRole).
+      const daemons = found.filter((d) => d.role === 'daemon');
+      setHealth((prev) => {
+        const next = { ...prev };
+        for (const d of daemons) {
+          const existing = prev[d.id]?.status;
+          next[d.id] = { loading: true, ...(existing !== undefined ? { status: existing } : {}) };
+        }
+        return next;
+      });
+      await Promise.all(
+        daemons.map(async (d) => {
+          // Same reachability gate as `OverviewScreen`/`BackupsScreen`: a peer with no saved
+          // token can't be probed silently, so leave it unresolved rather than guessing offline.
+          if (!d.isThisDevice && !d.hasToken) {
+            setHealth((prev) => ({ ...prev, [d.id]: { loading: false } }));
+            return;
+          }
+          const res = await api.fetchDeviceStatus(
+            d.kind === 'local'
+              ? { mode: 'local' }
+              : { mode: 'tailscale', ...(d.host !== undefined ? { host: d.host } : {}), ...(d.port !== undefined ? { port: d.port } : {}) },
+          );
+          setHealth((prev) => ({
+            ...prev,
+            [d.id]: { loading: false, ...(res.ok && res.data !== undefined ? { status: res.data } : {}) },
+          }));
+        }),
+      );
+    })();
   }, []);
 
   useEffect(() => {
@@ -254,6 +303,7 @@ export function DeviceSwitcher(): React.JSX.Element {
               device={d}
               devices={devices}
               active={isActive(d)}
+              health={health[d.id]}
               onPick={() => void switchTo(d)}
               disabled={switching}
             />
@@ -307,22 +357,47 @@ function DeviceRow({
   device,
   devices,
   active,
+  health,
   onPick,
   disabled,
 }: {
   device: DeviceCandidate;
   devices: DeviceCandidate[];
   active: boolean;
+  /** Only meaningful for `role: 'daemon'` — a storage/account row never has one of its own. */
+  health: DeviceHealth | undefined;
   onPick: () => void;
   disabled: boolean;
 }): React.JSX.Element {
   const storage = device.role === 'storage';
   const account = device.role === 'account';
+  const daemon = device.role === 'daemon';
   const Icon = account ? Cloud : storage ? HardDrive : device.kind === 'local' ? Laptop : Server;
   // Every device is now selectable. A storage device with no host yet opens its setup form rather
   // than connecting — "not configured" is a step, not a dead end, which is the whole point of
   // listing devices rather than daemons.
   const needsSetup = storage && device.via === undefined;
+
+  // Only a `daemon` device has a status of its own to read — a storage device's "health" would
+  // really be its host's, which is already its own row right here, and an account isn't a host at
+  // all. Showing a badge that quietly means something different per row would be worse than none.
+  // Mirrors `OverviewScreen`'s `DeviceCard`: loading is its own tone, a failed/unreachable probe
+  // reads `offline` rather than asking `summariseDaemon` to explain a status it never got.
+  const loadingHealth = health === undefined || health.loading;
+  const daemonSummary =
+    daemon && !loadingHealth && health?.status !== undefined
+      ? summariseDaemon(
+          { state: 'connected', info: { mode: device.kind, hasToken: true, keychainAvailable: true } },
+          health.status,
+          aggregate(health.status, {}),
+        )
+      : undefined;
+  const daemonTone: Tone | undefined = !daemon
+    ? undefined
+    : loadingHealth
+      ? 'sync'
+      : (daemonSummary?.tone ?? 'offline');
+  const restore = daemon && health?.status !== undefined ? worstMachineHealth(health.status) : undefined;
 
   return (
     <DropdownMenuItem
@@ -336,7 +411,16 @@ function DeviceRow({
       <Icon className="text-ink-3 size-3.5 shrink-0" aria-hidden="true" />
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="text-ink flex items-center gap-1.5 truncate text-xs font-medium">
-          {device.hostname}
+          {daemonTone !== undefined ? (
+            <Led
+              tone={daemonTone}
+              pulse={loadingHealth || (daemonSummary?.busy ?? false)}
+              size={6}
+              label={`${device.hostname} — ${daemonSummary?.label ?? (loadingHealth ? 'Checking…' : 'Unreachable')}`}
+              className="shrink-0"
+            />
+          ) : null}
+          <span className="truncate">{device.hostname}</span>
           {device.isThisDevice ? <span className="text-ink-3 font-normal">· this device</span> : null}
         </span>
         <span className={cn('truncate text-2xs', needsSetup ? 'text-ink-3' : 'text-ink-2')}>
@@ -352,10 +436,39 @@ function DeviceRow({
                   ? `${device.host} · token saved`
                   : `${device.host} · needs a token`}
         </span>
+        {restore !== undefined ? (
+          <span className={cn('truncate text-2xs', TONE_TEXT[restore.tone])} title={restore.title}>
+            {restore.label}
+          </span>
+        ) : null}
       </span>
       {active ? <Check className="text-signal size-3.5 shrink-0" aria-hidden="true" /> : null}
     </DropdownMenuItem>
   );
+}
+
+/**
+ * One line about this daemon's machine backup(s) — the worst of them, since a device switcher row
+ * has room for exactly one verdict. Mirrors `healthOf`'s own ordering (nothing-restorable outranks
+ * everything) rather than inventing a second opinion about the same data.
+ */
+function worstMachineHealth(status: DaemonStatus): { tone: Tone; label: string; title: string } | undefined {
+  const machines = status.machineBackups;
+  if (machines === undefined || machines.length === 0) return undefined;
+  const RANK: Record<Tone, number> = { error: 0, warn: 1, offline: 2, sync: 2, ok: 3 };
+  const now = Date.now();
+  let worst: { tone: Tone; at: string | undefined } | undefined;
+  for (const machine of machines) {
+    const h = healthOf(machine, now);
+    const at = machine.latestRestorePoint?.at ?? machine.firstSnapshotAt;
+    if (worst === undefined || RANK[h.tone] < RANK[worst.tone]) worst = { tone: h.tone, at };
+  }
+  if (worst === undefined) return undefined;
+  return {
+    tone: worst.tone,
+    label: worst.at !== undefined ? `Restore point ${formatRelative(worst.at)}` : 'No restore point yet',
+    title: worst.at !== undefined ? formatAbsolute(worst.at) : 'This machine has never completed a backup.',
+  };
 }
 
 /**

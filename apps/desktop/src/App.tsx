@@ -98,7 +98,15 @@ export default function App(): React.JSX.Element {
   }
 
   const connected = connection?.state === 'connected';
-  const loggedIn = status?.loggedIn === true;
+  // Deliberately NOT `status?.loggedIn` — that field is `scramble-cli status`'s own answer, which
+  // only checks whether a session FILE exists locally, not whether it still works. A session the
+  // server has invalidated (`SessionKeyNotValid`, observed live 2026-09-25) leaves that file in
+  // place, so `loggedIn` stays `true` while every real call fails — the daemon's own `#health()`
+  // already folds in the bridge's verified `logged-out` condition on top of it, so `health` is the
+  // one field that is actually wrong the moment a login stops working, not just when it never
+  // existed. Using the raw flag here left the login screen unreachable: the gate below never
+  // tripped, so the user saw every screen quietly failing instead of the one screen that fixes it.
+  const loggedIn = status !== undefined && status.health !== 'logged-out';
 
   // ── 1 · a switch (or reconnect) is in flight ──────────────────────────────
   // Both halves of this are TRANSIENTS, and both used to fall through to `ConnectScreen` below —

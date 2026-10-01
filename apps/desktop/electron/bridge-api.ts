@@ -96,6 +96,7 @@ export const CHANNELS = {
   directFolderRemove: 'lowscramble:direct.folder.remove',
   directSyncNow: 'lowscramble:direct.sync.now',
   directSyncCancel: 'lowscramble:direct.sync.cancel',
+  directSyncResync: 'lowscramble:direct.sync.resync',
 
   backupList: 'lowscramble:backup.list',
   backupCreate: 'lowscramble:backup.create',
@@ -469,6 +470,8 @@ export interface LowScrambleBridge {
   directFolderRemove(targetId: string, pairId: string): R<{ ok: true }>;
   directSyncNow(targetId: string, pairId?: string): R<{ jobIds: string[] }>;
   directSyncCancel(targetId: string, pairId?: string): R<{ cancelled: string[] }>;
+  /** Re-establish a two-way direct pair's bisync baseline. Mirrors `resync` for vault pairs. */
+  directSyncResync(targetId: string, pairId: string): R<{ jobId: string }>;
 
   /**
    * Machine backups — a whole machine captured into a restic repository, with dated restore points.

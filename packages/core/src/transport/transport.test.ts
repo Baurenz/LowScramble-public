@@ -32,6 +32,7 @@ import {
   vaultCryptRemoteEnv,
   vaultFsSpec,
 } from './RcloneRemotes.js';
+import { WEBDAV_UNSYNCABLE_NAME_EXCLUDES } from '../rclone/env.js';
 import { REDACTED, redactToString } from '../rclone/redact.js';
 import { reveal } from '../rclone/obscure.js';
 import type { CryptOptions } from '../vaults/types.js';
@@ -101,6 +102,23 @@ async function waitFor(predicate: () => boolean, what: string, timeoutMs = 20_00
 }
 
 // ── RcloneRemotes: env-map construction ──────────────────────────────────────
+
+test('the Scramble-unsyncable name excludes are exactly the two live-verified patterns', () => {
+  // Pinned byte-for-byte on purpose. rclone anchors a `{{regex}}` filter as `(^|/)(…)$` — a whole
+  // path segment — so dropping either `.*` silently turns "contains an astral char" into "IS one
+  // astral char" and matches nothing (that is how the first draft failed live). The `/**` twin is
+  // what makes it a DIRECTORY rule too; without it backup mode's `--create-empty-src-dirs` still
+  // creates the astral-named folder and fails on the MKCOL instead. Verified 2026-09-22 with
+  // `rclone --dump filters` and a local↔local sync.
+  assert.deepEqual([...WEBDAV_UNSYNCABLE_NAME_EXCLUDES], [
+    String.raw`{{.*[\x{10000}-\x{10FFFF}].*}}`,
+    String.raw`{{.*[\x{10000}-\x{10FFFF}].*}}/**`,
+  ]);
+  // The range is the astral planes and nothing below them: a BMP name (`Café 写真 ：`) must not
+  // match, or the exclude would start dropping ordinary non-Latin filenames from the cloud copy.
+  const range = /\[\\x\{10000\}-\\x\{10FFFF\}\]/;
+  for (const pattern of WEBDAV_UNSYNCABLE_NAME_EXCLUDES) assert.match(pattern, range);
+});
 
 test('baseRemoteEnv produces exactly the webdav keys rclone expects', () => {
   const pass = obscure('bridge-pw');

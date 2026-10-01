@@ -49,10 +49,26 @@ export function Chip({
  * Two-way is the default the user chose, so it is not styled as a warning — but its title always
  * spells out the consequence, because a destructive default has to stay legible.
  */
-export function ModeChip({ mode, className }: { mode: VaultMode; className?: string }): React.JSX.Element {
+export function ModeChip({
+  mode,
+  className,
+  destination = 'Scramble Cloud',
+  trash = "the vault's trash in the cloud",
+}: {
+  mode: VaultMode;
+  className?: string;
+  /** Where this destination sends to, for the tooltip — e.g. "Scramble Cloud" or a direct target's name. */
+  destination?: string;
+  /** Where a deletion lands, for the tooltip — e.g. "the vault's trash in the cloud" or a direct target's own trash folder. */
+  trash?: string;
+}): React.JSX.Element {
   if (mode === 'backup') {
     return (
-      <Chip tone="neutral" className={className} title="One way, this device → Scramble Cloud. Files deleted here are moved to the vault's trash in the cloud, never hard-deleted.">
+      <Chip
+        tone="neutral"
+        className={className}
+        title={`One way, this device → ${destination}. Files deleted here are moved to ${trash}, never hard-deleted.`}
+      >
         <ArrowUp className="size-3" aria-hidden="true" />
         Backup
       </Chip>

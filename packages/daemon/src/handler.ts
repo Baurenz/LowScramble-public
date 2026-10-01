@@ -81,6 +81,7 @@ export const CONTROL_OPS = [
   'direct.folder.remove',
   'direct.sync.now',
   'direct.sync.cancel',
+  'direct.sync.resync',
   'backup.list',
   'backup.create',
   'backup.update',
@@ -136,6 +137,8 @@ const MUTATING_OPS = new Set<ControlOp>([
   'direct.folder.add',
   'direct.folder.update',
   'direct.folder.remove',
+  // Writes a fresh bisync baseline for a two-way direct pair — same reason `sync.resync` is here.
+  'direct.sync.resync',
   'backup.create',
   'backup.update',
   'backup.remove',
@@ -442,6 +445,14 @@ async function dispatch(ports: DaemonPorts, request: ControlRequest): Promise<un
         cancelled: await ports.directCancelSync(
           str(request.targetId, 'targetId', MAX_ID_CHARS),
           optStr(request.pairId, 'pairId', MAX_ID_CHARS),
+        ),
+      };
+
+    case 'direct.sync.resync':
+      return {
+        jobId: await ports.directResync(
+          str(request.targetId, 'targetId', MAX_ID_CHARS),
+          str(request.pairId, 'pairId', MAX_ID_CHARS),
         ),
       };
 
@@ -872,12 +883,14 @@ function directTargetPatch(value: unknown): DirectTargetPatch {
 function directFolderAddInput(value: unknown): DirectFolderAddInput {
   const raw = obj(value, 'input');
   const remoteSubpath = optStr(raw['remoteSubpath'], 'input.remoteSubpath', MAX_PATH_CHARS);
+  const folderMode = optMode(raw['mode'], 'input.mode');
   const excludes = optExcludes(raw['excludes'], 'input.excludes');
   const enabled = optBool(raw['enabled'], 'input.enabled');
   return {
     targetId: str(raw['targetId'], 'input.targetId', MAX_ID_CHARS),
     localPath: str(raw['localPath'], 'input.localPath', MAX_PATH_CHARS),
     ...(remoteSubpath !== undefined ? { remoteSubpath } : {}),
+    ...(folderMode !== undefined ? { mode: folderMode } : {}),
     ...(excludes !== undefined ? { excludes } : {}),
     ...(enabled !== undefined ? { enabled } : {}),
   };
@@ -888,10 +901,12 @@ function directFolderPatch(value: unknown): DirectFolderPatch {
   const enabled = optBool(raw['enabled'], 'patch.enabled');
   const excludes = optExcludes(raw['excludes'], 'patch.excludes');
   const remoteSubpath = optStr(raw['remoteSubpath'], 'patch.remoteSubpath', MAX_PATH_CHARS);
+  const folderMode = optMode(raw['mode'], 'patch.mode');
   return {
     ...(enabled !== undefined ? { enabled } : {}),
     ...(excludes !== undefined ? { excludes } : {}),
     ...(remoteSubpath !== undefined ? { remoteSubpath } : {}),
+    ...(folderMode !== undefined ? { mode: folderMode } : {}),
   };
 }
 

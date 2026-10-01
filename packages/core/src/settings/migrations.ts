@@ -852,6 +852,9 @@ function migrateDirectFolderPair(
     targetId,
     localPath,
     remoteSubpath,
+    // A legacy (pre-schema-5) record predates the `mode` field entirely — it was one-way by
+    // construction, so 'backup' is not a guess, it is the only mode that record could ever have had.
+    mode: 'backup',
     enabled: typeof entry['enabled'] === 'boolean' ? entry['enabled'] : true,
     excludes,
     ...(lastSyncedAt !== undefined ? { lastSyncedAt } : {}),

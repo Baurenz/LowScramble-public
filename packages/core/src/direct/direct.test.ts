@@ -205,6 +205,76 @@ void test('two pairs on one target may not overlap remotely', async () => {
   );
 });
 
+void test('addFolder defaults to backup mode, and honours an explicit two-way request', async () => {
+  const { manager, data } = await openManager();
+  const target = await manager.createTarget({
+    displayName: 'homeserver',
+    host: 'h',
+    sshUser: 'u',
+    sshKeyPath: '/k',
+  });
+  const a = join(data, 'a');
+  const b = join(data, 'b');
+  await mkdir(a, { recursive: true });
+  await mkdir(b, { recursive: true });
+
+  const defaulted = await manager.addFolder({ targetId: target.id, localPath: a });
+  assert.equal(defaulted.mode, 'backup');
+
+  const twoWay = await manager.addFolder({ targetId: target.id, localPath: b, mode: 'sync' });
+  assert.equal(twoWay.mode, 'sync');
+});
+
+void test('updateFolder can promote a pair to two-way and back', async () => {
+  const { manager, data } = await openManager();
+  const target = await manager.createTarget({
+    displayName: 'homeserver',
+    host: 'h',
+    sshUser: 'u',
+    sshKeyPath: '/k',
+  });
+  const local = join(data, 'music');
+  await mkdir(local, { recursive: true });
+  const pair = await manager.addFolder({ targetId: target.id, localPath: local });
+  assert.equal(pair.mode, 'backup');
+
+  const promoted = await manager.updateFolder(target.id, pair.id, { mode: 'sync' });
+  assert.equal(promoted.mode, 'sync');
+
+  const demoted = await manager.updateFolder(target.id, pair.id, { mode: 'backup' });
+  assert.equal(demoted.mode, 'backup');
+});
+
+void test('a folder may not gain a second two-way destination (ADR-0005)', async () => {
+  // Two different targets, same local folder: legal to have both as destinations of one folder
+  // (`assertFoldersDoNotNest` groups by local path, not by target), but at most one may be two-way —
+  // two-way means "either side may be newer", and bisync resolves that against exactly one peer.
+  const { manager, data } = await openManager();
+  const home = await manager.createTarget({
+    displayName: 'homeserver',
+    host: 'h1',
+    sshUser: 'u',
+    sshKeyPath: '/k',
+  });
+  const nas = await manager.createTarget({
+    displayName: 'nas',
+    host: 'h2',
+    sshUser: 'u',
+    sshKeyPath: '/k',
+  });
+  const local = join(data, 'music');
+  await mkdir(local, { recursive: true });
+
+  await manager.addFolder({ targetId: home.id, localPath: local, remoteSubpath: 'a', mode: 'sync' });
+  await assert.rejects(
+    () => manager.addFolder({ targetId: nas.id, localPath: local, remoteSubpath: 'b', mode: 'sync' }),
+    VaultValidationError,
+  );
+  // A one-way second destination on the same folder is exactly the supported shape — must still work.
+  const backup = await manager.addFolder({ targetId: nas.id, localPath: local, remoteSubpath: 'b' });
+  assert.equal(backup.mode, 'backup');
+});
+
 void test('recordSyncResult advances lastSyncedAt only on success', async () => {
   const { manager, data } = await openManager();
   const target = await manager.createTarget({

@@ -89,7 +89,43 @@ void test('a Windows root source always gets the mandatory excludes, even with n
     'C:/Users/*/SendTo',
     'C:/Users/*/Start Menu',
     'C:/Users/*/Templates',
+    'C:/Users/*/AppData/Local/Microsoft/WindowsApps',
+    'C:/Windows/System32/config/systemprofile/AppData/Local/Microsoft/WindowsApps',
   ]);
+});
+
+void test('the SYSTEM profile\'s WindowsApps stubs are excluded too — they sit outside Users\\', () => {
+  // Verified live 2026-10-01 on Workstation: with the per-user exclude in place and the run elevated, 6
+  // paths were still unreadable, all 0-byte `Archive, ReparsePoint` .exe stubs under
+  // `C:\Windows\System32\config\systemprofile\AppData\Local\Microsoft\WindowsApps`. That profile
+  // is not under `Users\`, so `Users/*/…` never matched it.
+  const excludes = mergeMachineExcludes({ sourcePaths: ['C:/'], os: 'windows', systemDrive: 'C:' });
+  assert.ok(
+    excludes.includes('C:/Windows/System32/config/systemprofile/AppData/Local/Microsoft/WindowsApps'),
+    excludes.join(', '),
+  );
+  // Like the junction names, it is only the SYSTEM profile on the system drive.
+  const data = mergeMachineExcludes({ sourcePaths: ['C:/', 'D:/'], os: 'windows', systemDrive: 'C:' });
+  assert.ok(!data.some((p) => p.startsWith('D:/Windows/')), data.join(', '));
+  // Nothing wider than the one directory: the rest of `systemprofile` holds real data (certs, DPAPI).
+  assert.ok(!excludes.includes('C:/Windows/System32/config/systemprofile'), excludes.join(', '));
+});
+
+void test('the per-profile WindowsApps alias dir is excluded — 0-byte stubs nobody can ever read', () => {
+  // Verified live 2026-09-21 on Workstation: an ELEVATED, VSS-enabled run still reported 170 unreadable
+  // paths, every one of them under `AppData\Local\Microsoft\WindowsApps` — app-execution aliases,
+  // which are 0-byte `IO_REPARSE_TAG_APPEXECLINK` reparse points ("The file cannot be accessed by
+  // the system" for every caller at every privilege level). Nothing is traded away by skipping
+  // them; leaving them in made a complete snapshot keep announcing that files were missing.
+  const excludes = mergeMachineExcludes({ sourcePaths: ['C:/'], os: 'windows', systemDrive: 'C:' });
+  assert.ok(excludes.includes('C:/Users/*/AppData/Local/Microsoft/WindowsApps'), excludes.join(', '));
+
+  // The Store payloads under `C:\Program Files\WindowsApps` are a DIFFERENT path with real content,
+  // readable once elevated — excluding those would drop genuine data.
+  assert.ok(
+    !excludes.some((pattern) => /Program Files\/WindowsApps/i.test(pattern)),
+    excludes.join(', '),
+  );
 });
 
 void test('profile-junction excludes are NEVER applied to a non-system drive — they are real folders there', () => {
@@ -258,6 +294,10 @@ void test('a non-elevated Windows whole-partition run produces exactly this argv
       'C:/Users/*/Start Menu',
       '--exclude',
       'C:/Users/*/Templates',
+      '--exclude',
+      'C:/Users/*/AppData/Local/Microsoft/WindowsApps',
+      '--exclude',
+      'C:/Windows/System32/config/systemprofile/AppData/Local/Microsoft/WindowsApps',
       '--exclude',
       'C:/Users/sam/AppData/Local/restic',
     ],
@@ -609,6 +649,14 @@ void test('exit 3 explains itself in the terms of the platform that produced it'
 
   const windows = classifyResticExit({ code: 3, os: 'windows' });
   assert.match(windows.message, /VSS/);
+
+  // An ALREADY-elevated run must not be told to elevate. Seen live 2026-09-21: the first successful
+  // VSS run on Workstation (2,253 unreadable files down to 170) still ended with "Run elevated for a VSS
+  // snapshot", i.e. advice it had already taken — which reads as though elevation had done nothing.
+  const elevated = classifyResticExit({ code: 3, os: 'windows', useFsSnapshot: true });
+  assert.ok(!/Run elevated/i.test(elevated.message), elevated.message);
+  assert.equal(elevated.ok, true);
+  assert.equal(elevated.incomplete, true);
 
   // Both are still the same verdict: the snapshot exists.
   for (const verdict of [linux, windows]) {

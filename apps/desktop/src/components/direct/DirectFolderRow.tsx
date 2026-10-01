@@ -1,7 +1,25 @@
 import { useState } from 'react';
 import type { DirectFolderPairStatus, DirectTargetStatus, SyncProgress } from '@lowscramble/ipc';
-import { Ban, MoreHorizontal, Play, Square, Trash2 } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  Ban,
+  Loader2,
+  MoreHorizontal,
+  Play,
+  RotateCcw,
+  Square,
+  Trash2,
+} from 'lucide-react';
 import { toast } from 'sonner';
+import {
+  AlertDialog,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -10,7 +28,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Chip } from '@/components/primitives/Chip';
+import { Chip, ModeChip } from '@/components/primitives/Chip';
 import { Lane, ProgressHairline, type LaneState } from '@/components/primitives/Lane';
 import { OverallBar } from '@/components/primitives/OverallBar';
 import { Led } from '@/components/primitives/Led';
@@ -34,14 +52,14 @@ import { directPairTone, isActivePhase, useAppStore } from '@/store/useAppStore'
  * One folder synced straight to the user's own machine over SSH.
  *
  * A deliberately simpler sibling of `vaults/FolderRow.tsx` rather than a shared component with
- * branches: that row carries quota holds, staged arrangements, conflict counts, a bisync baseline
- * and a lock state, and **none of those exist here** — a direct pair is a stateless one-way
- * `rclone sync` to hardware the user already owns. Reusing it would mean rendering five states that
- * can never occur, each of which would then need a "not for direct pairs" caveat.
+ * branches: that row carries quota holds, staged arrangements and conflict counts, and **none of
+ * those exist here** — a direct pair never spends the Scramble allowance and never stages. It may,
+ * like a vault pair, be one-way (`'backup'`, the default) or two-way (`'sync'`, bisync) — so the
+ * mode chip, the resync action and the baseline warning below all mirror `FolderRow.tsx`'s.
  *
- * The one line of extra information this row *does* carry is `localLastModified` — "changed 3 h
- * ago, synced 5 min ago" is the question a DJ library actually raises, and it is answerable here
- * because there is no conflict story to tell instead.
+ * The one line of extra information this row carries that `FolderRow` does not is
+ * `localLastModified` — "changed 3 h ago, synced 5 min ago" is the question a DJ library actually
+ * raises, and it stays useful regardless of mode.
  */
 
 const PHASE_LABEL: Record<SyncProgress['phase'], string> = {
@@ -124,6 +142,8 @@ export function DirectFolderRow({
   const markEnabled = useAppStore((s) => s.markEnabled);
   const refresh = useAppStore((s) => s.refresh);
   const [pending, setPending] = useState(false);
+  const [confirmModeChange, setConfirmModeChange] = useState(false);
+  const [confirmResync, setConfirmResync] = useState(false);
 
   const running = queued || isActivePhase(live?.phase);
   const tone = directPairTone(pair, live, queued);
@@ -156,6 +176,21 @@ export function DirectFolderRow({
       api.directFolderUpdate(target.id, pair.pairId, { enabled }),
     );
     await refresh();
+  };
+
+  // Switching either direction invalidates the bisync baseline (`baselineInvalidatedBy` on the
+  // daemon) — going two-way needs an explicit resync before anything can send, and coming back to
+  // one-way leaves a stale baseline nothing would ever read again. Confirmed either way, not just
+  // going two-way, so the user always sees why the next run behaves differently.
+  const setMode = async (mode: 'backup' | 'sync'): Promise<void> => {
+    await act(mode === 'sync' ? 'Folder set to two-way.' : 'Folder set to one-way.', () =>
+      api.directFolderUpdate(target.id, pair.pairId, { mode }),
+    );
+    await refresh();
+  };
+
+  const resync = async (): Promise<void> => {
+    await act('Baseline run started.', () => api.directSyncResync(target.id, pair.pairId));
   };
 
   const statusLine = ((): React.ReactNode => {
@@ -224,8 +259,7 @@ export function DirectFolderRow({
 
         <PathText path={pair.localPath} max={40} className="text-ink min-w-0 flex-1 text-xs" />
 
-        {/* Always one-way: a direct pair has no two-way variant to distinguish. */}
-        <Lane mode="backup" state={laneState(pair, live, queued)} className="max-w-[120px]" />
+        <Lane mode={pair.mode} state={laneState(pair, live, queued)} className="max-w-[120px]" />
 
         <PathText
           path={pair.remoteSubpath === '' ? '/' : pair.remoteSubpath}
@@ -240,6 +274,7 @@ export function DirectFolderRow({
         />
 
         <div className="flex shrink-0 items-center gap-1.5">
+          <ModeChip mode={pair.mode} destination={target.displayName} trash={`${target.displayName}'s own trash folder`} />
           {hasUnsyncedChanges(pair) ? (
             <Chip tone="neutral" title="This folder changed after its last successful send.">
               Changed
@@ -287,6 +322,16 @@ export function DirectFolderRow({
                 {pair.enabled ? 'Pause this folder' : 'Resume this folder'}
               </DropdownMenuItem>
               <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => setConfirmModeChange(true)}>
+                <ArrowLeftRight className="size-3" />
+                {pair.mode === 'sync' ? 'Make one-way' : 'Make two-way…'}
+              </DropdownMenuItem>
+              {pair.mode === 'sync' ? (
+                <DropdownMenuItem onSelect={() => setConfirmResync(true)}>
+                  <RotateCcw className="size-3" /> Resync…
+                </DropdownMenuItem>
+              ) : null}
+              <DropdownMenuSeparator />
               <DropdownMenuItem variant="destructive" onSelect={() => onRemove(pair)}>
                 <Trash2 className="size-3" /> Stop syncing this folder
               </DropdownMenuItem>
@@ -321,6 +366,78 @@ export function DirectFolderRow({
       {running ? (
         <ProgressHairline percent={percent} tone={live?.phase === 'error' ? 'error' : 'signal'} />
       ) : null}
+
+      <AlertDialog open={confirmModeChange} onOpenChange={setConfirmModeChange}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-md">
+              {pair.mode === 'sync'
+                ? `Make this folder one-way to ${target.displayName}?`
+                : `Make this folder two-way with ${target.displayName}?`}
+            </AlertDialogTitle>
+            <AlertDialogDescription className="text-2xs leading-relaxed">
+              {pair.mode === 'sync'
+                ? "Changes will only ever be sent from this device — a file changed or deleted on the far end will no longer come back here. This device's existing baseline is discarded."
+                : `A file added, changed or deleted on either side will be reflected on the other — a change made on ${target.displayName} (by anything writing there) flows back to this device, not just the other way. This needs a fresh baseline before it can run, so the next attempt starts with an explicit resync.`}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+
+          <div className="border-line bg-surface-2/50 space-y-1.5 rounded-md border p-2.5">
+            <p className="numeric selectable text-ink-2 text-2xs break-all">{pair.localPath}</p>
+          </div>
+
+          <AlertDialogFooter>
+            <AlertDialogCancel className="h-8 text-xs">Cancel</AlertDialogCancel>
+            <Button
+              size="sm"
+              disabled={pending}
+              onClick={() => {
+                setConfirmModeChange(false);
+                void setMode(pair.mode === 'sync' ? 'backup' : 'sync');
+              }}
+            >
+              {pending ? <Loader2 className="size-3 animate-spin" /> : null}
+              {pair.mode === 'sync' ? 'Make one-way' : 'Make two-way'}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={confirmResync} onOpenChange={setConfirmResync}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-md">Rebuild the baseline for this folder?</AlertDialogTitle>
+            <AlertDialogDescription className="text-2xs leading-relaxed">
+              LowScramble compares both sides against a stored baseline to tell an edit from a deletion.
+              Rebuilding it throws that history away and treats what is on both sides right now as the
+              new starting point.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+
+          <div className="border-line bg-surface-2/50 space-y-1.5 rounded-md border p-2.5">
+            <p className="numeric selectable text-ink-2 text-2xs break-all">{pair.localPath}</p>
+            <p className="text-ink-3 text-2xs leading-relaxed">
+              A deletion made on either side since the last successful run will not be recognised as a
+              deletion — the file comes back from the other side instead of being removed.
+            </p>
+          </div>
+
+          <AlertDialogFooter>
+            <AlertDialogCancel className="h-8 text-xs">Cancel</AlertDialogCancel>
+            <Button
+              size="sm"
+              disabled={pending}
+              onClick={() => {
+                setConfirmResync(false);
+                void resync();
+              }}
+            >
+              {pending ? <Loader2 className="size-3 animate-spin" /> : null}
+              Rebuild the baseline
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

@@ -116,6 +116,11 @@ export class LocalDaemonSupervisor {
         ELECTRON_RUN_AS_NODE: '1',
         // Isolate this daemon's Scramble bridge from any manual mount bridge on the machine (ADR-0011).
         SCRAMBLESYNC_SCRAMBLE_HOME: scrambleHomeDir(),
+        // `defaultBackend()` treats Linux as headless (`encrypted-file`, passphrase via systemd
+        // credential) — right for the `scramblesync` unit, wrong for a daemon a desktop session
+        // owns: it died at start with "No keystore passphrase available". A GUI-owned daemon uses
+        // the OS keychain on Linux exactly as it does on Windows/macOS; an explicit override wins.
+        SCRAMBLESYNC_SECRET_BACKEND: process.env['SCRAMBLESYNC_SECRET_BACKEND'] ?? 'os-keychain',
       },
       healthCheck: () => probeLocal(5_000),
     });

@@ -570,6 +570,17 @@ export function registerIpcHandlers(ctx: HandlerContext): void {
     }),
   );
 
+  ipcMain.handle(
+    CHANNELS.directSyncResync,
+    guarded(async (targetId, pairId) =>
+      send({
+        op: 'direct.sync.resync',
+        targetId: v.id(targetId, 'targetId'),
+        pairId: v.id(pairId, 'pairId'),
+      }),
+    ),
+  );
+
   // ── machine backups (restic restore points for a whole machine) ────────────
   ipcMain.handle(CHANNELS.backupList, guarded(async () => send({ op: 'backup.list' })));
 

@@ -21,6 +21,14 @@ Documentation=https://github.com/Baurenz/LowScramble-public
 # Deliberately NO After=network-online.target: that is a *system* target and a user manager cannot
 # order against it. The daemon is built to start without a network — the bridge supervisor and the
 # scheduler both retry — so ordering here would buy nothing.
+#
+# Five failures inside a minute means the problem is not transient (missing keystore passphrase, a
+# socket that cannot be bound); stop hammering and leave the unit failed where the operator sees it.
+# These two keys belong HERE, in [Unit] — placed under [Service] (where they sat until 2026-09-13)
+# systemd logs "Unknown key 'StartLimitIntervalSec' in section [Service], ignoring" on every reload
+# and the rate limit is simply not in effect. Verified in the reference install's journal.
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -53,10 +61,6 @@ LoadCredentialEncrypted=keystore-pass:%h/.config/scramblesync/keystore.cred
 
 Restart=on-failure
 RestartSec=5
-# Five failures inside a minute means the problem is not transient (missing keystore passphrase, a
-# socket that cannot be bound); stop hammering and leave the unit failed where the operator sees it.
-StartLimitIntervalSec=60
-StartLimitBurst=5
 
 # SIGTERM triggers the ordered shutdown in index.ts (scheduler → control server → in-flight jobs →
 # rclone → bridge → flush). That path allows itself 20 s, so systemd must allow more — otherwise a
@@ -72,20 +76,23 @@ SyslogIdentifier=scramblesync
 # ── hardening (only what actually applies to a user unit) ────────────────────────────────────
 # Everything the daemon writes is already 0600/0700; this makes anything a *child* writes match.
 UMask=0077
-NoNewPrivileges=true
-# Seccomp — verified effective in a user unit on this host.
-SystemCallArchitectures=native
-SystemCallFilter=@system-service
-SystemCallErrorNumber=EPERM
-LockPersonality=true
-RestrictRealtime=true
-RestrictSUIDSGID=true
-RestrictNamespaces=true
-# AF_NETLINK is NOT optional: Go's resolver (rclone) and glibc's getifaddrs() enumerate interfaces
-# over netlink, so dropping it breaks name resolution in a way that looks like a network outage.
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 # ── deliberately NOT set, with reasons ───────────────────────────────────────────────────────
+# NoNewPrivileges / SystemCallFilter / LockPersonality / RestrictRealtime / RestrictSUIDSGID /
+# RestrictNamespaces / RestrictAddressFamilies — REMOVED 2026-09-13, and they must stay out:
+#   A machine backup needs to read root-owned files (/etc/shadow, /etc/ssh, ...) and capture the
+#   disk layout (sfdisk, blkid, lvm, efibootmgr) — the facts a bare-metal rebuild cannot do without.
+#   Both are delivered without running the daemon as root: `setcap cap_dac_read_search=ep` on the
+#   restic binary, and `sudo -n` for the layout commands. NoNewPrivileges makes the kernel ignore
+#   BOTH file capabilities and setuid on every execve, so under it setcap is a silent no-op and sudo
+#   answers "no new privileges flag is set". Verified live on a reference Linux install (2026-09-11): 330 files
+#   unreadable and 7 of 11 layout facts MISSING, for two days, with setcap correctly in place.
+#   And it is not one line: for a USER unit every seccomp-family option above implies
+#   NoNewPrivileges=yes on its own (measured 2026-09-13 with systemd-run -p ...=yes, each one
+#   alone re-denied the read), so the whole block goes or none of it does.
+#   What is given up is modest: the daemon runs as a user with passwordless sudo, so a compromised
+#   daemon reaching root was never blocked by this layer — only made to take one more step.
+# ProtectHome=read-only   — flatly wrong here: the whole job is reading AND WRITING the user's
 # ProtectHome=read-only   — flatly wrong here: the whole job is reading AND WRITING the user's
 #                           synced folders. `read-only` would make every sync fail on write.
 # ProtectSystem=strict    — would make the config root read-only too, and it is a no-op in this

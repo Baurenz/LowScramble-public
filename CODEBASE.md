@@ -251,6 +251,19 @@ apps/
   from the same bridge. It gets its own `file-too-large` signal and `SyncFailureKind` and takes the
   ordinary back-off-then-park path — waiting does not shrink a file, so the quota's pause-and-never-
   park handling would retry an impossible upload once a day forever without telling anyone.
+- **The Scramble bridge cannot store a filename with a non-BMP character (emoji, 𝙢𝙖𝙩𝙝 letters),
+  and no rclone `encoding=` token covers it.** The upload is accepted and then `Failed to copy:
+  object not found` — retried 3× per run, every run, re-sending the same bytes each time: measured
+  2026-09-22 at 181 MiB per attempt for two files, ~1.3 GB of the day's allowance in 2.5 h, plus a
+  "sync job failed" notification per run. `WEBDAV_UNSYNCABLE_NAME_EXCLUDES` (`rclone/env.ts`) keeps
+  them off the cloud copy via `SyncTarget.excludes` — set ONLY on the Scramble target, never the
+  SFTP one, which stores such names fine and is where those files must keep going (they are also in
+  the restic restore points, whose object names never reach WebDAV). Two facts that cost a spike:
+  rclone anchors a `{{regex}}` filter as `(^|/)(…)$` — a whole segment — so it needs `.*` on both
+  sides, and a `/**` twin to become a *directory* rule (else `--create-empty-src-dirs` still MKCOLs
+  the astral-named folder). `--name-transform command=` was tried first and rejected: it takes a
+  bare program path (no args — `command=node x.mjs` never ran) and spawns once per path segment.
+
 - **A machine backup's brake is Scramble's OWN daily figure, and no figure means no run.** restic
   uploads through its own rclone child and never touches `UploadLedger`, and `--json` reports
   `data_added_packed` only in the FINAL summary — so nothing local can stop a run mid-flight. The

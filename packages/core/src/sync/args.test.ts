@@ -70,6 +70,15 @@ describe('buildBisyncArgs — mode: sync (two-way)', () => {
     ]);
   });
 
+  it('threads --transfers/--checkers through, same as backup mode', () => {
+    // A two-way pair against a single-spindle NAS needs this exactly as much as a one-way one does
+    // (the DS220j measurement in the module docs is about the destination's disk, not the direction
+    // of the transfer) — `buildBackupArgs` already applied it; this asserted the omission fixed here.
+    const args = buildBisyncArgs({ localPath: LOCAL, remoteFs: REMOTE, workdir: WORKDIR, transfers: 2 });
+    assert.equal(args[args.indexOf('--transfers') + 1], '2');
+    assert.equal(args[args.indexOf('--checkers') + 1], '2');
+  });
+
   it('never emits --force, and never a conflict-resolve other than none', () => {
     const args = buildBisyncArgs({ localPath: LOCAL, remoteFs: REMOTE, workdir: WORKDIR });
     assert.equal(args.includes('--force'), false);

@@ -184,6 +184,39 @@ describe('SyncEngine', () => {
     );
   });
 
+  it("a destination-imposed exclude reaches the argv, after the pair's own, for both modes", async () => {
+    // `SyncTarget.excludes` is what a DESTINATION cannot store (the Scramble bridge and non-BMP
+    // filenames), distinct from what the user chose to leave out. Appended after the pair's own so
+    // a user pattern never has to know about it, and present in bisync AND backup argv alike.
+    const astral = String.raw`{{.*[\x{10000}-\x{10FFFF}].*}}`;
+    const picky: SyncTarget = { ...target, excludes: [astral] };
+    const pickyEngine = new SyncEngine({
+      configRoot: root,
+      resolveTarget: () => picky,
+      conflicts,
+      runner: fake.runner,
+      newJobId: () => `job-${String(++jobCounter)}`,
+    });
+    await establishBaseline('pair-1');
+    await pickyEngine.run({ vaultId: VAULT, pair: pair({ excludes: ['*.tmp'] }) });
+    await pickyEngine.run({
+      vaultId: VAULT,
+      pair: pair({ id: 'pair-2', mode: 'backup', localPath: '/home/sam/Docs', excludes: ['*.tmp'] }),
+    });
+    for (const call of [fake.calls[0], fake.calls[1]]) {
+      const args = call?.args ?? [];
+      const excluded = args.flatMap((a, i) => (a === '--exclude' ? [args[i + 1]] : []));
+      const userAt = excluded.indexOf('*.tmp');
+      const destAt = excluded.indexOf(astral);
+      assert.ok(userAt >= 0, `pair exclude missing from ${args[0]}: ${excluded.join(' | ')}`);
+      assert.ok(destAt > userAt, `destination exclude must follow the pair's: ${excluded.join(' | ')}`);
+    }
+    // And a target that imposes nothing (an SFTP box) adds nothing — the field is optional.
+    await engine.run({ vaultId: VAULT, pair: pair({ id: 'pair-3', mode: 'backup', localPath: '/home/sam/Music' }) });
+    const plainArgs = fake.calls[2]?.args ?? [];
+    assert.equal(plainArgs.some((a) => a.includes('x{10000}')), false);
+  });
+
   it('points bisync at a per-pair workdir under the state dir', async () => {
     await establishBaseline('pair-1');
     await engine.run({ vaultId: VAULT, pair: pair() });

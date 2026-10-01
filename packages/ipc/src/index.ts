@@ -347,18 +347,22 @@ export interface VaultStatus {
 
 /**
  * Per-folder-pair status for a {@link DirectTarget} — the direct-sync counterpart to
- * {@link FolderPairStatus}. Deliberately much smaller: a direct pair is always one-way backup, has
- * no crypt/lock state, no quota hold, no bisync baseline, and no conflicts (one-way sync never has
- * one to resolve).
+ * {@link FolderPairStatus}. Deliberately smaller: a direct pair has no crypt/lock state, no quota
+ * hold, and no upload-priority (there is no shared allowance to order against) — but, like a vault
+ * pair, it may be two-way (`mode: 'sync'`) and so can carry a bisync baseline and a scheduled
+ * `nextRunAt`.
  */
 export interface DirectFolderPairStatus {
   pairId: string;
   targetId: string;
   localPath: string;
   remoteSubpath: string;
+  mode: VaultMode;
   enabled: boolean;
   excludes: string[];
   progress?: SyncProgress;
+  /** Epoch ms of the next scheduled attempt, when one exists. Mirrors `FolderPairStatus.nextRunAt`. */
+  nextRunAt?: number;
   /**
    * Set on every attempt, success or failure — so a failed last run is visible, not hidden.
    *
@@ -869,6 +873,8 @@ export interface DirectFolderAddInput {
   localPath: string;
   /** Omit to derive from the local folder's basename. */
   remoteSubpath?: string;
+  /** Omit for `'backup'` (one-way) — the historical default. */
+  mode?: VaultMode;
   excludes?: string[];
   enabled?: boolean;
 }
@@ -877,6 +883,7 @@ export interface DirectFolderPatch {
   enabled?: boolean;
   excludes?: string[];
   remoteSubpath?: string;
+  mode?: VaultMode;
 }
 
 /**
@@ -976,6 +983,8 @@ export type ControlRequest =
   | { op: 'direct.folder.remove'; targetId: string; pairId: string }
   | { op: 'direct.sync.now'; targetId: string; pairId?: string }
   | { op: 'direct.sync.cancel'; targetId: string; pairId?: string }
+  /** Re-establish a two-way (`mode: 'sync'`) direct pair's bisync baseline. See `sync.resync`. */
+  | { op: 'direct.sync.resync'; targetId: string; pairId: string }
   // ── machine backups (restic restore points — see core's backup/types.ts) ──────────────────────
   | { op: 'backup.list' }
   | { op: 'backup.create'; input: MachineBackupCreateInput }
@@ -1099,6 +1108,7 @@ export interface ControlResultMap {
   'direct.folder.remove': { ok: true };
   'direct.sync.now': { jobIds: string[] };
   'direct.sync.cancel': { cancelled: string[] };
+  'direct.sync.resync': { jobId: string };
   'backup.list': { machines: MachineBackupStatus[] };
   'backup.create': { machine: MachineBackupInfo };
   'backup.update': { machine: MachineBackupInfo };

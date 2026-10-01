@@ -9,16 +9,15 @@
  * whether its other destinations are direct targets or Scramble vaults (`assertFoldersDoNotNest`).
  * That widened scope is not optional bookkeeping: every destination created here defaults to
  * `mode: 'backup'`, but a folder is a single `localPath` shared by every destination it has, and a
- * DIFFERENT destination of the SAME folder (or a future two-way direct destination — see
- * `folders/features/Folder-Centric-Redesign.md` Phase 6) can very much keep a persisted baseline
- * that nesting would corrupt. The narrower "only within one target, because direct sync keeps no
- * baseline" justification this comment used to make is no longer true for the model as a whole, even
- * on the day this lands, before Phase 6 enables two-way here.
+ * DIFFERENT destination of the SAME folder — including a two-way (`mode: 'sync'`) direct
+ * destination, which keeps a persisted bisync baseline — can very much keep state that nesting would
+ * corrupt. `assertFolderIsCoherent` (endpoint distinctness + at-most-one-two-way, ADR-0005) is
+ * enforced on every add/update for exactly that reason.
  */
 
 import { randomUUID } from 'node:crypto';
 import type { SettingsStore } from '../settings/SettingsStore.js';
-import { assertDestinationEndpointsDistinct, assertFoldersDoNotNest } from '../folders/validation.js';
+import { assertFolderIsCoherent, assertFoldersDoNotNest } from '../folders/validation.js';
 import { effectiveExcludes, isDirect, type DirectDestination, type SyncFolder } from '../folders/types.js';
 import {
   localPathsEqual,
@@ -31,6 +30,7 @@ import {
   VaultValidationError,
   type LocalPathProbe,
 } from '../vaults/validation.js';
+import type { VaultMode } from '../vaults/types.js';
 import type { DirectFolderPair, DirectSyncResult, DirectTarget } from './types.js';
 
 export class DirectTargetNotFoundError extends Error {
@@ -87,6 +87,8 @@ export interface DirectFolderAddOptions {
   localPath: string;
   /** Omit to derive from the local folder's basename, same convention as `Vault` folder pairs. */
   remoteSubpath?: string;
+  /** Omit for `'backup'` (one-way) — the only mode a direct pair supported before two-way SFTP. */
+  mode?: VaultMode;
   excludes?: string[];
   enabled?: boolean;
 }
@@ -95,6 +97,7 @@ export interface DirectFolderUpdatePatch {
   enabled?: boolean;
   excludes?: string[];
   remoteSubpath?: string;
+  mode?: VaultMode;
 }
 
 export type DirectManagerEvent =
@@ -337,9 +340,9 @@ export class DirectTargetManager {
       id: this.#newId(),
       targetId: target.id,
       remoteSubpath,
-      // Every direct destination is one-way today — two-way over SFTP is Phase 6 of the redesign,
-      // gated on live verification of modtime reliability per target (see the module docs).
-      mode: 'backup',
+      // Defaults to one-way; a caller may opt a pair into two-way SFTP explicitly (gated on live
+      // verification of modtime reliability for that target — see the module docs).
+      mode: input.mode ?? 'backup',
       enabled: input.enabled ?? true,
       excludes: normaliseExcludes(input.excludes),
     };
@@ -359,7 +362,8 @@ export class DirectTargetManager {
         ? { uploadPriority: existingFolder.uploadPriority }
         : {}),
     };
-    assertDestinationEndpointsDistinct(candidate);
+    // Endpoint distinctness AND at-most-one-two-way (ADR-0005) — see the module doc.
+    assertFolderIsCoherent(candidate);
 
     await this.#settings.updateDevice((draft) => {
       const idx = draft.folders.findIndex((f) => f.id === folderId);
@@ -387,6 +391,7 @@ export class DirectTargetManager {
       this.#assertRemoteSubpathIsFree(targetId, remoteSubpath, pairId);
     }
     const excludes = patch.excludes !== undefined ? normaliseExcludes(patch.excludes) : undefined;
+    const mode = patch.mode;
 
     let updated: DirectFolderPair | undefined;
     await this.#settings.updateDevice((draft) => {
@@ -401,12 +406,19 @@ export class DirectTargetManager {
       }
 
       if (remoteSubpath !== undefined && remoteSubpath !== dest.remoteSubpath) {
-        assertDestinationEndpointsDistinct({
+        assertFolderIsCoherent({
           ...folder,
           destinations: folder.destinations.map((d) => (d === dest ? { ...d, remoteSubpath } : d)),
         });
       }
+      if (mode !== undefined && mode !== dest.mode) {
+        assertFolderIsCoherent({
+          ...folder,
+          destinations: folder.destinations.map((d) => (d === dest ? { ...d, mode } : d)),
+        });
+      }
 
+      if (mode !== undefined) dest.mode = mode;
       if (patch.enabled !== undefined) dest.enabled = patch.enabled;
       if (excludes !== undefined) dest.excludes = excludes;
       if (remoteSubpath !== undefined) dest.remoteSubpath = remoteSubpath;
@@ -514,6 +526,7 @@ function projectDirectFolderPair(folder: SyncFolder, dest: DirectDestination): D
     targetId: dest.targetId,
     localPath: folder.localPath,
     remoteSubpath: dest.remoteSubpath,
+    mode: dest.mode,
     enabled: folder.enabled && dest.enabled,
     excludes: effectiveExcludes(folder, dest),
     ...(dest.lastSyncedAt !== undefined ? { lastSyncedAt: dest.lastSyncedAt } : {}),

@@ -362,6 +362,17 @@ export class Daemon implements DaemonPorts {
   readonly #directEngine: coreSync.SyncEngine;
   readonly #scheduler: coreSync.Scheduler;
   /**
+   * A second, independent `Scheduler` for direct-target pairs — `Scheduler` is bound to exactly one
+   * `engine` field, so covering `#directEngine` means a second instance, not a shared one. Confirmed
+   * generic over any `FolderPair`-shaped input (only ever reads `id`/`enabled`/`uploadPriority`), so
+   * `toFolderPair()` (below) is the whole adapter needed. No `quotaResumeAt`/`stagedBudgetFor` —
+   * direct jobs never see `quota-exceeded` or a staged budget, so the defaults (uncapped, +1h) are
+   * simply never exercised. Interval comes from `GlobalSettings.defaults.syncIntervalSeconds`, the
+   * same fallback a vault with no `schedule.intervalSeconds` of its own already uses — a direct
+   * target has no interval field of its own today, so there is nothing more specific to read.
+   */
+  readonly #directScheduler: coreSync.Scheduler;
+  /**
    * Rolling-24 h record of what this device has uploaded, so the daily cap can be *planned* against
    * rather than discovered partway through a large folder. Device-local; never synced.
    */
@@ -489,6 +500,12 @@ export class Daemon implements DaemonPorts {
       stagedBudgetFor: (pair) => this.#stagedLaunchFor(pair),
       onError: (err) => this.#log.warn('scheduled sync failed to start', { error: describe(err) }),
     });
+    this.#directScheduler = new coreSync.Scheduler({
+      engine: this.#directEngine,
+      plan: () => this.#directPlan(),
+      onError: (err) =>
+        this.#log.warn('scheduled direct sync failed to start', { error: describe(err) }),
+    });
     this.#progress = new ProgressThrottle({
       emit: (progress) => this.#emit({ type: 'sync.progress', progress }),
       intervalMs: 250,
@@ -586,7 +603,7 @@ export class Daemon implements DaemonPorts {
       // 8.6 MiB/s. `ref.daemon` is undefined only during boot, when nothing is transferring yet.
       isTransferring: (): boolean => {
         const d = ref.daemon;
-        return d !== undefined && d.#engine.hasRunningJob();
+        return d !== undefined && d.#loadsTheBridge();
       },
     });
 
@@ -613,7 +630,7 @@ export class Daemon implements DaemonPorts {
         // is exactly the load that makes a health probe time out on a bridge that is fine.
         isTransferring: (): boolean => {
           const d = ref.daemon;
-          return d !== undefined && d.#engine.hasRunningJob();
+          return d !== undefined && d.#loadsTheBridge();
         },
       });
       farm = theFarm;
@@ -636,8 +653,17 @@ export class Daemon implements DaemonPorts {
 
     const conflicts = await coreSync.ConflictStore.open({
       file: paths.conflicts,
-      localPathFor: (vaultId, pairId) =>
-        vaults.get(vaultId)?.folders.find((pair) => pair.id === pairId)?.localPath,
+      // Tried as a vault first, then a direct target — a two-way direct pair's conflicts share this
+      // one store (`#conflicts` below), and `directTargets.getFolder` throws for an id that is not a
+      // known target, so it is only called once the vault lookup has already missed. Without this a
+      // conflict on a two-way SFTP destination is recorded and then permanently unresolvable —
+      // `resolve()` needs a local path to write the kept copy to and finds none.
+      localPathFor: (scopeId, pairId) => {
+        const vaultPath = vaults.get(scopeId)?.folders.find((pair) => pair.id === pairId)?.localPath;
+        if (vaultPath !== undefined) return vaultPath;
+        if (directTargets.get(scopeId) === undefined) return undefined;
+        return directTargets.getFolder(scopeId, pairId)?.localPath;
+      },
     });
 
     // Deliberately the STOCK launcher, not the (possibly bundle-patched) `cliLauncher` above: login/
@@ -745,6 +771,7 @@ export class Daemon implements DaemonPorts {
 
     if (this.#settings.device().autoSyncEnabled) {
       this.#scheduler.start();
+      this.#directScheduler.start();
       this.#startMachineScheduler();
     }
     this.#statusHeartbeat = setInterval(() => this.#statusEvents.request(), STATUS_HEARTBEAT_MS);
@@ -816,6 +843,7 @@ export class Daemon implements DaemonPorts {
       this.#log.info('daemon shutting down');
       this.#ready = false;
       this.#scheduler.stop();
+      this.#directScheduler.stop();
       this.#stopMachineScheduler();
       // Before the bridge goes: restic uploads through it, and a child left to discover that on its
       // own would spend its 30 s grace failing rather than releasing the repository lock.
@@ -881,6 +909,7 @@ export class Daemon implements DaemonPorts {
   async #drainThenRequestExit(timeoutMs: number): Promise<void> {
     this.#log.info('graceful shutdown requested — draining active sync jobs before exit', { timeoutMs });
     this.#scheduler.stop();
+    this.#directScheduler.stop();
     this.#stopMachineScheduler();
     // Stopped rather than drained, unlike a sync job: a whole-machine capture runs for hours, so
     // waiting for one would turn every shutdown into a timeout — and stopping it costs nothing,
@@ -930,6 +959,37 @@ export class Daemon implements DaemonPorts {
     // repository lock behind — but a lock costs one delayed run, and an unbraked upload costs the
     // day.
     for (const active of this.#machineRuns.values()) killResticTreeSync(active.run.pid);
+  }
+
+  /**
+   * Is anything currently putting load on the ONE bridge core (ADR-0011)?
+   *
+   * This is the signal `BridgeSupervisor` uses to tell "busy" from "dead": a health probe issued
+   * while the core is saturated queues behind the traffic and times out, and `verdictForProbe`
+   * only forgives that timeout while this returns true. Answer it too narrowly and a perfectly
+   * healthy bridge is declared unreachable and restarted out from under the very transfer that was
+   * saturating it.
+   *
+   * It asked ONLY `#engine.hasRunningJob()` until 2026-09-11, which was correct when folder syncs
+   * were the only thing here — machine backups came later and never got added. So a multi-day
+   * restic seed (which reaches Scramble as `rclone:<base>:…`, i.e. straight through this bridge)
+   * saturated the core while this answered *false*, turning every probe timeout into "Bridge
+   * unhealthy" — a desktop notification and a restart of a bridge that was doing exactly its job.
+   * Observed live mid-seed: `unreachable` at 20:36:36, `healthy` again 4 s later.
+   *
+   * Restores count for the same reason backups do, and `#machineStarting` is included because
+   * `#machineRuns` is only populated several awaits after a run is allowed to start.
+   *
+   * `#directEngine` is deliberately absent: a direct SFTP target never touches the bridge, which
+   * is the whole reason it is a second engine.
+   */
+  #loadsTheBridge(): boolean {
+    return (
+      this.#engine.hasRunningJob() ||
+      this.#machineRuns.size > 0 ||
+      this.#machineStarting !== undefined ||
+      this.#restoreRuns.size > 0
+    );
   }
 
   // ── event fan-out ──────────────────────────────────────────────────────────
@@ -1026,9 +1086,10 @@ export class Daemon implements DaemonPorts {
     });
 
     // Direct-target jobs: progress + activity only. Deliberately does NOT call `#recordUploads`
-    // (no Scramble quota is spent) or `#recordHold` (no quota hold, no staging, no bisync baseline
-    // exists for a direct pair) — see the `#directEngine` field doc for why sharing either would
-    // reintroduce the exact coupling a second engine exists to avoid.
+    // (no Scramble quota is spent) or `#recordHold` (no quota hold or staging — that stays true even
+    // for a two-way direct pair, which DOES keep a bisync baseline, just not a quota-metered one) —
+    // see the `#directEngine` field doc for why sharing either would reintroduce the exact coupling a
+    // second engine exists to avoid.
     this.#directEngine.on((event) => {
       switch (event.type) {
         case 'job.queued':
@@ -1049,9 +1110,10 @@ export class Daemon implements DaemonPorts {
           );
           break;
         case 'conflict.new':
-          // Unreachable in practice — every direct pair is one-way backup, which never detects a
-          // conflict — but handled rather than ignored so a future two-way direct pair (the bigger
-          // "replace Synology Drive" ask) does not silently drop its conflicts here.
+          // Reachable for real now: a two-way (`mode: 'sync'`) direct pair detects conflicts exactly
+          // like a vault pair. Handled here (not ignored) is what makes `ConflictStore.localPathFor`'s
+          // direct-target fallback matter — without this, a direct-pair conflict would never even
+          // reach the point where that lookup runs.
           this.#emit({ type: 'conflict.new', conflict: mapConflict(event.conflict) });
           this.#statusDirty();
           break;
@@ -1254,7 +1316,14 @@ export class Daemon implements DaemonPorts {
     if (remoteName === undefined) {
       throw new ControlError('internal', 'could not derive an rclone remote for that vault');
     }
-    return { remoteName, env: coreRclone.buildRcloneEnv(built.env, {}, this.#env) };
+    return {
+      remoteName,
+      env: coreRclone.buildRcloneEnv(built.env, {}, this.#env),
+      // Scramble's bridge cannot store a non-BMP filename; these files stay off the cloud copy
+      // and keep going to the SFTP mirror and the restore points, which can. NOT set on
+      // `resolveDirectTarget` for that reason — see the constant's own doc.
+      excludes: coreRclone.WEBDAV_UNSYNCABLE_NAME_EXCLUDES,
+    };
   }
 
   /**
@@ -1321,6 +1390,27 @@ export class Daemon implements DaemonPorts {
           unlocked: this.#vaults.state(vault.id) === 'unlocked',
         };
       }),
+    };
+  }
+
+  /**
+   * `Scheduler.plan()` for `#directScheduler`. Shaped exactly like `#plan()` — `Scheduler` has no
+   * notion of a direct target, only of a "vault" bucket of `FolderPair`s — so each direct target
+   * becomes one `ScheduledVault` keyed by its own id (the same reuse `toFolderPair`'s progress/
+   * `vaultId` slot already relies on) and `unlocked: true` always, since a direct target has no lock
+   * state at all.
+   */
+  #directPlan(): coreSync.SchedulerPlan {
+    const device = this.#settings.device();
+    const interval = this.#settings.global().defaults.syncIntervalSeconds;
+    return {
+      autoSyncEnabled: device.autoSyncEnabled,
+      vaults: this.#directTargets.list().map((target) => ({
+        vaultId: target.id,
+        ...(interval > 0 ? { intervalSeconds: interval } : {}),
+        pairs: this.#directTargets.listFolders(target.id).map(toFolderPair),
+        unlocked: true,
+      })),
     };
   }
 
@@ -1622,8 +1712,11 @@ export class Daemon implements DaemonPorts {
   }
 
   /**
-   * Status for one direct-target folder pair. Much simpler than {@link #pairStatus}: no hold, no
-   * conflict count, no `needsResync` — a direct pair has none of the state those describe.
+   * Status for one direct-target folder pair. Simpler than {@link #pairStatus}: no hold, no conflict
+   * count, no `needsResync` — a direct pair has no quota to be held against and today never exposes
+   * whether its baseline needs rebuilding (a client learns that from a failed `direct.sync.now`
+   * result). It does carry `mode` and `nextRunAt`, exactly like a vault pair, now that a direct pair
+   * may be two-way and is scheduled the same way.
    */
   async #directPairStatus(
     targetId: string,
@@ -1646,13 +1739,16 @@ export class Daemon implements DaemonPorts {
     } catch {
       // Missing/unmounted folder — leave it unset rather than failing the whole status call.
     }
+    const nextRunAt = this.#directScheduler.dueAt(pair.id);
     return {
       pairId: pair.id,
       targetId,
       localPath: pair.localPath,
       remoteSubpath: pair.remoteSubpath,
+      mode: pair.mode,
       enabled: pair.enabled,
       excludes: pair.excludes,
+      ...(nextRunAt !== undefined ? { nextRunAt } : {}),
       ...(job !== undefined
         ? { progress: this.#progressWithSource(job.progress, pair.localPath) }
         : {}),
@@ -2445,6 +2541,7 @@ export class Daemon implements DaemonPorts {
       targetId: input.targetId,
       localPath: input.localPath,
       ...(input.remoteSubpath !== undefined ? { remoteSubpath: input.remoteSubpath } : {}),
+      ...(input.mode !== undefined ? { mode: input.mode } : {}),
       ...(input.excludes !== undefined ? { excludes: input.excludes } : {}),
       ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
     });
@@ -2463,7 +2560,23 @@ export class Daemon implements DaemonPorts {
     pairId: string,
     patch: DirectFolderPatch,
   ): Promise<DirectFolderPair> {
+    const before = this.#directTargets.getFolder(targetId, pairId);
     const pair = await this.#directTargets.updateFolder(targetId, pairId, patch);
+    // Same rule as the vault side (`updateFolder`, `baselineInvalidatedBy`): a changed `remoteSubpath`
+    // or a changed `mode` describes a different Path2 for a two-way pair's bisync baseline. Reusing
+    // it makes every later run abort as "retryable without --resync" forever, which the engine's own
+    // gate cannot detect from the marker file alone — so drop it here, on exactly these transitions.
+    if (baselineInvalidatedBy(before !== undefined ? toFolderPair(before) : undefined, toFolderPair(pair))) {
+      this.#directEngine.cancel(pairId);
+      this.#directScheduler.reset(pairId);
+      await this.#directEngine.dropBaseline(targetId, pairId).catch((err: unknown) =>
+        this.#log.warn('could not drop the direct bisync baseline after a folder change', {
+          targetId,
+          pairId,
+          error: describe(err),
+        }),
+      );
+    }
     this.#statusDirty();
     return pair;
   }
@@ -2471,7 +2584,12 @@ export class Daemon implements DaemonPorts {
   async removeDirectFolder(targetId: string, pairId: string): Promise<void> {
     this.#directEngine.cancel(pairId);
     await this.#directTargets.removeFolder(targetId, pairId);
+    await this.#conflicts.clearPair(targetId, pairId);
     this.#progress.forget(pairId);
+    this.#directScheduler.reset(pairId);
+    await rm(pairStateDir(targetId, pairId, this.#paths.root), { recursive: true, force: true }).catch(
+      (err: unknown) => this.#log.warn('could not remove the direct pair state dir', { error: describe(err) }),
+    );
     this.#activity.add({ level: 'info', vaultId: targetId, pairId, message: 'Direct folder removed' });
     this.#statusDirty();
   }
@@ -2481,6 +2599,7 @@ export class Daemon implements DaemonPorts {
     const pairs = this.#directPairsFor(target.id, pairId).filter((pair) => pair.enabled);
     const jobIds: string[] = [];
     for (const pair of pairs) {
+      this.#directScheduler.reset(pair.id);
       const promise = this.#directEngine.run({
         vaultId: target.id,
         pair: toFolderPair(pair),
@@ -2505,6 +2624,28 @@ export class Daemon implements DaemonPorts {
     if (pairId === undefined) return this.#directEngine.cancelVault(targetId);
     this.#directPairsFor(targetId, pairId);
     return this.#directEngine.cancel(pairId);
+  }
+
+  /** Re-establish a two-way direct pair's bisync baseline. Mirrors `resync()` for vault pairs. */
+  async directResync(targetId: string, pairId: string): Promise<string> {
+    this.#directTargets.require(targetId);
+    const pair = this.#directPairsFor(targetId, pairId)[0];
+    if (pair === undefined) throw new ControlError('not_found', 'no such folder pair on that direct target');
+    this.#directScheduler.reset(pairId);
+    const promise = this.#directEngine.resync({ vaultId: targetId, pair: toFolderPair(pair), trigger: 'manual' });
+    const job = this.#directEngine.jobFor(pairId);
+    if (job === undefined) {
+      await promise;
+      throw new ControlError('internal', 'the resync did not start');
+    }
+    promise.catch((err: unknown) => this.#log.warn('direct resync failed', { error: describe(err) }));
+    this.#activity.add({
+      level: 'warn',
+      vaultId: targetId,
+      pairId,
+      message: 'Resync requested (baseline rebuild)',
+    });
+    return job.jobId;
   }
 
   #directPairsFor(targetId: string, pairId: string | undefined): DirectFolderPair[] {
@@ -4129,9 +4270,11 @@ export class Daemon implements DaemonPorts {
     if (patch.resticPath !== undefined) this.#refreshResticBinary();
     if (this.#settings.device().autoSyncEnabled) {
       this.#scheduler.start();
+      this.#directScheduler.start();
       this.#startMachineScheduler();
     } else {
       this.#scheduler.stop();
+      this.#directScheduler.stop();
       // Same switch, deliberately: "do things on your own" is one intent, and a machine that kept
       // seeding after the user turned automation off would be spending the day's allowance behind
       // a dashboard that says nothing runs unattended. A run already in flight is left alone —
@@ -4531,16 +4674,17 @@ function firstLine(text: string): string {
 }
 
 /**
- * Adapt a `DirectFolderPair` into the `FolderPair` shape `SyncEngine.run()` expects. Always
- * `mode: 'backup'` — a direct pair is one-way by construction — and no `uploadPriority`: that field
- * orders folders against the single Scramble-account allowance, which does not exist here.
+ * Adapt a `DirectFolderPair` into the `FolderPair` shape `SyncEngine.run()` (and `Scheduler`)
+ * expect. `mode` passes through unchanged — a direct pair may be `'backup'` (the default) or
+ * `'sync'` (two-way bisync), exactly like a vault pair. No `uploadPriority`: that field orders
+ * folders against the single Scramble-account allowance, which does not exist here.
  */
 function toFolderPair(pair: DirectFolderPair): FolderPair {
   return {
     id: pair.id,
     localPath: pair.localPath,
     remoteSubpath: pair.remoteSubpath,
-    mode: 'backup',
+    mode: pair.mode,
     enabled: pair.enabled,
     excludes: pair.excludes,
   };

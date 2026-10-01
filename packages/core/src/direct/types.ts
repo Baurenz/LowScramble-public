@@ -10,15 +10,19 @@
  * that never apply. See the vault doc `features/Universal-Sync-Client.md` for the wider design this
  * is the first slice of, and the plan `Direct sync targets` for the full rationale.
  *
- * Always one-way, local→remote (`rclone sync --backup-dir`, the same non-destructive trash-on-delete
- * behaviour as a `backup`-mode `Vault` pair) — there is no `mode` field because there is only one
- * mode. Two-way mirroring to a NAS is a real future ask (the bigger "replace Synology Drive" one)
- * but is not this slice.
+ * Defaults to one-way, local→remote (`rclone sync --backup-dir`, the same non-destructive
+ * trash-on-delete behaviour as a `backup`-mode `Vault` pair). A pair may also be `mode: 'sync'`
+ * (two-way, `rclone bisync`) — the same ADR-0005 argv the cloud path uses, gated per target on live
+ * verification of modtime reliability over that target's transport (see `DECISIONS.md`). Promoting a
+ * pair to `'sync'`, or moving its `remoteSubpath`, invalidates any bisync baseline and demands an
+ * explicit resync — see `baselineInvalidatedBy` in the daemon.
  *
  * Device-local only, like {@link import('../vaults/types.js').FolderPair}: a target's host, SSH user
  * and key path describe *this machine's* access to *this machine's* hardware, so — same rule as
  * `FolderPair.localPath` — none of it may ever reach `GlobalSettings`/the synced settings channel.
  */
+
+import type { VaultMode } from '../vaults/types.js';
 
 /** One SSH-reachable machine this device can sync directly to. */
 export interface DirectTarget {
@@ -86,7 +90,7 @@ export interface DirectSyncResult {
   cancelled?: boolean;
 }
 
-/** A local folder mapped to one {@link DirectTarget}. Always one-way, local→remote. */
+/** A local folder mapped to one {@link DirectTarget}. */
 export interface DirectFolderPair {
   id: string;
   targetId: string;
@@ -94,6 +98,8 @@ export interface DirectFolderPair {
   localPath: string;
   /** Path within the target's remote root (relative, `/`-separated, no leading slash). */
   remoteSubpath: string;
+  /** `'backup'` (one-way, the default) or `'sync'` (two-way bisync). See the module doc. */
+  mode: VaultMode;
   /** A disabled pair stays configured but is never run by "sync now". */
   enabled: boolean;
   /** rclone `--exclude` globs, same semantics as `FolderPair.excludes`. */

@@ -49,6 +49,7 @@ const LIVE_DIRECT_PAIRS: Record<string, DirectFolderPair[]> = {
       targetId: HOMESERVER_ID,
       localPath: 'C:\\Users\\sam\\Music\\Engine Library',
       remoteSubpath: 'dj-library/engine-library',
+      mode: 'backup',
       enabled: true,
       excludes: [],
       lastSyncedAt: '2026-08-24T02:39:33.498Z',
@@ -59,6 +60,7 @@ const LIVE_DIRECT_PAIRS: Record<string, DirectFolderPair[]> = {
       targetId: HOMESERVER_ID,
       localPath: 'C:\\Users\\sam\\Music\\rekordbox',
       remoteSubpath: 'dj-library/rekordbox',
+      mode: 'backup',
       enabled: true,
       excludes: [],
       lastSyncedAt: '2026-08-24T02:34:31.172Z',
@@ -71,6 +73,7 @@ const LIVE_DIRECT_PAIRS: Record<string, DirectFolderPair[]> = {
       targetId: NAS_ID,
       localPath: 'C:\\PRIMARY_SHARE',
       remoteSubpath: 'share/PRIMARY_SHARE',
+      mode: 'backup',
       enabled: true,
       excludes: [],
       lastResult: {

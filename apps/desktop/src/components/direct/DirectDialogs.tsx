@@ -298,8 +298,9 @@ export function AddDirectFolderDialog({
             Send a folder to {target?.displayName ?? 'this machine'}
           </DialogTitle>
           <DialogDescription className="text-2xs leading-relaxed">
-            One-way only: changes here are copied over there. A file you delete locally is moved into
-            a dated trash folder on the far side, never destroyed.
+            Starts one-way: changes here are copied over there, and a file you delete locally is moved
+            into a dated trash folder on the far side, never destroyed. You can switch it to two-way
+            afterwards from the folder's own menu.
           </DialogDescription>
         </DialogHeader>
 

@@ -256,4 +256,14 @@ export interface SyncTarget {
    * A property of the far end's disk, not of the engine — see `CommonArgsInput.transfers`.
    */
   transfers?: number;
+  /**
+   * Patterns this DESTINATION cannot store, appended after the pair's own excludes on every run.
+   *
+   * Same "the destination decides" rule as `trashRoot`/`transfers`: a pair's excludes say what the
+   * user wants left out, these say what the far end would refuse anyway. Kept on the target rather
+   * than folded into `DEFAULT_EXCLUDES` because they are NOT universal — the Scramble bridge cannot
+   * store a non-BMP filename (`WEBDAV_UNSYNCABLE_NAME_EXCLUDES`), while an SFTP target stores it
+   * fine and is exactly where such a file must keep going.
+   */
+  excludes?: readonly string[];
 }

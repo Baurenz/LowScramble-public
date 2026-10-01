@@ -297,9 +297,9 @@ export function backupDirFor(
   const root = normaliseSubpath(trashRoot);
   if (subpath.length === 0) {
     throw new SyncArgsError(
-      'A backup-mode folder pair cannot map the vault root: its --backup-dir ' +
+      'A backup-mode folder pair cannot map the remote root: its --backup-dir ' +
         `(${remoteName}:${BACKUP_TRASH_PREFIX}/…) would overlap the destination and rclone ` +
-        'refuses to run. Give the pair a subpath inside the vault instead.',
+        'refuses to run. Give the pair a subpath inside the remote instead.',
     );
   }
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
@@ -544,6 +544,7 @@ export function buildBisyncArgs(input: BisyncArgsInput): string[] {
 
   args.push(...excludeArgs(mergeExcludes(input.excludes, checkFilename)));
   args.push(...bwArgs(input.bandwidthKiBps));
+  args.push(...transferArgs(input.transfers));
   args.push(...observabilityArgs(input));
   args.push(...screenExtraArgs(input.extraArgs));
 

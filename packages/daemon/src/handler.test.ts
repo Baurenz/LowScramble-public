@@ -56,6 +56,7 @@ const DIRECT_PAIR: DirectFolderPair = {
   targetId: 't1',
   localPath: '/data/dj',
   remoteSubpath: 'dj-library',
+  mode: 'backup',
   enabled: true,
   excludes: [],
 };
@@ -123,6 +124,7 @@ function fakePorts(overrides: Partial<DaemonPorts> = {}): DaemonPorts {
     removeDirectFolder: async () => undefined,
     directSyncNow: async () => ['job-3'],
     directCancelSync: async () => ['job-3'],
+    directResync: async () => 'job-4',
     listMachineBackups: async () => [MACHINE_STATUS],
     createMachineBackup: async () => MACHINE_INFO,
     updateMachineBackup: async () => MACHINE_INFO,
@@ -192,6 +194,7 @@ const REQUESTS: Record<ControlOp, ControlRequest> = {
   'direct.folder.remove': { op: 'direct.folder.remove', targetId: 't1', pairId: 'dp1' },
   'direct.sync.now': { op: 'direct.sync.now', targetId: 't1' },
   'direct.sync.cancel': { op: 'direct.sync.cancel', targetId: 't1' },
+  'direct.sync.resync': { op: 'direct.sync.resync', targetId: 't1', pairId: 'dp1' },
   'backup.list': { op: 'backup.list' },
   'backup.create': {
     op: 'backup.create',
