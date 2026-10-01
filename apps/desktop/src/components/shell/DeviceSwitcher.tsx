@@ -15,6 +15,7 @@ import { Led, TONE_TEXT } from '@/components/primitives/Led';
 import { VersionTag } from '@/components/primitives/VersionTag';
 import { summariseDaemon } from '@/lib/daemonState';
 import { healthOf } from '@/screens/BackupsScreen';
+import { newestRestorePointAt } from '@/lib/ipcGuards';
 import { formatAbsolute, formatRelative } from '@/lib/format';
 import { api } from '@/lib/api';
 import { cn } from '@/lib/utils';
@@ -457,17 +458,42 @@ function worstMachineHealth(status: DaemonStatus): { tone: Tone; label: string; 
   if (machines === undefined || machines.length === 0) return undefined;
   const RANK: Record<Tone, number> = { error: 0, warn: 1, offline: 2, sync: 2, ok: 3 };
   const now = Date.now();
-  let worst: { tone: Tone; at: string | undefined } | undefined;
+  let worst: { tone: Tone; at: string | undefined; since: string | undefined; name: string } | undefined;
   for (const machine of machines) {
     const h = healthOf(machine, now);
-    const at = machine.latestRestorePoint?.at ?? machine.firstSnapshotAt;
-    if (worst === undefined || RANK[h.tone] < RANK[worst.tone]) worst = { tone: h.tone, at };
+    const at = newestRestorePointAt(machine);
+    const candidate = { tone: h.tone, at, since: machine.firstSnapshotAt, name: machine.displayName };
+    // One line has room for one verdict, so it is the weakest guarantee. Between machines that read
+    // the same, that is the one whose newest restore point is OLDEST — otherwise "7 h ago" beside a
+    // machine whose newest is 11 h old would promise more than the daemon can back up. A machine
+    // whose newest point is unknown ranks as the weakest of its tone.
+    const weaker =
+      worst === undefined ||
+      RANK[candidate.tone] < RANK[worst.tone] ||
+      (candidate.tone === worst.tone &&
+        (candidate.at === undefined
+          ? worst.at !== undefined
+          : worst.at !== undefined && Date.parse(candidate.at) < Date.parse(worst.at)));
+    if (weaker) worst = candidate;
   }
   if (worst === undefined) return undefined;
+  // `firstSnapshotAt` is never offered as the newest point: it dates a machine to its own seed.
+  const label =
+    worst.at !== undefined
+      ? `Restore point ${formatRelative(worst.at)}`
+      : worst.since !== undefined
+        ? `Recoverable since ${formatRelative(worst.since)}`
+        : 'No restore point yet';
+  const when = worst.at ?? worst.since;
   return {
     tone: worst.tone,
-    label: worst.at !== undefined ? `Restore point ${formatRelative(worst.at)}` : 'No restore point yet',
-    title: worst.at !== undefined ? formatAbsolute(worst.at) : 'This machine has never completed a backup.',
+    label,
+    // Name the machine: this daemon may run backups for several (homeserver itself AND the NAS it
+    // mounts), and the row's one line is about whichever is weakest.
+    title:
+      when !== undefined
+        ? `${worst.name}: ${formatAbsolute(when)}`
+        : `${worst.name}: this machine has never completed a backup.`,
   };
 }
 

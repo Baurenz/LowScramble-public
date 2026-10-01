@@ -10,6 +10,7 @@
 export {
   bridgeRestartWorthwhile,
   machineIsRecoverable,
+  newestRestorePointAt,
   overallStored,
   shortCommit,
 } from '../../../../packages/ipc/dist/guards.js';

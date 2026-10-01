@@ -121,3 +121,18 @@ systemctl --user daemon-reload
 
 Configuration, keystore and sync state stay in `~/.config/scramblesync/` — removing the service
 never touches them, and it never touches your files or your cloud data.
+
+## Mounting a Synology share for a machine backup (`nas-sshfs-readlink-shim.py`)
+
+A Synology's SFTP server answers `READLINK` only for real paths (`/volume1/<share>/…`), never the
+virtual `/<share>/…` paths sshfs sends, so **every symlink on a plain sshfs mount of it is
+unreadable** and a restic run over that mount ends `incomplete` for ever (verified live 2026-10-01:
+3,095 symlinks in one `node_modules/.bin`). The shim sits between sshfs and `ssh` and rewrites only
+those requests; file data never passes through it. Example mount unit (user scope, host-local):
+
+```
+ExecStart=/usr/bin/sshfs -f -o reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,idmap=user,BatchMode=yes,ssh_command=%h/git/LowScramble/packages/daemon/systemd/nas-sshfs-readlink-shim.py <user>@<nas>:/%I /mnt/nas/%I
+```
+
+`NAS_SFTP_REAL_ROOT` (default `/volume1`) names the real root; `NAS_SHIM_LOG=/path` logs one line
+per start/exit. It is Python on purpose — a systemd user manager's PATH never includes nvm's `node`.

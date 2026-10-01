@@ -645,7 +645,9 @@ void test('exit 3 explains itself in the terms of the platform that produced it'
   const linux = classifyResticExit({ code: 3, os: 'linux' });
   assert.ok(!linux.message.includes('VSS'), linux.message);
   assert.ok(!linux.message.includes('Windows'), linux.message);
-  assert.match(linux.message, /permission/i);
+  // No cause is asserted without evidence: with no restic error text to go on, the sentence stays
+  // neutral. The permission wording needs `errorSamples` that all say so — see the test below.
+  assert.doesNotMatch(linux.message, /permission/i);
 
   const windows = classifyResticExit({ code: 3, os: 'windows' });
   assert.match(windows.message, /VSS/);
@@ -1410,4 +1412,39 @@ void test('a lastRun claiming a snapshot on a failed run has the id stripped', (
   });
   assert.equal(doc.machineBackups[0]?.lastRun?.snapshotId, undefined);
   assert.equal(doc.machineBackups[0]?.lastRun?.errors, 3);
+});
+
+void test('exit 3 on a non-Windows machine names the cause restic reported, not the one the platform usually has', () => {
+  // Observed live 2026-10-01: 3,095 unreadable symlinks on the NAS machine were reported for two
+  // weeks as "no permission to open" — they were `readlink` ENOENT from a Synology SFTP mount.
+  const readlink = classifyResticExit({
+    code: 3,
+    os: 'linux',
+    errorSamples: [
+      'incomplete metadata for /mnt/nas/x/.bin/acorn: readlink /mnt/nas/x/.bin/acorn: no such file or directory',
+    ],
+  });
+  assert.equal(readlink.ok, true);
+  assert.equal(readlink.incomplete, true);
+  assert.match(readlink.message, /symbolic links/);
+  assert.doesNotMatch(readlink.message, /no permission/);
+
+  const denied = classifyResticExit({
+    code: 3,
+    os: 'linux',
+    errorSamples: ['open /etc/shadow: permission denied', 'lstat /root/x: permission denied'],
+  });
+  assert.match(denied.message, /no permission to open/);
+
+  // A mixed or unrecognised set states no cause at all: the sample is capped, so a confident cause
+  // drawn from some of the messages would be a guess about the rest.
+  for (const errorSamples of [
+    ['open /a: permission denied', 'readlink /b: no such file or directory'],
+    ['something restic has never said before'],
+    [],
+  ]) {
+    const neutral = classifyResticExit({ code: 3, os: 'linux', errorSamples });
+    assert.doesNotMatch(neutral.message, /no permission|symbolic links/, neutral.message);
+  }
+  assert.doesNotMatch(classifyResticExit({ code: 3, os: 'linux' }).message, /no permission/);
 });

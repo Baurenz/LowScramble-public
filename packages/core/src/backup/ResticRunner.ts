@@ -728,6 +728,24 @@ export interface ResticExitVerdict {
 }
 
 /**
+ * Name why files could not be read, from what restic actually said — or say nothing specific.
+ *
+ * Only a cause that EVERY sampled message agrees on is stated. A mixed or unrecognised set gets the
+ * neutral sentence, because the sample is capped and a confident cause drawn from some of the
+ * messages would be a guess about the rest.
+ */
+export function describeUnreadableCause(samples: readonly string[] | undefined): string {
+  const texts = samples ?? [];
+  const permission = (t: string): boolean => /permission denied|operation not permitted|EACCES|EPERM/i.test(t);
+  const readlink = (t: string): boolean => /readlink/i.test(t);
+  if (texts.length > 0 && texts.every(permission)) return 'files the backup user has no permission to open';
+  if (texts.length > 0 && texts.every(readlink)) {
+    return 'symbolic links whose target the file system would not report (a mount that cannot answer readlink)';
+  }
+  return 'the paths are listed beside the count';
+}
+
+/**
  * Turn an exit code plus restic's own last words into a verdict.
  *
  * The important arm is exit 3: restic created the snapshot and merely warns that something was
@@ -758,6 +776,16 @@ export function classifyResticExit(input: {
    * is not lockable content at all — see {@link WINDOWS_PROFILE_UNREADABLE_PATHS}.
    */
   useFsSnapshot?: boolean;
+  /**
+   * restic's own words for the first few paths it could not read (the `error.message` of each
+   * `error` line), so the verdict names the cause it actually saw instead of the one the platform
+   * usually has. Observed live 2026-10-01: the NAS machine reported 3,095 unreadable files as "files
+   * the backup user has no permission to open" for two weeks, when every one was a symlink the
+   * Synology SFTP server could not answer `readlink` for (`incomplete metadata for <p>: readlink
+   * <p>: no such file or directory`). A wrong cause is worse than none — nobody investigates a
+   * permission problem that is a transport bug.
+   */
+  errorSamples?: readonly string[];
 }): ResticExitVerdict {
   if (input.spawnFailed === true) {
     return { ok: false, incomplete: false, failure: 'spawn-failed', message: 'restic could not be started.' };
@@ -772,8 +800,8 @@ export function classifyResticExit(input: {
         ok: true,
         incomplete: true,
         message: !onWindows
-          ? 'Restore point created, but some files could not be read — files the backup user has ' +
-            'no permission to open. Everything readable is in the restore point.'
+          ? `Restore point created, but some files could not be read — ${describeUnreadableCause(input.errorSamples)}. ` +
+            'Everything readable is in the restore point.'
           : input.useFsSnapshot === true
             ? 'Restore point created. A few paths could not be read even with a VSS snapshot — ' +
               'those are placeholders with no content behind them, not files being withheld. ' +
@@ -1051,6 +1079,7 @@ export class ResticRunner {
     let filesDone = 0;
     let bytesDone = 0;
     const unreadable: string[] = [];
+    const errorTexts: string[] = [];
 
     const emit = (progress: MachineBackupProgress): void => {
       try {
@@ -1093,6 +1122,7 @@ export class ResticRunner {
         case 'error':
           errors += 1;
           if (unreadable.length < UNREADABLE_SAMPLE_LIMIT) unreadable.push(message.item ?? message.message);
+          if (errorTexts.length < UNREADABLE_SAMPLE_LIMIT) errorTexts.push(message.message);
           return;
         case 'summary':
           snapshotId = message.snapshotId ?? snapshotId;
@@ -1132,6 +1162,7 @@ export class ResticRunner {
         ...(options.args.useFsSnapshot !== undefined ? { useFsSnapshot: options.args.useFsSnapshot } : {}),
         ...(exitMessage !== undefined ? { exitMessage } : {}),
         ...(outcome.spawnError !== undefined ? { spawnFailed: true } : {}),
+        errorSamples: errorTexts,
       });
       // A stop that lands after restic has already committed its snapshot LOST the race, and the
       // snapshot is real. Reporting such a run as "stopped" would hide a restore point that

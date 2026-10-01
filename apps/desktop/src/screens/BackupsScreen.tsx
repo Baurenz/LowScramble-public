@@ -10,6 +10,7 @@ import { Panel } from '@/components/primitives/Panel';
 import { TopBar } from '@/components/shell/TopBar';
 import { api } from '@/lib/api';
 import { formatBytes, formatCount, formatRelative, joinMeta } from '@/lib/format';
+import { newestRestorePointAt } from '@/lib/ipcGuards';
 import { useAppStore, type Tone } from '@/store/useAppStore';
 import { cn } from '@/lib/utils';
 import type { DeviceCandidate } from '../../electron/bridge-api';
@@ -83,7 +84,12 @@ export function healthOf(
     };
   }
 
-  const at = machine.latestRestorePoint?.at ?? machine.firstSnapshotAt;
+  // `undefined` means "the status cannot say" — NOT "old". `firstSnapshotAt` used to stand in here,
+  // and it is the day the machine FIRST became recoverable: a machine nobody had opened since the
+  // daemon started (the daemon only lists a repository on request) read "Backup has stopped" fifteen
+  // days after its seed, beside a run that had finished that morning. Staleness is only ever judged
+  // from a date that really is the newest restore point's.
+  const at = newestRestorePointAt(machine);
   const ageHours = at !== undefined ? (now - Date.parse(at)) / 3_600_000 : undefined;
   if (ageHours !== undefined && ageHours > BROKEN_AFTER_HOURS) {
     return {
@@ -113,7 +119,10 @@ export function healthOf(
   return {
     tone: 'ok',
     headline: 'Protected',
-    detail: `Newest restore point ${formatRelative(at)}.`,
+    detail:
+      at !== undefined
+        ? `Newest restore point ${formatRelative(at)}.`
+        : `Recoverable since ${formatRelative(machine.firstSnapshotAt)}.`,
   };
 }
 

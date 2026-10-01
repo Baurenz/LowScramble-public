@@ -49,6 +49,40 @@ export function machineIsRecoverable(machine: MachineBackupStatus | undefined): 
 }
 
 /**
+ * When this machine's NEWEST restore point was taken, as far as the status itself can say — or
+ * `undefined` when it cannot say.
+ *
+ * `latestRestorePoint` alone is not enough, and the gap bit for real on 2026-10-01: the daemon only
+ * lists a repository on an explicit `backup.restorePoints` (a status poll must never queue a
+ * `restic snapshots` behind real transfers on the one bridge — ADR-0011), so a machine nobody has
+ * opened since the daemon started has NO `latestRestorePoint` at all. The device switcher then fell
+ * back to `firstSnapshotAt` — the day the machine first became recoverable — and showed the NAS as
+ * "Restore point 16 Sept", red, "Backup has stopped", fifteen days after its seed, with a run that
+ * had finished that morning.
+ *
+ * The status already carries the answer: a run that ended with a `snapshotId` created that snapshot
+ * at its own start (restic stamps the snapshot when the backup begins — `startedAt`), `ok` or merely
+ * `incomplete`. The later of the two sources wins, because a cached list can be older than the run
+ * that finished after it was taken.
+ *
+ * Deliberately NOT a fallback to `firstSnapshotAt`: that is a lower bound on how long the machine
+ * has been recoverable, never the age of its newest point, and a caller that needs it must say so in
+ * different words ("Recoverable since …").
+ */
+export function newestRestorePointAt(machine: MachineBackupStatus | undefined): string | undefined {
+  if (machine === undefined) return undefined;
+  const fromList = machine.latestRestorePoint?.at;
+  const run = machine.lastRun;
+  const fromRun = run?.snapshotId !== undefined ? run.startedAt : undefined;
+  const a = fromList !== undefined ? Date.parse(fromList) : NaN;
+  const b = fromRun !== undefined ? Date.parse(fromRun) : NaN;
+  if (Number.isNaN(a) && Number.isNaN(b)) return undefined;
+  if (Number.isNaN(b)) return fromList;
+  if (Number.isNaN(a)) return fromRun;
+  return b > a ? fromRun : fromList;
+}
+
+/**
  * Validate an untrusted value into a {@link BuildStamp}, or `undefined`.
  *
  * The daemon and the desktop shell both read their stamp back out of a JSON file on disk that a

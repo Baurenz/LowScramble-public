@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseBuildStamp, shortCommit } from './guards.js';
+import { newestRestorePointAt, parseBuildStamp, shortCommit } from './guards.js';
+import type { MachineBackupStatus } from './index.js';
 
 const REAL = { commit: '4454c3f75a1f2beedfaaf9576f865610eaae045f', builtAt: '2026-08-21T00:57:44.125Z' };
 
@@ -51,4 +52,69 @@ test('shortCommit abbreviates a sha but passes `unknown` through whole', () => {
 
 test('shortCommit does not fold `dirty` into the sha — a suffix would end up in `git show`', () => {
   assert.equal(shortCommit({ ...REAL, dirty: true }), '4454c3f');
+});
+
+// ── newestRestorePointAt ─────────────────────────────────────────────────────
+
+/** A machine as the daemon reports it, with only the fields this helper reads. */
+function machine(over: Record<string, unknown>): MachineBackupStatus {
+  return { protection: 'protected', ...over } as unknown as MachineBackupStatus;
+}
+
+test('newestRestorePointAt: the NAS shape seen live 2026-10-01 — no list, a finished run — dates from the run', () => {
+  // `latestRestorePoint` ABSENT (nobody had opened the machine since the daemon started),
+  // `firstSnapshotAt` fifteen days old, and a run that had finished that morning. The old fallback
+  // answered the first-ever snapshot's date and the switcher went red with "Backup has stopped".
+  const nas = machine({
+    firstSnapshotAt: '2026-09-16T15:43:52.355Z',
+    lastRun: {
+      ok: true,
+      phase: 'done',
+      startedAt: '2026-09-30T15:19:14.561Z',
+      finishedAt: '2026-09-30T19:26:25.864Z',
+      snapshotId: '87dce01a',
+    },
+  });
+  assert.equal(newestRestorePointAt(nas), '2026-09-30T15:19:14.561Z');
+});
+
+test('newestRestorePointAt: an INCOMPLETE run still made a snapshot, so it counts', () => {
+  const m = machine({
+    lastRun: { ok: true, incomplete: true, startedAt: '2026-09-30T10:57:27.220Z', snapshotId: 'c3c12d15' },
+  });
+  assert.equal(newestRestorePointAt(m), '2026-09-30T10:57:27.220Z');
+});
+
+test('newestRestorePointAt: a run that made no snapshot (stopped, failed, braked) is not a restore point', () => {
+  const m = machine({
+    firstSnapshotAt: '2026-09-16T15:43:52.355Z',
+    lastRun: { ok: false, startedAt: '2026-09-30T15:19:14.561Z' },
+  });
+  // Unknown — NOT firstSnapshotAt. A caller must say "Recoverable since", not "newest".
+  assert.equal(newestRestorePointAt(m), undefined);
+});
+
+test('newestRestorePointAt: the later of the cached list and the last run wins', () => {
+  const listed = { at: '2026-09-29T10:00:00.000Z' };
+  const staleList = machine({
+    latestRestorePoint: listed,
+    lastRun: { ok: true, startedAt: '2026-09-30T10:00:00.000Z', snapshotId: 'x' },
+  });
+  assert.equal(newestRestorePointAt(staleList), '2026-09-30T10:00:00.000Z');
+
+  const freshList = machine({
+    latestRestorePoint: { at: '2026-09-30T20:00:00.000Z' },
+    lastRun: { ok: true, startedAt: '2026-09-30T10:00:00.000Z', snapshotId: 'x' },
+  });
+  assert.equal(newestRestorePointAt(freshList), '2026-09-30T20:00:00.000Z');
+});
+
+test('newestRestorePointAt: nothing known is undefined, and a garbage timestamp never wins', () => {
+  assert.equal(newestRestorePointAt(undefined), undefined);
+  assert.equal(newestRestorePointAt(machine({ firstSnapshotAt: '2026-09-16T15:43:52.355Z' })), undefined);
+  const m = machine({
+    latestRestorePoint: { at: '2026-09-30T20:00:00.000Z' },
+    lastRun: { ok: true, startedAt: 'not-a-date', snapshotId: 'x' },
+  });
+  assert.equal(newestRestorePointAt(m), '2026-09-30T20:00:00.000Z');
 });
