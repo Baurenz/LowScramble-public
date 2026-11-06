@@ -30,6 +30,9 @@
  *   reopened, and would sit there until someone noticed. Instead the pair is paused until
  *   `quotaResumeAt()` and resumes by itself. (Found live 2026-07-27 on a 113 GB first sync, which
  *   is 1.6 days of quota and therefore *certain* to hit the wall.)
+ * - **A Scramble outage is a clock too.** While `upstreamDown()` is true nothing is launched, and a
+ *   run that fails anyway does not consume the give-up budget. Without this a 4 h 40 min outage
+ *   (2026-10-21) parked a folder after 8 failures, and it stayed parked after Scramble recovered.
  *
  * ## Time
  *
@@ -115,6 +118,17 @@ export interface SchedulerOptions {
    * the answer.
    */
   stagedBudgetFor?: (pair: FolderPair, vaultId: string) => StagedLaunch;
+  /**
+   * Whether Scramble's own API is known to be down right now. Default: never.
+   *
+   * While true, due pairs are not launched (each would pay for a doomed rclone start and a "sync
+   * failed" notification) and a run that still fails is **not counted** against
+   * {@link maxConsecutiveFailures}. The daemon answers it from the bridge's `upstream-down`
+   * condition, so the scheduler stays ignorant of probes and bridges.
+   */
+  upstreamDown?: () => boolean;
+  /** How long a pair waits before the next look while the upstream is down. Default 60 (seconds). */
+  upstreamRetrySeconds?: number;
   now?: () => number;
   /** Injectable timer so tests can drive ticks by hand. */
   setTimer?: (fn: () => void, ms: number) => NodeJS.Timeout;
@@ -165,6 +179,8 @@ export class Scheduler {
   readonly #maxConsecutiveFailures: number;
   readonly #quotaResumeAt: (now: number) => number;
   readonly #stagedBudgetFor: (pair: FolderPair, vaultId: string) => StagedLaunch;
+  readonly #upstreamDown: () => boolean;
+  readonly #upstreamRetryMs: number;
   readonly #now: () => number;
   readonly #setTimer: (fn: () => void, ms: number) => NodeJS.Timeout;
   readonly #clearTimer: (handle: NodeJS.Timeout) => void;
@@ -186,6 +202,8 @@ export class Scheduler {
     this.#maxConsecutiveFailures = options.maxConsecutiveFailures ?? 8;
     this.#quotaResumeAt = options.quotaResumeAt ?? ((now) => now + 3_600_000);
     this.#stagedBudgetFor = options.stagedBudgetFor ?? ((): StagedLaunch => ({ kind: 'uncapped' }));
+    this.#upstreamDown = options.upstreamDown ?? ((): boolean => false);
+    this.#upstreamRetryMs = Math.max(1, options.upstreamRetrySeconds ?? 60) * 1_000;
     this.#now = options.now ?? (() => Date.now());
     this.#setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.#clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle));
@@ -373,6 +391,13 @@ export class Scheduler {
             delete state.quotaPausedUntil;
           }
           if (now < state.dueAt) continue;
+          if (this.#upstreamDown()) {
+            // Scramble's API is down: a launch now is a certain failure. Look again soon rather
+            // than a whole interval out (a backup vault may be hourly), jittered so every pair
+            // does not wake in the same tick the moment the API returns. Nothing is counted.
+            state.dueAt = now + this.#jittered(this.#upstreamRetryMs);
+            continue;
+          }
           if (this.#engine.isBusy(pair.id)) {
             // Previous run still going: re-arm one interval out, do not queue a second job.
             state.dueAt = now + this.#jittered(interval * 1_000);
@@ -461,6 +486,14 @@ export class Scheduler {
       // Only an explicit user action clears this; retrying costs two full listings and achieves
       // nothing, so stop trying and let the GUI surface `needsResync`.
       state.parked = true;
+      return;
+    }
+    if (this.#upstreamDown()) {
+      // The run died while Scramble's own API was answering 5xx. Nothing here is the pair's fault
+      // and nothing about retrying less often would help: spending the give-up budget would park
+      // it (measured 2026-10-21: 8 failures in 23 minutes of a 4 h 40 min outage) and it would
+      // then sit parked after Scramble came back, until someone noticed.
+      state.dueAt = this.#now() + this.#jittered(this.#upstreamRetryMs);
       return;
     }
     state.consecutiveFailures += 1;

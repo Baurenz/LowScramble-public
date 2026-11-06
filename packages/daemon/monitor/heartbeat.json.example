@@ -1,0 +1,6 @@
+{
+  "targets": [
+    { "url": "http://100.x.y.z:47434/v1/heartbeat", "token": "<64 hex chars: openssl rand -hex 32>" },
+    { "url": "http://100.a.b.c:47434/v1/heartbeat", "token": "<64 hex chars: openssl rand -hex 32>" }
+  ]
+}

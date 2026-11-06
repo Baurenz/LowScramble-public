@@ -82,13 +82,23 @@ def main() -> int:
     raw = False
     try:
         while True:
+            # Wake on sshfs data OR every 5 s to check our ssh child. If `ssh` dies (connect timeout
+            # at boot, found live 2026-10-12: mount hung ~38 h, 45 tasks in D state) while we keep
+            # waiting here, WE hold the last open copy of fd 1 (sshfs's reply socket, `ssh` inherited
+            # the other), so sshfs never sees EOF, never reconnects and systemd never restarts it.
+            # Leaving closes fd 1 -> sshfs gets EOF -> its `reconnect` / `Restart=on-failure` take over.
+            ready, _, _ = select.select([0], [], [], 5.0)
+            if child.poll() is not None:
+                log('ssh child exited (%s), leaving so sshfs sees EOF' % (child.returncode,))
+                break
+            if not ready:
+                continue
             try:
                 chunk = os.read(0, 1 << 16)
             except BlockingIOError:
                 # sshfs hands us a NON-BLOCKING socketpair, with fd 0 and fd 1 one and the same open
                 # file description (so `ssh`, which inherits fd 1, shares the flag). Wait, don't die:
                 # found live 2026-10-01 as "remote host has disconnected" a few seconds after INIT.
-                select.select([0], [], [])
                 continue
             if not chunk:
                 log('stdin EOF')

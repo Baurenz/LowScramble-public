@@ -119,7 +119,10 @@ export function LoginScreen(): React.JSX.Element {
               inputMode="numeric"
               autoFocus
               placeholder="123456"
-              hint={`Sent to ${email.trim()}.`}
+              // `scramble-cli` only prints "2FA Code:" - it never says WHERE the code comes from, and
+              // an account can use an authenticator app instead of mail. Claiming "Sent to <email>"
+              // was wrong for exactly that account (reported 2026-10-02), so say only what is true.
+              hint="The 6-digit code for your Scramble account - from your authenticator app, or the one Scramble sent you."
             />
             {error !== undefined ? <ErrorNotice error={error} /> : null}
             <Button className="w-full" size="sm" disabled={busy || code.trim() === ''} onClick={() => void verify()}>
@@ -137,7 +140,7 @@ export function LoginScreen(): React.JSX.Element {
                 setError(undefined);
               }}
             >
-              <ArrowLeft className="size-3" /> Use a different account
+              <ArrowLeft className="size-3" /> Back
             </Button>
           </div>
         )}

@@ -61,7 +61,12 @@ export type BridgeConditionInfo =
   | 'auth-failed'
   | 'logged-out'
   | 'degraded'
-  | 'crash-loop';
+  | 'crash-loop'
+  /**
+   * The bridge is fine; Scramble's own API is answering 5xx. Nothing on this device can fix it and a
+   * restart cannot help, so a client must not offer one.
+   */
+  | 'upstream-down';
 
 export interface BridgeInfo {
   running: boolean;

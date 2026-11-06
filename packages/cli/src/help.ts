@@ -33,6 +33,8 @@ const GENERAL = (c: Colors): string =>
     '  conflicts resolve <vaultId> <pairId> <path> --keep local|remote',
     `  activity [-n ${DEFAULT_ACTIVITY_LIMIT}] [-f]                          recent activity; -f follows the live event stream`,
     '  settings get | settings set <key> <value>    device settings',
+    '  verify <machine> --passphrase-file <path>      prove a machine\'s restore points are readable + intact (restic check slice + sample restore)',
+    '  restore <machine> --to <host> --disk /dev/sda  rebuild a whole machine from a restore point (see `restore --help`)',
     '',
     c.bold('GLOBAL OPTIONS'),
     '  --json                 machine-readable output (newline-delimited JSON when following)',
@@ -73,7 +75,30 @@ const conflictsHelp = (c: Colors): string =>
     `  ${c.dim('Exit code 1 when any conflict is listed, so a cron wrapper can alert on it.')}`,
   ].join('\n');
 
+const RESTORE_HELP = (c: Colors): string =>
+  [
+    `${c.bold('lowscramble restore')} — rebuild a whole machine from one of its restore points`,
+    '',
+    c.bold('USAGE'),
+    '  lowscramble restore <machine> --to <local|[user@]host> --disk /dev/sda',
+    '      [--snapshot latest|<id>] (--passphrase-file <path> | --passphrase-from <host:path>)',
+    '      [--yes-erase /dev/sda] [--sudo] [--no-reboot] [--source-disk sda] [--repo machine-backups/<name>]',
+    '',
+    c.bold('WHAT IT DOES'),
+    '  The machine being restored (the TARGET) must be booted into a rescue/live system — never its own',
+    '  installed one. This command opens a tunnel from THIS machine\'s signed-in Scramble bridge to the',
+    '  target, so the target needs no login. It then ERASES the named disk, recreates the partition table,',
+    '  boot code, boot partitions and filesystems (original UUIDs) from the restore point, restores every',
+    '  file, and reboots into the result. Needs this machine\'s daemon running and signed in.',
+    '',
+    c.bold('SAFE BY DEFAULT'),
+    '  Without --yes-erase it only PRINTS the plan and touches nothing. --yes-erase must repeat the disk',
+    '  exactly. The passphrase is read from the file/host you name and is never printed or put in argv.',
+    '  If the daemon here uses the encrypted-file keystore, export SCRAMBLESYNC_KEYSTORE_PASSPHRASE.',
+  ].join('\n');
+
 const TOPICS: Record<string, (c: Colors) => string> = {
+  restore: RESTORE_HELP,
   vault: (c) =>
     [
       c.bold('lowscramble vault') + ' — a vault is the crypto/keying unit: one client-side-encrypted',

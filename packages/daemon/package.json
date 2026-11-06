@@ -1,6 +1,6 @@
 {
   "name": "@lowscramble/daemon",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -10,7 +10,8 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "tsc -b && node --test \"dist/**/*.test.js\"",
-    "start": "node ./dist/index.js"
+    "start": "node ./dist/index.js",
+    "monitor": "node ./dist/monitorMain.js"
   },
   "dependencies": {
     "@lowscramble/core": "*",

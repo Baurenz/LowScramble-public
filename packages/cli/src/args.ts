@@ -74,7 +74,52 @@ export type CommandPlan =
     }
   | { kind: 'activity'; limit: number }
   | { kind: 'settings.get' }
-  | { kind: 'settings.set'; patch: DeviceSettingsPatch };
+  | { kind: 'settings.set'; patch: DeviceSettingsPatch }
+  | RestorePlan
+  | VerifyPlan;
+
+/**
+ * `lowscramble restore` — rebuild a whole machine onto a disk on another machine from one of its
+ * restore points. Parsed here (pure); executed by `restore.ts`, which is the only place that opens
+ * an ssh connection.
+ */
+/**
+ * `lowscramble verify` — prove a machine's restore points are readable and intact, from here:
+ * `restic check --read-data-subset=K/N` (really downloads and decrypts that slice of the repository)
+ * plus a verified restore of a few sample paths. Needs the repository passphrase, nothing else.
+ */
+export interface VerifyPlan {
+  kind: 'verify';
+  machine: string;
+  repo: string;
+  /** `K/N` — check slice K of N. */
+  subset: string;
+  samples: string[];
+  passphraseFile?: string;
+  passphraseFrom?: string;
+  /** Scratch directory for the sample restore (deleted afterwards). */
+  tmpDir?: string;
+}
+
+export interface RestorePlan {
+  kind: 'restore';
+  /** `lowcontabo` → repository `machine-backups/lowcontabo-linux`, unless {@link repo} is given. */
+  machine: string;
+  repo: string;
+  /** `local`, or `[user@]host` reached over ssh while it runs a rescue system. */
+  to: string;
+  snapshot: string;
+  disk: string;
+  sourceDisk?: string;
+  passphraseFile?: string;
+  /** `host:path` — fetched with `ssh host cat path`, e.g. an escrow copy on another machine. */
+  passphraseFrom?: string;
+  sudo: boolean;
+  reboot: boolean;
+  includes: string[];
+  /** Must equal {@link disk} for anything to be erased. Absent = print the plan and stop. */
+  yesErase?: string;
+}
 
 export interface Cli {
   plan: CommandPlan;
@@ -102,6 +147,20 @@ const OPTION_CONFIG = {
   keep: { type: 'string' },
   choice: { type: 'string' },
   'delete-remote': { type: 'boolean' },
+  to: { type: 'string' },
+  subset: { type: 'string' },
+  sample: { type: 'string', multiple: true },
+  tmp: { type: 'string' },
+  snapshot: { type: 'string' },
+  disk: { type: 'string' },
+  'source-disk': { type: 'string' },
+  repo: { type: 'string' },
+  'passphrase-file': { type: 'string' },
+  'passphrase-from': { type: 'string' },
+  sudo: { type: 'boolean' },
+  'no-reboot': { type: 'boolean' },
+  include: { type: 'string', multiple: true },
+  'yes-erase': { type: 'string' },
   color: { type: 'boolean' },
   'no-color': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
@@ -121,6 +180,20 @@ interface RawOptions {
   keep?: string | undefined;
   choice?: string | undefined;
   'delete-remote'?: boolean | undefined;
+  to?: string | undefined;
+  subset?: string | undefined;
+  sample?: string[] | undefined;
+  tmp?: string | undefined;
+  snapshot?: string | undefined;
+  disk?: string | undefined;
+  'source-disk'?: string | undefined;
+  repo?: string | undefined;
+  'passphrase-file'?: string | undefined;
+  'passphrase-from'?: string | undefined;
+  sudo?: boolean | undefined;
+  'no-reboot'?: boolean | undefined;
+  include?: string[] | undefined;
+  'yes-erase'?: string | undefined;
   /** ADR-0014: opt in to our own crypt layer on top of Scramble's end-to-end encryption. */
   'encrypt-with-passphrase'?: boolean | undefined;
   color?: boolean | undefined;
@@ -327,6 +400,8 @@ const U = {
   conflictResolve: 'lowscramble conflicts resolve <vaultId> <pairId> <path> --keep local|remote',
   activity: 'lowscramble activity [-n 50] [-f]',
   settingsSet: 'lowscramble settings set <key> <value>',
+  restore:
+    'lowscramble restore <machine> --to <local|[user@]host> --disk /dev/sda [--snapshot latest|<id>] (--passphrase-file <path> | --passphrase-from <host:path>) [--yes-erase /dev/sda]',
 } as const;
 
 /** Parse `argv` (without node/script) into a plan. Throws {@link UsageError} on anything invalid. */
@@ -397,6 +472,12 @@ export function parseCli(argv: readonly string[], ctx: ParseContext): Cli {
 
     case 'settings':
       return { plan: planSettings(rest), global };
+
+    case 'restore':
+      return { plan: planRestore(rest, values), global };
+
+    case 'verify':
+      return { plan: planVerify(rest, values), global };
 
     default:
       throw new UsageError(`unknown command "${command}"`, 'run `lowscramble --help` for the command list');
@@ -619,4 +700,85 @@ function planSettings(rest: readonly string[]): CommandPlan {
     default:
       throw new UsageError(`unknown "settings" subcommand "${sub}"`, 'expected: get | set');
   }
+}
+
+function planVerify(rest: readonly string[], o: RawOptions): CommandPlan {
+  const usage = 'lowscramble verify <machine> (--passphrase-file <path> | --passphrase-from <host:path>) [--subset 1/20] [--sample /etc] [--tmp <dir>]';
+  const machine = arg(rest, 0, 'machine', usage);
+  noExtra(rest, 1, usage);
+  const repo = o.repo ?? `machine-backups/${/-(linux|windows|nas)$/.test(machine) ? machine : `${machine}-linux`}`;
+  if (!/^machine-backups\/[a-z0-9][a-z0-9_-]{0,63}$/.test(repo)) throw new UsageError(`"${repo}" is not a machine-backups/<name> repository path`, `usage: ${usage}`);
+  const subset = o.subset ?? '1/50';
+  const m = /^(\d{1,4})\/(\d{1,4})$/.exec(subset);
+  if (m === null || Number(m[1]) < 1 || Number(m[1]) > Number(m[2]) || Number(m[2]) > 256) throw new UsageError('--subset must look like K/N with 1 <= K <= N <= 256 (restic limit), e.g. 3/50', `usage: ${usage}`);
+  if ((o['passphrase-file'] === undefined) === (o['passphrase-from'] === undefined)) {
+    throw new UsageError('give the repository passphrase exactly one way: --passphrase-file <path> or --passphrase-from <host:path>', 'it is read from there and never printed or passed as an argument');
+  }
+  const from = o['passphrase-from'];
+  if (from !== undefined && !/^[A-Za-z0-9_.@-]{1,64}:[A-Za-z0-9_.~\/-]{1,200}$/.test(from)) throw new UsageError('--passphrase-from must look like host:path');
+  const samples = o.sample ?? ['/etc'];
+  for (const sp of samples) if (!/^\/[A-Za-z0-9_.\/-]{1,200}$/.test(sp) || sp.split('/').includes('..')) throw new UsageError(`--sample "${sp}" must be a plain absolute path`);
+  return {
+    kind: 'verify',
+    machine,
+    repo,
+    subset,
+    samples,
+    ...(o['passphrase-file'] !== undefined ? { passphraseFile: o['passphrase-file'] } : {}),
+    ...(from !== undefined ? { passphraseFrom: from } : {}),
+    ...(o.tmp !== undefined ? { tmpDir: o.tmp } : {}),
+  };
+}
+
+const RESTORE_TARGET = /^(local|([A-Za-z0-9_.-]{1,32}@)?[A-Za-z0-9_.:-]{1,253})$/;
+
+function planRestore(rest: readonly string[], o: RawOptions): CommandPlan {
+  const machine = arg(rest, 0, 'machine', U.restore);
+  noExtra(rest, 1, U.restore);
+  const to = o.to;
+  if (to === undefined || !RESTORE_TARGET.test(to)) {
+    throw new UsageError('--to is required: "local" or [user@]host of the machine being restored (booted into a rescue system)', `usage: ${U.restore}`);
+  }
+  const disk = o.disk;
+  if (disk === undefined || !/^\/dev\/[A-Za-z0-9_.-]{1,64}$/.test(disk)) {
+    throw new UsageError('--disk is required: the WHOLE disk to rebuild on the target, e.g. /dev/sda', `usage: ${U.restore}`);
+  }
+  const repo = o.repo ?? `machine-backups/${/-(linux|windows|nas)$/.test(machine) ? machine : `${machine}-linux`}`;
+  if (!/^machine-backups\/[a-z0-9][a-z0-9_-]{0,63}$/.test(repo)) {
+    throw new UsageError(`"${repo}" is not a machine-backups/<name> repository path`, `usage: ${U.restore}`);
+  }
+  const snapshot = o.snapshot ?? 'latest';
+  if (snapshot !== 'latest' && !/^[0-9a-f]{8,64}$/.test(snapshot)) {
+    throw new UsageError('--snapshot must be "latest" or a hex snapshot id', `usage: ${U.restore}`);
+  }
+  if ((o['passphrase-file'] === undefined) === (o['passphrase-from'] === undefined)) {
+    throw new UsageError(
+      'give the repository passphrase exactly one way: --passphrase-file <path> or --passphrase-from <host:path>',
+      'the passphrase is read from there and never printed; it cannot be passed as an argument',
+    );
+  }
+  const from = o['passphrase-from'];
+  if (from !== undefined && !/^[A-Za-z0-9_.@-]{1,64}:[A-Za-z0-9_.~\/-]{1,200}$/.test(from)) {
+    throw new UsageError('--passphrase-from must look like host:path (e.g. a headless Linux server:.config/scramblesync/escrow/x.env)');
+  }
+  const yesErase = o['yes-erase'];
+  if (yesErase !== undefined && yesErase !== disk) {
+    throw new UsageError(`--yes-erase must repeat the disk exactly (${disk}), got "${yesErase}"`, 'this is the guard that stops a typo from erasing the wrong disk');
+  }
+  const sourceDisk = o['source-disk'];
+  return {
+    kind: 'restore',
+    machine,
+    repo,
+    to,
+    snapshot,
+    disk,
+    ...(sourceDisk !== undefined ? { sourceDisk } : {}),
+    ...(o['passphrase-file'] !== undefined ? { passphraseFile: o['passphrase-file'] } : {}),
+    ...(from !== undefined ? { passphraseFrom: from } : {}),
+    sudo: o.sudo === true,
+    reboot: o['no-reboot'] !== true,
+    includes: o.include ?? [],
+    ...(yesErase !== undefined ? { yesErase } : {}),
+  };
 }

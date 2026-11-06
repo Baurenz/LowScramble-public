@@ -8,7 +8,7 @@ import { assetPath } from './paths.js';
  * nothing is broken. Without it a declined run fell through to `idle`, and the tray said
  * "everything in sync" while the dashboard said "Waiting on you" — reported from a screenshot.
  */
-export type TrayState = 'idle' | 'syncing' | 'attention' | 'error' | 'disconnected';
+export type TrayState = 'idle' | 'syncing' | 'attention' | 'error' | 'disconnected' | 'upstream-down';
 
 export interface TrayActions {
   openDashboard(): void;
@@ -26,6 +26,10 @@ const LABELS: Record<TrayState, string> = {
   attention: 'Waiting on you',
   error: 'Attention needed',
   disconnected: 'Not connected to a daemon',
+  // Scramble's own API is answering 5xx. Not `error`: nothing on this device is broken, nobody must
+  // act, and the daemon resumes by itself — "Attention needed" sent the user looking for a fault
+  // that was not theirs (reported from a screenshot, 2026-10-21).
+  'upstream-down': 'Scramble Cloud is down — resumes by itself',
 };
 
 export class TrayController {
@@ -44,6 +48,11 @@ export class TrayController {
     // Left click toggles the dashboard; the context menu carries the real actions.
     this.tray.on('click', () => this.actions.toggleWindow());
     this.render();
+  }
+
+  /** The state currently shown (ignoring the Pause override), for callers that only re-assert when idle. */
+  current(): TrayState {
+    return this.state;
   }
 
   setState(state: TrayState, detail = ''): void {
@@ -122,7 +131,9 @@ export class TrayController {
     // `attention` has no asset of its own yet, and the fallback below is an EMPTY image — i.e. an
     // invisible tray icon, which is worse than a slightly wrong colour. Borrow `error`'s until one
     // is drawn: both mean "look at me", and the tooltip carries the real distinction in words.
-    const asset = state === 'attention' ? 'error' : state;
+    // `upstream-down` borrows the grey `disconnected` icon for the same reason: Scramble is
+    // unreachable, which is not the red "something here is broken".
+    const asset = state === 'attention' ? 'error' : state === 'upstream-down' ? 'disconnected' : state;
     const file =
       process.platform === 'darwin' ? assetPath('tray', 'trayTemplate.png') : assetPath('tray', `${asset}.png`);
     if (!existsSync(file)) {

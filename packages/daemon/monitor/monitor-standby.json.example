@@ -1,0 +1,17 @@
+{
+  "listen": "tailscale",
+  "port": 47434,
+  "role": "standby",
+  "primaryUrl": "http://100.x.y.z:47434",
+  "takeoverMinutes": 15,
+
+  "alert": {
+    "to": ["you@example.org"],
+    "from": "LowScramble <lowscramble@your-verified-domain.example>",
+    "staleHours": 36
+  },
+
+  "machines": [
+    { "name": "homeserver",     "token": "<64 hex chars: openssl rand -hex 32>", "offlineAfterHours": 2 }
+  ]
+}

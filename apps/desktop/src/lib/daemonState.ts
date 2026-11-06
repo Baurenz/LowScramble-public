@@ -64,6 +64,23 @@ export function summariseDaemon(
     case 'logged-out':
       return { tone: 'warn', label: 'Signed out', detail: 'The daemon has no usable Scramble session.', busy: false };
     case 'degraded':
+      // Scramble's own API is down: the one "degraded" nobody on this device can do anything about,
+      // and the one that heals by itself. Said plainly rather than as a fault with a to-do.
+      // Only when it is the SOLE issue: with a second one (rclone down, keystore locked) the header
+      // must not claim nothing is wrong here — fall through to the generic text, which leads with it.
+      if (status.bridge?.condition === 'upstream-down' && status.issues.length <= 1) {
+        // "Nothing is wrong on this device" would be false next to a conflict or a held folder that
+        // only the user can settle — those are not caused by the outage and are not cured by it ending.
+        const waitingOnYou = conflicts > 0 || pendingDecisions > 0;
+        return {
+          tone: 'warn',
+          label: 'Scramble is down',
+          detail: waitingOnYou
+            ? 'Scramble Cloud is not answering; syncing resumes by itself when it is back. A conflict or a held folder still needs your decision.'
+            : 'Scramble Cloud is not answering. Nothing is wrong on this device — syncing resumes by itself when it is back.',
+          busy: false,
+        };
+      }
       return {
         tone: 'warn',
         label: 'Degraded',
@@ -128,6 +145,8 @@ export function bridgeTone(status: DaemonStatus | undefined): Tone {
   if (bridge === undefined) return 'offline';
   if (!bridge.running) return 'offline';
   if (bridge.condition === 'starting' || bridge.condition === 'saturated') return 'sync';
+  // The bridge itself is fine; the cloud behind it is not. Amber, not the red of a broken bridge.
+  if (bridge.condition === 'upstream-down') return 'warn';
   return bridge.healthy ? 'ok' : 'error';
 }
 
@@ -146,6 +165,8 @@ export function bridgeLabel(status: DaemonStatus | undefined): string {
       return 'Wrong password';
     case 'logged-out':
       return 'Signed out';
+    case 'upstream-down':
+      return 'Scramble down';
     default:
       return bridge.healthy ? 'Healthy' : 'Unhealthy';
   }

@@ -764,11 +764,27 @@ export class SyncEngine {
       return undefined;
     }
 
-    if (verdict.kind === 'available') {
+    // Nothing to upload costs nothing, whatever the ledger says. `headroom(0)` still answers `wait`
+    // once the day's spend sits above the planning ceiling (a machine backup runs at ~97 %), so a
+    // folder with NOTHING to send was held as "does not fit" until the window reopened — found
+    // 2026-10-21: a zero-file plan on a quota hold. A hold is for a plan that would spend the
+    // allowance; an empty one is in sync.
+    //
+    // One exception, verified against rclone v1.74.4: a file changed on BOTH sides makes a bisync
+    // `--dry-run` report 0 bytes ("There was nothing to transfer") although the real run keeps both
+    // versions (`.conflict1`/`.conflict2`, on both sides) and moves real bytes. A predicted conflict
+    // therefore means the 0 is not a measurement, and the ledger's verdict stands.
+    const predictsConflicts = (pre.observations?.conflictPaths.length ?? 0) > 0;
+    if (verdict.kind === 'available' || (bytes === 0 && !predictsConflicts)) {
       // Claim the bytes before returning, so a job starting a moment later is measured against
       // what is really left rather than against what was left before this one began.
       quota.reserve?.(job.record.pairId, bytes);
-      if (bytes < this.#estimateThreshold) this.#cheapPairs.add(job.record.pairId);
+      // Only a day that really had room earns the skip. An empty plan waved through on an
+      // over-ceiling day proceeds, but must keep being measured: the skipped pre-flight is the only
+      // gate a later big change would meet, and that day has no room for it.
+      if (verdict.kind === 'available' && bytes < this.#estimateThreshold) {
+        this.#cheapPairs.add(job.record.pairId);
+      }
       return undefined;
     }
 
@@ -1268,6 +1284,16 @@ function gb(bytes: number): string {
  * without "here's the plan" is just an error message with extra steps.
  */
 function messageForPlan(plan: SyncPlan, kind: SyncJobKind): string {
+  if (plan.bytes === 0) {
+    // Only reachable for a predicted conflict: a bisync dry-run reports 0 bytes for a file changed
+    // on both sides, yet the real run keeps BOTH copies. "Would upload 0 GB … fits once the window
+    // rolls" is nonsense to read; say what is actually being waited for.
+    return (
+      `A file changed on both sides, so both copies will be kept — their size cannot be measured in advance, ` +
+      `and only ${gb(plan.remainingBytes)} of today's ${gb(plan.budgetBytes)} plan is left. ` +
+      `It runs once the daily window rolls.`
+    );
+  }
   const head =
     `This would upload ${gb(plan.bytes)} (${plan.files.toLocaleString('en')} files); ` +
     `${gb(plan.remainingBytes)} of today's ${gb(plan.budgetBytes)} plan is left`;

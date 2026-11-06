@@ -69,6 +69,7 @@ export type BridgeCondition =
   | 'auth-failed' //  401/403: our basic-auth credentials are wrong — restarting cannot help
   | 'logged-out' //   no Scramble session — the user must run `scramble-cli login`
   | 'degraded' //     answering, but with 5xx or an unexpected status
+  | 'upstream-down' // answering 5xx because Scramble's own API is — the bridge is fine, restarting cannot help
   | 'crash-loop'; //  the supervisor's breaker tripped
 
 /**
@@ -323,6 +324,64 @@ export async function probeBridge(input: BridgeProbeInput): Promise<BridgeProbe>
   return { kind: 'unexpected', status, detail: `HTTP ${String(status)}: ${body.trim()}` };
 }
 
+/** Where Scramble's API answers; a bare `GET` is enough to tell up from down. */
+export const DEFAULT_UPSTREAM_PROBE_URL = 'https://api.scramble.cloud/api/scramble.php';
+
+/**
+ * Whether Scramble's own API is up, asked directly rather than inferred from the bridge.
+ *
+ * `down` means the server answered with a 5xx. `unknown` is everything else that stops us getting
+ * an answer (no DNS, no route, TLS, timeout) and is **never** read as "Scramble is down": from here
+ * it cannot be told apart from our own network being down, and claiming an outage on Scramble's
+ * side would hide a problem the user can fix.
+ */
+export type UpstreamProbe =
+  | { kind: 'up'; status: number }
+  | { kind: 'down'; status: number }
+  | { kind: 'unknown'; detail: string };
+
+export interface UpstreamProbeInput {
+  /** Default {@link DEFAULT_UPSTREAM_PROBE_URL}. */
+  url?: string;
+  /** Default 5_000. */
+  timeoutMs?: number;
+  /** Injectable for tests. Defaults to the global `fetch`. */
+  fetchImpl?: typeof fetch;
+}
+
+/**
+ * One unauthenticated `GET` to Scramble's API. Sends no credentials, no cookies and no body, never
+ * follows a redirect, and never throws. It exists because the bridge cannot say why it answers 500:
+ * its WebDAV layer swallows the vendor's error before writing the response (see
+ * {@link classifyBridgeLogLine}), so an outage on Scramble's side and a wedged bridge look the same
+ * from the probe — and only one of them is cured by a restart.
+ */
+export async function probeUpstream(input: UpstreamProbeInput = {}): Promise<UpstreamProbe> {
+  const doFetch = input.fetchImpl ?? globalThis.fetch;
+  try {
+    const response = await doFetch(input.url ?? DEFAULT_UPSTREAM_PROBE_URL, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(input.timeoutMs ?? 5_000),
+    });
+    try {
+      await response.body?.cancel();
+    } catch {
+      /* already consumed or closed */
+    }
+    return response.status >= 500
+      ? { kind: 'down', status: response.status }
+      : { kind: 'up', status: response.status };
+  } catch (err) {
+    return { kind: 'unknown', detail: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** A ready-made `BridgeSupervisorOptions.upstreamProbe` for the real API. */
+export function createUpstreamProbe(input: UpstreamProbeInput = {}): () => Promise<UpstreamProbe> {
+  return () => probeUpstream(input);
+}
+
 /** How one probe outcome maps onto a condition, and whether restarting could plausibly fix it. */
 export interface ProbeVerdict {
   condition: BridgeCondition;
@@ -446,6 +505,20 @@ export interface BridgeSupervisorOptions {
    * in-flight transfers. Default 3.
    */
   serverErrorRestartThreshold?: number;
+  /**
+   * Ask Scramble's own API whether it is up. Consulted only when the bridge itself answers 5xx.
+   *
+   * Default: never asked, which reproduces the old behaviour exactly — a supervisor with no such
+   * signal must not start excusing real wedges. The daemon wires {@link createUpstreamProbe}.
+   *
+   * When it answers `down` the condition becomes `upstream-down` and the bridge is **not**
+   * restarted: the bridge is fine, a fresh one gets the same 5xx from the same API, and every
+   * restart throws away the connections and in-flight uploads of a working process. Measured
+   * 2026-10-21: a 4 h 40 min Scramble outage produced a restart roughly every 45 s (three 5xx
+   * probes, then a boot-time `unreachable`), and the folder it was syncing ran out of its
+   * give-up budget and was parked.
+   */
+  upstreamProbe?: () => Promise<UpstreamProbe>;
   /** Injectable for tests. */
   fetchImpl?: typeof fetch;
   /** Environment to inherit from. Default `process.env`. */
@@ -488,6 +561,7 @@ export class BridgeSupervisor extends EventEmitter<BridgeSupervisorEvents> {
     extraArgs: string[];
     prefixArgs: string[];
     stateHome: string | undefined;
+    upstreamProbe: (() => Promise<UpstreamProbe>) | undefined;
     fetchImpl: typeof fetch | undefined;
     baseEnv: NodeJS.ProcessEnv;
   };
@@ -533,6 +607,7 @@ export class BridgeSupervisor extends EventEmitter<BridgeSupervisorEvents> {
       maxConsecutiveSaturatedProbes: Math.max(1, options.maxConsecutiveSaturatedProbes ?? 20),
       stopGraceMs: options.stopGraceMs ?? 5_000,
       serverErrorRestartThreshold: Math.max(1, options.serverErrorRestartThreshold ?? 3),
+      upstreamProbe: options.upstreamProbe,
       fetchImpl: options.fetchImpl,
       baseEnv: options.baseEnv ?? process.env,
     };
@@ -743,8 +818,19 @@ export class BridgeSupervisor extends EventEmitter<BridgeSupervisorEvents> {
       healthCheckGraceMs: this.#opts.healthCheckGraceMs,
       stopGraceMs: this.#opts.stopGraceMs,
       healthCheck: async () => {
+        const pid = proc.pid;
         const probe = await this.probeOnce();
-        return this.#applyProbe(probe);
+        const upstream = await this.#askUpstream(probe);
+        // Asking Scramble can take seconds (its own timeout). A stop() or restart() in that window
+        // leaves a verdict about a process that is gone; applying it would paint "Scramble Cloud is
+        // not answering" over a stopped bridge until the next start().
+        if (this.#proc !== proc || this.#stopping !== null) return true;
+        // The child can also die ON ITS OWN in that window — and `SupervisedProcess` respawns into
+        // the same object, so the check above still passes. The exit handler has already said
+        // `unreachable` (or the crash-loop breaker has tripped); a late `down` must not repaint
+        // "nothing is wrong on this device" over a bridge that is dead or freshly respawned.
+        if (!proc.isRunning || proc.pid !== pid) return true;
+        return this.#applyProbe(probe, upstream);
       },
     });
 
@@ -770,6 +856,11 @@ export class BridgeSupervisor extends EventEmitter<BridgeSupervisorEvents> {
           }
         }
       }
+      // The text of `upstream-down` claims the bridge is fine. Once the process is gone that claim
+      // is false, and it would outlive the process in `status().lastError`.
+      if (this.#condition === 'upstream-down') {
+        this.#lastError = info.expected ? undefined : 'the bridge process exited';
+      }
       if (this.#condition !== 'logged-out' && this.#condition !== 'auth-failed') {
         this.#setCondition(info.expected ? 'stopped' : 'unreachable');
       }
@@ -790,7 +881,7 @@ export class BridgeSupervisor extends EventEmitter<BridgeSupervisorEvents> {
    * @returns what `SupervisedProcess` should treat as "healthy" — i.e. whether a restart is
    * *appropriate*, which is deliberately not the same question as whether the bridge is usable.
    */
-  #applyProbe(probe: BridgeProbe): boolean {
+  #applyProbe(probe: BridgeProbe, upstream?: UpstreamProbe): boolean {
     // A probe is async (`fetch`, up to `busyProbeTimeoutMs` — 30s by default, deliberately long
     // because a probe queues behind real transfers on the bridge's one core) and races the *other*
     // way `#condition` can change: a live stderr line (`classifyBridgeLogLine`, e.g.
@@ -860,6 +951,20 @@ export class BridgeSupervisor extends EventEmitter<BridgeSupervisorEvents> {
       return false;
     }
 
+    // The bridge answers 5xx and Scramble's own API says it is down: the bridge is working and has
+    // nothing to be repaired — see `BridgeSupervisorOptions.upstreamProbe`. Reported at once (the
+    // API's own answer is the evidence, no burst to tolerate), never restarted, and left standing
+    // until a probe is `ok` again, so the condition clears itself the moment Scramble does.
+    if ((probe.kind === 'server-error' || probe.kind === 'unexpected') && upstream?.kind === 'down') {
+      this.#consecutiveServerErrors = 0;
+      this.#consecutiveSaturated = 0;
+      this.#fail(
+        'upstream-down',
+        `Scramble Cloud is not answering (HTTP ${String(upstream.status)}) — nothing is wrong on this device, retrying`,
+      );
+      return true;
+    }
+
     // server-error / unexpected: tolerate a burst, restart a persistent one.
     this.#consecutiveSaturated = 0;
     this.#consecutiveServerErrors += 1;
@@ -881,7 +986,16 @@ export class BridgeSupervisor extends EventEmitter<BridgeSupervisorEvents> {
      * burn the upload quota they already spent. Only a bridge that was demonstrably working keeps its
      * condition — from `starting`, or after a real failure, a 5xx is reported at once.
      */
-    if (tolerated && (this.#condition === 'healthy' || this.#condition === 'saturated')) {
+    if (
+      tolerated &&
+      (this.#condition === 'healthy' ||
+        this.#condition === 'saturated' ||
+        // A standing outage is "demonstrably known" too: one upstream probe that timed out must not
+        // flip it to `degraded` (a tray/activity flap per blip, and `Scheduler.upstreamDown()`
+        // briefly false so a doomed run launches). Still bounded — `serverErrorRestartThreshold`
+        // consecutive non-`down` answers fall through to `degraded` and a restart.
+        this.#condition === 'upstream-down')
+    ) {
       return true;
     }
 
@@ -917,6 +1031,23 @@ export class BridgeSupervisor extends EventEmitter<BridgeSupervisorEvents> {
     void proc.stop({ timeoutMs: this.#opts.stopGraceMs }).catch(() => {
       /* best effort — the child may already be gone */
     });
+  }
+
+  /**
+   * Ask Scramble's API about itself, but only when the answer could change what we do: the bridge
+   * responded, with a 5xx (or a status we do not know). Silence from the bridge is a different
+   * problem (a dead socket is ours to restart), and a healthy probe needs no second opinion.
+   * Never throws — a failing probe must not take the health check down with it.
+   */
+  async #askUpstream(probe: BridgeProbe): Promise<UpstreamProbe | undefined> {
+    const ask = this.#opts.upstreamProbe;
+    if (ask === undefined) return undefined;
+    if (probe.kind !== 'server-error' && probe.kind !== 'unexpected') return undefined;
+    try {
+      return await ask();
+    } catch (err) {
+      return { kind: 'unknown', detail: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   #fail(condition: BridgeCondition, detail: string): void {

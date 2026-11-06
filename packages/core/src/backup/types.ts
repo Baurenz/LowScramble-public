@@ -301,6 +301,29 @@ export const WINDOWS_SYSTEM_PROFILE_UNREADABLE_PATHS: readonly string[] = [
 
 export const LINUX_ROOT_EXCLUDES: readonly string[] = ['proc', 'sys', 'dev', 'run'];
 
+/**
+ * The Scramble WebDAV bridge's own scratch files, excluded at the root of every Linux source.
+ *
+ * `scramble-cli webdav` buffers each upload to `<tmpdir>/scramble-webdav-upload-<uuid>` and deletes
+ * it when the upload ends — so on a machine that is uploading while it is being backed up (homeserver:
+ * the bridge runs on the same box) the file is listed by restic's walk and gone by the time restic
+ * opens it. restic reports that as an unreadable file (`exit 3`), and the restore point announced
+ * "1 file could not be read" every night. Verified live 2026-10-02: the one unreadable path of the
+ * night was `/var/tmp/scramble-webdav-upload-c7e1b985-…`, and `/var/tmp` also held ~3 GB of the
+ * same buffers orphaned by earlier bridge crashes (since 2026-09-04).
+ *
+ * Nothing is traded away: the buffer is a COPY of bytes whose original lives where the client
+ * pushed them from, it is rewritten from the start on the next attempt, and it was never a file
+ * anyone kept. The name — a vendor prefix plus a uuid — matches nothing a user would own.
+ *
+ * Both tmpdirs because the shipped systemd unit sets `TMPDIR=/var/tmp` (to keep the bridge off a
+ * RAM-backed `/tmp`) while any other launch falls back to the OS default `/tmp`.
+ */
+export const LINUX_BRIDGE_SCRATCH_EXCLUDES: readonly string[] = [
+  'var/tmp/scramble-webdav-upload-*',
+  'tmp/scramble-webdav-upload-*',
+];
+
 /** Why a run stopped early. **None of these is a failure** — see the module docs. */
 export type MachineBackupStopReason =
   /** The user pressed Stop. */
@@ -694,6 +717,7 @@ export function mergeMachineExcludes(input: MachineExcludeInput): string[] {
     for (const source of input.sourcePaths) {
       if (!isDriveRoot(source)) continue;
       for (const name of LINUX_ROOT_EXCLUDES) add(excludePathFor(source, name));
+      for (const name of LINUX_BRIDGE_SCRATCH_EXCLUDES) add(excludePathFor(source, name));
     }
   }
   if (input.resticCacheDir !== undefined && input.resticCacheDir.trim().length > 0) {

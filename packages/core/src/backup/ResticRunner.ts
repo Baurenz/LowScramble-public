@@ -50,7 +50,7 @@
 
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { dirname } from 'node:path';
+import { basename, dirname } from 'node:path';
 import {
   DEFAULT_BASE_REMOTE_NAME,
   baseRemoteEnv,
@@ -454,6 +454,67 @@ export function buildBackupArgs(input: ResticBackupArgsInput): string[] {
   }
   for (const tag of tags) args.push('--tag', tag);
   for (const pattern of excludes) args.push('--exclude', pattern);
+  return args;
+}
+
+export interface ResticImageArgsInput {
+  /** A partition device node, e.g. `/dev/sda1`. */
+  device: string;
+  /** The disk the partition belongs to, e.g. `sda`. */
+  disk: string;
+  partition: number;
+  host?: string;
+  runId?: string;
+  /** Argv prefix for the reader command, e.g. an elevation wrapper. Empty by default. */
+  prefix?: readonly string[];
+}
+
+/**
+ * Full argv for `restic backup` reading ONE partition's raw bytes through restic's own
+ * `--stdin-from-command`.
+ *
+ * The reader is `nice -n 19 cat <device>` behind a caller-chosen prefix (the daemon passes its
+ * elevation wrapper), and `--` fences that command off from restic's flags. Names are shape-checked
+ * here because this is where text from `lsblk` becomes an argv entry AND a path inside the
+ * snapshot: `.` and `..` are refused so an image can never be filed outside `disk-images/`.
+ */
+export function buildImageArgs(input: ResticImageArgsInput): string[] {
+  const { device, disk, partition } = input;
+  const plainName = (n: string): boolean => /^[A-Za-z0-9_.-]{1,64}$/.test(n) && n !== '.' && n !== '..';
+  if (!/^\/dev\/[A-Za-z0-9_.-]{1,64}$/.test(device) || !plainName(basename(device))) {
+    throw new MachineBackupError('device', `device ${JSON.stringify(device)} must be a /dev/ path such as /dev/sda1.`);
+  }
+  if (!plainName(disk)) {
+    throw new MachineBackupError('disk', `disk ${JSON.stringify(disk)} must be a bare disk name such as sda.`);
+  }
+  if (!Number.isSafeInteger(partition) || partition < 1) {
+    throw new MachineBackupError('partition', `partition ${String(partition)} must be a positive safe integer.`);
+  }
+  if (input.runId !== undefined && !/^[0-9a-f-]{8,64}$/.test(input.runId)) {
+    throw new MachineBackupError('runId', `runId ${JSON.stringify(input.runId)} must be 8 to 64 hex digits or dashes.`);
+  }
+  const prefix = input.prefix ?? [];
+  for (const entry of prefix) {
+    if (!/^[A-Za-z0-9_.=\/-]{1,64}$/.test(entry)) {
+      throw new MachineBackupError('prefix', `prefix entry ${JSON.stringify(entry)} is not a plain word of 1 to 64 characters.`);
+    }
+  }
+  const args = [
+    'backup',
+    '--json',
+    '--stdin-from-command',
+    '--stdin-filename',
+    `disk-images/${disk}/${basename(device)}.img`,
+    '--tag',
+    'image',
+    '--tag',
+    `disk:${disk}`,
+    '--tag',
+    `part:${String(partition)}`,
+  ];
+  if (input.runId !== undefined) args.push('--tag', `run:${input.runId}`);
+  if (input.host !== undefined) args.push('--host', assertHost(input.host));
+  args.push('--', ...prefix, 'nice', '-n', '19', 'cat', device);
   return args;
 }
 

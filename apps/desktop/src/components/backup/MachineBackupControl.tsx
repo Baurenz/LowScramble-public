@@ -77,6 +77,7 @@ export function MachineBackupControl({
   const clearMachineQueued = useAppStore((s) => s.clearMachineQueued);
   const markMachineEnabled = useAppStore((s) => s.markMachineEnabled);
   const refresh = useAppStore((s) => s.refresh);
+  const setRoute = useAppStore((s) => s.setRoute);
 
   const [open, setOpen] = useState(defaultOpen);
   const [pending, setPending] = useState(false);
@@ -215,9 +216,17 @@ export function MachineBackupControl({
               <ErrorNotice
                 error={pointsError}
                 action={
-                  <Button size="xs" variant="secondary" onClick={() => void loadPoints()}>
-                    Try again
-                  </Button>
+                  // A dead Scramble session is not fixed by asking again: the login screen is on the
+                  // Dashboard (this page is exempt from the login gate in App.tsx), so go there.
+                  pointsError.remedy.kind === 'signin' ? (
+                    <Button size="xs" variant="secondary" onClick={() => setRoute('dashboard')}>
+                      Sign in
+                    </Button>
+                  ) : (
+                    <Button size="xs" variant="secondary" onClick={() => void loadPoints()}>
+                      Try again
+                    </Button>
+                  )
                 }
               />
             ) : points !== undefined && points.length > 0 ? (

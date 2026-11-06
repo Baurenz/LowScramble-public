@@ -6,6 +6,8 @@ import {
   ACCOUNT_FIGURE_MAX_AGE_MS,
   ScrambleSession,
   accountFigureIsFresh,
+  crashSummary,
+  looksLikeNodeCrash,
   type SessionSpawn,
 } from './session.js';
 
@@ -130,6 +132,81 @@ void test('session: a correct verification code resolves cleanly after a login',
   await session.verify('999999');
 });
 
+/**
+ * A fake `scramble-cli login` that accepts the code, prints "Login successful" and then NEVER exits
+ * (the real CLI did exactly that, or was too slow, on 2026-10-02): `verify` must resolve on the
+ * message instead of waiting for a `close` that does not come.
+ */
+function fakeSpawnThatHangsAfterSuccess(): { spawn: SessionSpawn; killed: () => boolean } {
+  let wasKilled = false;
+  const spawn: SessionSpawn = () => {
+    const child = new EventEmitter() as unknown as ChildProcess;
+    const stdout = new EventEmitter() as EventEmitter & { setEncoding(): void };
+    stdout.setEncoding = (): void => {};
+    (child as unknown as { stdout: unknown }).stdout = stdout;
+    (child as unknown as { stderr: unknown }).stderr = Object.assign(new EventEmitter(), { setEncoding: (): void => {} });
+    (child as unknown as { kill: () => boolean }).kill = (): boolean => {
+      wasKilled = true;
+      return true;
+    };
+    let sawPassword = false;
+    (child as unknown as { stdin: unknown }).stdin = {
+      write: (): void => {
+        if (!sawPassword) {
+          sawPassword = true;
+          setImmediate(() => stdout.emit('data', '2FA Code: '));
+          return;
+        }
+        setImmediate(() => stdout.emit('data', 'Login successful\n'));
+      },
+      end: (): void => {},
+    };
+    return child;
+  };
+  return { spawn, killed: () => wasKilled };
+}
+
+void test('session: "Login successful" settles verify() even though the CLI never exits', async () => {
+  const fake = fakeSpawnThatHangsAfterSuccess();
+  const session = new ScrambleSession({ spawnImpl: fake.spawn, commandTimeoutMs: 200, verifyTimeoutMs: 5_000 });
+  const started = await session.login('someone@example.org', 'hunter2');
+  assert.equal(started.needsVerification, true);
+
+  const t0 = Date.now();
+  await session.verify('123456');
+  assert.ok(Date.now() - t0 < 1_000, 'resolved on the message, not on a timeout');
+  // The grace period before the child is stopped is seconds, not zero: the session is written first.
+  assert.equal(fake.killed(), false);
+});
+
+void test('session: verify() waits longer than the 30 s command timeout for a CLI that is merely slow', async () => {
+  // commandTimeoutMs is tiny, verifyTimeoutMs is not: a slow-but-working CLI must not be killed by
+  // the former. The fake closes cleanly after 400 ms, i.e. after the command timeout would have fired.
+  const spawn: SessionSpawn = () => {
+    const child = new EventEmitter() as unknown as ChildProcess;
+    const stdout = new EventEmitter() as EventEmitter & { setEncoding(): void };
+    stdout.setEncoding = (): void => {};
+    (child as unknown as { stdout: unknown }).stdout = stdout;
+    (child as unknown as { stderr: unknown }).stderr = Object.assign(new EventEmitter(), { setEncoding: (): void => {} });
+    let sawPassword = false;
+    (child as unknown as { stdin: unknown }).stdin = {
+      write: (): void => {
+        if (!sawPassword) {
+          sawPassword = true;
+          setImmediate(() => stdout.emit('data', '2FA Code: '));
+          return;
+        }
+        setTimeout(() => child.emit('close', 0), 400);
+      },
+      end: (): void => {},
+    };
+    return child;
+  };
+  const session = new ScrambleSession({ spawnImpl: spawn, commandTimeoutMs: 100, verifyTimeoutMs: 5_000 });
+  await session.login('someone@example.org', 'hunter2');
+  await session.verify('123456');
+});
+
 // ── the account/quota snapshot and its age ───────────────────────────────────
 
 const STATUS_OUT = 'Logged in:\n  User: sam\n  Email: someone@example.org\n';
@@ -222,4 +299,52 @@ void test('session: a figure stamped in the future is refused, not treated as in
   // decision behind it is worth a non-retryable 403.
   assert.equal(accountFigureIsFresh({ observedAt: 5_000 }, 4_000), false);
   assert.equal(accountFigureIsFresh(undefined, 4_000), false);
+});
+
+const CWD_CRASH = [
+  'node:internal/bootstrap/switches/does_own_process_state:142',
+  '    cachedCwd = rawMethods.cwd();',
+  '                           ^',
+  '',
+  'Error: EPERM: process.cwd failed with error operation not permitted, uv_cwd',
+  '    at wrappedCwd (node:internal/bootstrap/switches/does_own_process_state:142:28)',
+  '    at process.cwd (node:internal/bootstrap/switches/does_own_process_state:149:30)',
+  '',
+  'Node.js v22.1.0',
+].join('\n');
+
+void test('session: a Node crash is recognised, a plain CLI rejection is not', () => {
+  assert.equal(looksLikeNodeCrash(CWD_CRASH), true);
+  assert.equal(looksLikeNodeCrash('Login failed: invalid email or password'), false);
+  assert.equal(looksLikeNodeCrash('Password:\nLogin failed'), false);
+});
+
+void test('session: a crash summary is the Error line, not the stack header', () => {
+  assert.match(crashSummary(CWD_CRASH), /^Error: EPERM: process\.cwd failed/);
+});
+
+void test('session: a login whose CLI crashed is "internal", never "unauthorized"', async () => {
+  const spawn: SessionSpawn = () => {
+    const child = new EventEmitter() as unknown as ChildProcess;
+    const stdout = Object.assign(new EventEmitter(), { setEncoding: (): void => {} });
+    const stderr = Object.assign(new EventEmitter(), { setEncoding: (): void => {} });
+    (child as unknown as { stdout: unknown }).stdout = stdout;
+    (child as unknown as { stderr: unknown }).stderr = stderr;
+    (child as unknown as { stdin: unknown }).stdin = {
+      write: (): void => {
+        setImmediate(() => {
+          stderr.emit('data', CWD_CRASH);
+          child.emit('close', 1);
+        });
+      },
+      end: (): void => {},
+    };
+    return child;
+  };
+  const session = new ScrambleSession({ spawnImpl: spawn, commandTimeoutMs: 2_000 });
+  await assert.rejects(
+    () => session.login('someone@example.org', 'hunter2'),
+    (err: unknown) =>
+      (err as { code?: string }).code === 'internal' && /CLI crashed while signing in/.test((err as Error).message),
+  );
 });

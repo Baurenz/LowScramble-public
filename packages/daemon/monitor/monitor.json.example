@@ -1,0 +1,18 @@
+{
+  "listen": "tailscale",
+  "port": 47434,
+  "role": "primary",
+
+  "alert": {
+    "to": ["you@example.org"],
+    "from": "LowScramble <lowscramble@your-verified-domain.example>",
+    "staleHours": 36
+  },
+
+  "machines": [
+    { "name": "homeserver",     "token": "<64 hex chars: openssl rand -hex 32>", "offlineAfterHours": 2 },
+    { "name": "workstation",      "token": "<64 hex chars: openssl rand -hex 32>", "offlineAfterHours": 72 },
+    { "name": "workstation-linux","token": "<64 hex chars: openssl rand -hex 32>", "offlineAfterHours": 72 },
+    { "name": "lowcontabo",  "token": "<64 hex chars: openssl rand -hex 32>", "offlineAfterHours": 2 }
+  ]
+}

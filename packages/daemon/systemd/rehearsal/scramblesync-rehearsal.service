@@ -1,0 +1,18 @@
+[Unit]
+Description=LowScramble restore rehearsal (verify / boot-test restore points when this machine is idle)
+After=scramblesync.service
+ConditionPathIsDirectory=%h/.config/scramblesync/rehearsal.d
+
+[Service]
+Type=oneshot
+ExecStart=%h/git/LowScramble/packages/daemon/systemd/rehearsal/rehearsal-tick.sh
+Environment=SCRAMBLESYNC_SECRET_BACKEND=encrypted-file
+Environment=TMPDIR=/var/tmp
+LoadCredentialEncrypted=keystore-pass:%h/.config/scramblesync/keystore.cred
+# Never get in the way of the real work: lowest CPU and IO priority, a ceiling, and a hard time limit.
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=250%
+MemoryMax=10G
+TimeoutStartSec=6h
+UMask=0077

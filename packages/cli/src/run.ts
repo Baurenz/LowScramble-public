@@ -32,6 +32,8 @@ import {
 } from './format.js';
 import { renderHelp } from './help.js';
 import { Prompter, secretTwice } from './prompt.js';
+import { runRestore } from './restore.js';
+import { runVerify } from './verify.js';
 
 export interface Io {
   out: (line: string) => void;
@@ -393,6 +395,12 @@ export async function execute(plan: CommandPlan, ctx: RunContext): Promise<numbe
 
     case 'activity':
       return runActivity(plan.limit, ctx);
+
+    case 'verify':
+      return runVerify(plan, { io: ctx.io, json: ctx.io.json, status: () => call<'status'>(ctx, { op: 'status' }) });
+
+    case 'restore':
+      return runRestore(plan, { io: ctx.io, status: () => call<'status'>(ctx, { op: 'status' }) });
 
     case 'settings.get': {
       const res = await call<'settings.get'>(ctx, { op: 'settings.get' });

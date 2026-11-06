@@ -416,7 +416,11 @@ export function SettingsScreen(): React.JSX.Element {
           <Panel className="space-y-3 p-4">
             <div className="flex items-center gap-2">
               <Led tone={bridgeTone(status)} size={7} />
-              <span className="text-ink text-xs">Bridge {bridgeLabel(status).toLowerCase()}</span>
+              <span className="text-ink text-xs">
+                {status?.bridge.condition === 'upstream-down'
+                  ? 'Scramble Cloud is down — the bridge itself is fine'
+                  : `Bridge ${bridgeLabel(status).toLowerCase()}`}
+              </span>
               <span className="numeric text-ink-3 text-2xs">{status?.bridge.url ?? ''}</span>
               <Button
                 size="xs"
@@ -456,7 +460,15 @@ export function SettingsScreen(): React.JSX.Element {
               </Button>
             </div>
             {status?.bridge.lastError !== undefined ? (
-              <p className="selectable text-state-error text-2xs">{status.bridge.lastError}</p>
+              <p
+                className={
+                  status.bridge.condition === 'upstream-down'
+                    ? 'selectable text-state-warn text-2xs'
+                    : 'selectable text-state-error text-2xs'
+                }
+              >
+                {status.bridge.lastError}
+              </p>
             ) : null}
             <dl className="border-line border-t pt-2">
               <DataRow label="Bridge restarts" value={formatCount(status?.bridge.restarts)} />

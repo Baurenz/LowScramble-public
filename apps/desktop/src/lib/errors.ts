@@ -41,7 +41,9 @@ const TABLE: Record<ControlErrorCode, Omit<DescribedError, 'code' | 'detail'>> =
   },
   unauthorized: {
     title: 'This device is not authorised',
-    hint: 'The bearer token does not match the daemon. Re-enter it under Settings → Connection.',
+    // Also the code for a refused Scramble login or a wrong vault passphrase, so the hint must not
+    // claim a cause: saying "token mismatch" for a login that merely failed sent the user hunting.
+    hint: 'Check what you entered. If every request is refused, re-enter the connection token under Settings → Connection.',
     remedy: { kind: 'connection' },
     actionable: true,
   },
@@ -111,6 +113,22 @@ function isKnown(code: string): code is ControlErrorCode {
   return Object.hasOwn(TABLE, code);
 }
 
+const UPSTREAM_DOWN: Omit<DescribedError, 'code'> = {
+  title: 'Scramble Cloud is not answering',
+  // The daemon's own sentence says the same three things; saying them once each, in three places,
+  // read as a stammer in the notice and doubled up in the toast.
+  detail: 'Nothing is wrong on this device — try again once Scramble is back.',
+  hint: 'Scheduled syncs and backups resume by themselves.',
+  remedy: { kind: 'none' },
+  // Neither register fits ("the user resolves it" / "the daemon failed"): nothing has failed and
+  // nobody must act. Amber is the calm one — red would present Scramble's outage as our fault.
+  actionable: true,
+};
+
+function isUpstreamDown(error: { code: string; message: string }): boolean {
+  return error.code === 'bridge_down' && error.message.includes('Scramble Cloud is not answering');
+}
+
 export function describeError(
   error: { code: ControlErrorCode | string; message: string } | undefined,
 ): DescribedError {
@@ -123,6 +141,10 @@ export function describeError(
       actionable: true,
     };
   }
+  // `bridge_down` also carries "Scramble Cloud is not answering": Scramble's own API is down while
+  // the bridge is fine. The table copy for the code ("not running… restart it") sends the user to
+  // fix the wrong thing, and an older daemon never says it — so key on the message, not a new code.
+  if (isUpstreamDown(error)) return { code: String(error.code), ...UPSTREAM_DOWN };
   const base = isKnown(error.code)
     ? TABLE[error.code]
     : {

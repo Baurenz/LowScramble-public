@@ -95,10 +95,34 @@ export function controlErrorHint(code: string): string | undefined {
   return (HINTS as Record<string, string | undefined>)[code];
 }
 
+/** What to tell the user when Scramble's own API is the problem — nothing here to restart or sign in to. */
+export const SCRAMBLE_DOWN_HINT =
+  'Nothing to fix on this device — Scramble Cloud itself is down. Syncs and backups resume by themselves; status: https://scramble.hyperping.app';
+
+/**
+ * The error for a command that needs Scramble while the daemon reports its API as down
+ * (`bridge.condition === 'upstream-down'`), or `undefined` when that is not the situation. The
+ * generic "bridge is not signed in and healthy" gate would otherwise send the user to sign in again.
+ */
+export function scrambleDownError(bridge: { condition?: string | undefined }): CliError | undefined {
+  return bridge.condition === 'upstream-down'
+    ? new CliError('Scramble Cloud is not answering right now', {
+        exitCode: EXIT_FAILED,
+        code: 'bridge_down',
+        hint: SCRAMBLE_DOWN_HINT,
+      })
+    : undefined;
+}
+
 /** Turn a `ControlResponse.error` into the CliError we render and exit on. */
 export function fromControlError(code: string | undefined, message: string | undefined): CliError {
   const c = code ?? 'internal';
-  const hint = controlErrorHint(c);
+  // `bridge_down` also means "Scramble's own API is down" (the message says so): the table hint
+  // would send the user to restart a bridge that is fine.
+  const hint =
+    c === 'bridge_down' && message?.includes('Scramble Cloud is not answering') === true
+      ? SCRAMBLE_DOWN_HINT
+      : controlErrorHint(c);
   return new CliError(message ?? 'the daemon returned an unsuccessful response', {
     exitCode: controlErrorExitCode(c),
     code: c,

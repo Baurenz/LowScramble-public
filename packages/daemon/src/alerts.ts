@@ -1,0 +1,478 @@
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import type { LoggerLike } from './logging.js';
+import { nullLogger } from './logging.js';
+
+/**
+ * Email alerts: "this machine can no longer make restore points".
+ *
+ * Why this exists: a daemon that is logged out of Scramble, or whose last restore point is days
+ * old, looks IDENTICAL to a healthy one until the day the restore point is needed (2026-10-02: the
+ * bridge was dead of a lost session for hours and the log said nothing). Nothing in the GUI helps
+ * when nobody has the GUI open. So the owner is mailed, with the exact steps to fix it.
+ *
+ * Shape, deliberately small:
+ *  - {@link evaluateConditions} is PURE: a snapshot of the daemon → the set of problems that exist.
+ *  - {@link AlertMonitor} owns the time: a problem must persist past a grace period before it is
+ *    mailed (a restart or one slow `scramble-cli status` is not an incident), is re-mailed at most
+ *    once a day, and sends one "resolved" mail when it clears. State is persisted, so a monitor that
+ *    restarts every hour does not re-send every hour — and does not forget it already told you.
+ *  - A failed send is never recorded as sent: it is retried on the next tick.
+ *
+ * Since 2026-11-06 (ADR-0018) this logic runs in the CENTRAL monitor (`hub.ts`), one instance per
+ * machine, fed by that machine's heartbeats — a machine never mails about itself, because the
+ * failure that matters most (it is off, asleep, off the tailnet) is one it cannot report.
+ */
+
+export const ALERT_STATE_FILE = 'alerts-state.json';
+
+/** A restore point older than this on an enabled, already-seeded machine is an alert. */
+export const DEFAULT_STALE_HOURS = 36;
+/** A machine that has never completed its FIRST restore point after this long is stuck, not seeding. */
+export const SEED_STALLED_DAYS = 10;
+const RENAG_MS = 24 * 60 * 60_000;
+
+export interface AlertConfig {
+  to: string[];
+  from: string;
+  apiKey: string;
+  staleMs: number;
+}
+
+
+// ── conditions ──────────────────────────────────────────────────────────────
+
+export interface MachineAlertInput {
+  id: string;
+  name: string;
+  enabled: boolean;
+  createdAt: string;
+  /** Set once a snapshot exists; a machine without it is still seeding. */
+  firstSnapshotAt?: string;
+  /** Newest run the daemon remembers (it only keeps one). */
+  lastRun?: { ok: boolean; stopped?: string; finishedAt?: string; snapshotId?: string; message: string };
+}
+
+export interface AlertSnapshot {
+  host: string;
+  platform: NodeJS.Platform;
+  now: number;
+  /**
+   * `'unknown'` = the CLI could not be asked (timeout/spawn failure). That is neither "logged out"
+   * nor "logged in": it must not raise the condition and must not clear one that is already open.
+   */
+  loggedIn: boolean | 'unknown';
+  /** `BridgeCondition` as a string — this module must not depend on core's transport types. */
+  bridgeCondition: string;
+  machines: MachineAlertInput[];
+  /** Newest successful restore point per machine id, as the monitor has observed it. */
+  lastSuccessAt: ReadonlyMap<string, number>;
+  /** Machine id -> message of a failed run that no later run has succeeded after. */
+  openFailures: ReadonlyMap<string, string>;
+  /**
+   * Central monitor only: how long since this machine last reported, and how long silence is
+   * tolerated before it is an incident. A laptop is allowed to be off for days; homeserver is not.
+   */
+  silentForMs?: number;
+  silentAfterMs?: number;
+  /**
+   * Central monitor only: this machine's heartbeat has gone stale, so `machines`/`loggedIn` below say
+   * nothing about it. While blind, nothing open is resolved or deleted, and the time a not-yet-mailed
+   * condition has been "persisting" is frozen (a laptop that is on two hours a day must still be able
+   * to accumulate its grace period across those hours).
+   */
+  blind?: boolean;
+}
+
+/** What the daemon supplies; the monitor adds the time and what it has learned. */
+export type BaseSnapshot = Omit<AlertSnapshot, 'now' | 'lastSuccessAt' | 'openFailures'>;
+
+export interface AlertCondition {
+  /** Stable identity: the dedupe key. */
+  key: string;
+  /** How long it must persist before the first mail. */
+  graceMs: number;
+  subject: string;
+  body: string;
+}
+
+const MIN = 60_000;
+
+/** How to sign in again, for the machine that is actually asking. */
+export function loginSteps(host: string, platform: NodeJS.Platform): string {
+  const gui = `Open the LowScramble window on ${host} (tray icon → Open) and sign in with your Scramble account.`;
+  const cli = `Or from a terminal on ${host}: lowscramble login`;
+  const remote = `If you are not at the machine: over the tailnet, ssh ${host} first.`;
+  return platform === 'linux' ? `${cli}\n${remote}\n(The desktop app, if installed, offers the same sign-in.)` : `${gui}\n${cli}`;
+}
+
+function ageText(ms: number): string {
+  const h = Math.floor(ms / 3_600_000);
+  return h >= 48 ? `${String(Math.floor(h / 24))} days` : `${String(h)} hours`;
+}
+
+export function evaluateConditions(snap: AlertSnapshot, staleMs: number): AlertCondition[] {
+  const out: AlertCondition[] = [];
+  const { host } = snap;
+
+  if (snap.silentForMs !== undefined && snap.silentAfterMs !== undefined && snap.silentForMs > snap.silentAfterMs) {
+    out.push({
+      key: 'offline',
+      graceMs: 0, // the silence threshold IS the grace period
+      subject: `[LowScramble] ${host} has stopped reporting — no restore points while it is silent`,
+      body:
+        `${host} has sent no heartbeat for ${ageText(snap.silentForMs)} (allowed: ${ageText(snap.silentAfterMs)}). ` +
+        `While it is silent, NO restore points are being made on it.\n\n` +
+        `Likely causes: the machine is off or asleep, the LowScramble daemon/app is not running ` +
+        `(on Windows it starts at login, so nobody is logged in), or Tailscale is down on it.\n\n` +
+        `Check: is ${host} powered on and logged in? Then open the LowScramble window, or run: tailscale status`,
+    });
+  }
+
+  if (snap.loggedIn === false) {
+    out.push({
+      key: 'logged-out',
+      graceMs: 10 * MIN,
+      subject: `[LowScramble] ${host} is logged out of Scramble — no restore points`,
+      body:
+        `${host} has no Scramble session, so it cannot upload and cannot make restore points until it signs in again.\n\n` +
+        `How to fix it:\n${loginSteps(host, snap.platform)}\n\n` +
+        `(If you are sure it is signed in, the Scramble CLI on ${host} is not answering — restart the LowScramble daemon there.)`,
+    });
+  }
+
+  // Not `upstream-down` (Scramble's outage — nothing to do), not `saturated` (busy, working),
+  // not `logged-out` (its own alert above), not `starting`/`stopped` (transient / deliberate).
+  if (['unreachable', 'crash-loop', 'auth-failed', 'degraded'].includes(snap.bridgeCondition)) {
+    out.push({
+      key: 'bridge-dead',
+      graceMs: 20 * MIN,
+      subject: `[LowScramble] ${host}: the Scramble bridge is ${snap.bridgeCondition}`,
+      body:
+        `The bridge that carries every upload on ${host} has been "${snap.bridgeCondition}" for a while. ` +
+        `Nothing can be backed up until it is healthy.\n\nTry: restart the LowScramble daemon on ${host} ` +
+        `(tray → Restart daemon). If it keeps coming back, open Activity for the reason.`,
+    });
+  }
+
+  for (const m of snap.machines) {
+    if (!m.enabled) continue;
+    const label = `${m.name} (${host})`;
+
+    if (m.firstSnapshotAt === undefined) {
+      const age = snap.now - Date.parse(m.createdAt);
+      if (Number.isFinite(age) && age > SEED_STALLED_DAYS * 86_400_000) {
+        out.push({
+          key: `seed-stalled:${m.id}`,
+          graceMs: 0,
+          subject: `[LowScramble] ${label} has no restore point yet after ${ageText(age)}`,
+          body:
+            `${label} was added ${ageText(age)} ago and has still not completed its first restore point, ` +
+            `so it cannot be restored at all.\n\nThe first backup is paced by the 70 GB/day upload allowance; ` +
+            `if this is taking longer than the size of the machine explains, open the machine card for the hold reason.`,
+        });
+      }
+      continue;
+    }
+
+    const lastOk = snap.lastSuccessAt.get(m.id) ?? Date.parse(m.firstSnapshotAt);
+    const sinceOk = snap.now - lastOk;
+    if (Number.isFinite(sinceOk) && sinceOk > staleMs) {
+      out.push({
+        key: `stale:${m.id}`,
+        // Hours, not minutes: a laptop that was off all weekend boots already "stale" and its
+        // catch-up backup takes a while. Time spent powered off is not an incident.
+        graceMs: 3 * 60 * MIN,
+        subject: `[LowScramble] ${label}: newest restore point is ${ageText(sinceOk)} old`,
+        body:
+          `The last successful restore point of ${label} is ${ageText(sinceOk)} old ` +
+          `(alert threshold ${ageText(staleMs)}). If this machine had to be restored today, you would lose that much.\n\n` +
+          (m.lastRun !== undefined
+            ? `Last run: ${m.lastRun.ok ? 'ok' : 'FAILED'} — ${m.lastRun.message.slice(0, 500)}\n\n`
+            : '') +
+          `Common causes: the machine was off, it is logged out of Scramble (you would get a separate mail), ` +
+          `or today's upload allowance is spent.`,
+      });
+    }
+
+    // Kept open until a run SUCCEEDS - a later run that is merely stopped (quota brake, shutdown)
+    // is not a recovery. Suppressed while a bigger cause is already being reported: logged out, or
+    // the bridge down / Scramble down, where every run fails for that one reason.
+    const failure = snap.openFailures.get(m.id);
+    const biggerCause =
+      snap.loggedIn === false ||
+      ['upstream-down', 'logged-out', 'unreachable', 'crash-loop', 'auth-failed', 'degraded'].includes(snap.bridgeCondition);
+    if (failure !== undefined && !biggerCause) {
+      out.push({
+        key: `backup-failed:${m.id}`,
+        graceMs: 30 * MIN,
+        subject: `[LowScramble] ${label}: the last backup failed`,
+        body: `The last backup run of ${label} failed:\n\n${failure}\n\nIt retries by itself; you get a "resolved" mail when a run succeeds.`,
+      });
+    }
+  }
+  return out;
+}
+
+// ── the monitor ─────────────────────────────────────────────────────────────
+
+export interface AlertMail {
+  from: string;
+  to: string[];
+  subject: string;
+  text: string;
+}
+
+export type SendMail = (mail: AlertMail) => Promise<void>;
+
+/** Resend over HTTPS. Throws on any non-2xx so the monitor does not record a failed send as sent. */
+export function resendSender(apiKey: string, fetchImpl: typeof fetch = fetch, timeoutMs = 15_000): SendMail {
+  return async (mail) => {
+    const res = await fetchImpl('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ from: mail.from, to: mail.to, subject: mail.subject, text: mail.text }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) {
+      // The response body can echo request details; keep only the status.
+      throw new Error(`Resend answered HTTP ${String(res.status)}`);
+    }
+  };
+}
+
+interface ConditionState {
+  firstSeen: number;
+  /** What the resolved mail calls it (the key alone carries an opaque machine id). */
+  title?: string;
+  /** Last successful mail about it, if any. */
+  lastSent?: number;
+}
+
+interface PersistedState {
+  version: 1;
+  welcomed?: boolean;
+  /** Newest successful restore point per machine id (epoch ms). */
+  lastSuccessAt: Record<string, number>;
+  openFailures: Record<string, string>;
+  active: Record<string, ConditionState>;
+  /** When the monitor last completed a tick - a long gap means the daemon (or machine) was down. */
+  savedAt?: number;
+}
+
+export interface AlertMonitorOptions {
+  config: AlertConfig;
+  statePath: string;
+  send: SendMail;
+  snapshot: () => Promise<BaseSnapshot>;
+  logger?: LoggerLike;
+  now?: () => number;
+  /** Send the one-time "alerts are on" mail. Default true; the central monitor does it once itself. */
+  welcome?: boolean;
+  /**
+   * Asked before every mail. `false` = hold everything unsent (nothing is recorded as sent, so it
+   * goes out the moment this turns true). The standby monitor uses it to stay quiet while the
+   * primary is alive.
+   */
+  canSend?: () => boolean;
+}
+
+export class AlertMonitor {
+  readonly #o: AlertMonitorOptions;
+  readonly #log: LoggerLike;
+  readonly #now: () => number;
+  #state: PersistedState = { version: 1, lastSuccessAt: {}, openFailures: {}, active: {} };
+  #stopped = false;
+  #inFlight: Promise<void> | undefined;
+  #loaded = false;
+  #running = false;
+  #resetPending = false;
+
+  constructor(options: AlertMonitorOptions) {
+    this.#o = options;
+    this.#log = options.logger ?? nullLogger;
+    this.#now = options.now ?? ((): number => Date.now());
+  }
+
+  async #load(): Promise<void> {
+    if (this.#loaded) return;
+    this.#loaded = true;
+    try {
+      const parsed = JSON.parse(await readFile(this.#o.statePath, 'utf8')) as Partial<PersistedState>;
+      if (parsed.version === 1) {
+        this.#state = {
+          version: 1,
+          ...(parsed.welcomed === true ? { welcomed: true } : {}),
+          lastSuccessAt: parsed.lastSuccessAt ?? {},
+          openFailures: parsed.openFailures ?? {},
+          active: parsed.active ?? {},
+          ...(parsed.savedAt !== undefined ? { savedAt: parsed.savedAt } : {}),
+        };
+      }
+    } catch {
+      /* first run, or unreadable: start empty — worst case one repeated mail, never a missed one */
+    }
+  }
+
+  async #save(): Promise<void> {
+    const tmp = `${this.#o.statePath}.tmp-${String(process.pid)}`;
+    try {
+      await mkdir(dirname(this.#o.statePath), { recursive: true });
+      await writeFile(tmp, JSON.stringify(this.#state), 'utf8');
+      await rename(tmp, this.#o.statePath);
+    } catch (err) {
+      this.#log.warn('could not persist the alert state', { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  async #mail(subject: string, text: string): Promise<boolean> {
+    if (this.#o.canSend !== undefined && !this.#o.canSend()) return false;
+    try {
+      await this.#o.send({ from: this.#o.config.from, to: this.#o.config.to, subject, text });
+      return true;
+    } catch (err) {
+      this.#log.warn('could not send an alert mail — will retry', {
+        subject,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  /**
+   * Forget every open condition (not what was learned about restore points). The standby calls this
+   * when the primary comes back: whatever it had mailed during the takeover is the primary's to
+   * judge now, and a stale entry would later produce a late, spurious "resolved".
+   */
+  reset(): void {
+    this.#resetPending = true;
+  }
+
+  /** Stop for good: no new tick starts, and the one in flight finishes before this resolves. */
+  async stop(): Promise<void> {
+    this.#stopped = true;
+    await this.#inFlight;
+  }
+
+  /** One evaluation. Never throws; overlapping calls are dropped. */
+  async tick(): Promise<void> {
+    if (this.#running || this.#stopped) return;
+    this.#running = true;
+    this.#inFlight = this.#tick().finally(() => {
+      this.#running = false;
+    });
+    await this.#inFlight;
+  }
+
+  async #tick(): Promise<void> {
+    try {
+      await this.#load();
+      if (this.#resetPending) {
+        this.#resetPending = false;
+        this.#state.active = {};
+      }
+      const now = this.#now();
+      const base = await this.#o.snapshot();
+      if (this.#stopped) return;
+
+      // A long gap since the last tick = the daemon/machine was down. A problem first seen before
+      // that gap has not been "persisting" through it: restart its grace instead of mailing at once.
+      const gap = this.#state.savedAt === undefined ? 0 : now - this.#state.savedAt;
+      if (base.blind === true) {
+        for (const st of Object.values(this.#state.active)) if (st.lastSent === undefined) st.firstSeen += gap;
+      } else if (gap > 30 * MIN) {
+        for (const st of Object.values(this.#state.active)) if (st.lastSent === undefined) st.firstSeen = now;
+      }
+
+      // Learn, from what the daemon reports now, the newest successful restore point and whether a
+      // failure is still open. A machine with no remembered success gets the benefit of the doubt
+      // (now) unless its newest run tells us better - otherwise enabling alerts on a machine whose
+      // last run failed would claim it is as stale as its very first snapshot.
+      for (const m of base.machines) {
+        const run = m.lastRun;
+        const known = this.#state.lastSuccessAt[m.id];
+        if (run?.ok === true && run.snapshotId !== undefined && run.finishedAt !== undefined) {
+          // The sender's clock: a machine whose clock ran ahead must not park a success in the future.
+          const at = Math.min(Date.parse(run.finishedAt), now);
+          if (Number.isFinite(at) && at > (known ?? 0)) this.#state.lastSuccessAt[m.id] = at;
+          delete this.#state.openFailures[m.id];
+        } else if (known === undefined && m.firstSnapshotAt !== undefined) {
+          this.#state.lastSuccessAt[m.id] = run === undefined ? Date.parse(m.firstSnapshotAt) : now;
+        }
+        if (run !== undefined && !run.ok && run.stopped === undefined) {
+          this.#state.openFailures[m.id] = run.message.slice(0, 500);
+        }
+      }
+
+      // What is learned is keyed by ids the SENDER chose: forget the ones it no longer reports, or a
+      // misbehaving machine could grow this file without bound. Not while blind — an empty list then
+      // means "unknown", not "none".
+      if (base.blind !== true) {
+        const ids = new Set(base.machines.map((m) => m.id));
+        for (const id of Object.keys(this.#state.lastSuccessAt)) if (!ids.has(id)) delete this.#state.lastSuccessAt[id];
+        for (const id of Object.keys(this.#state.openFailures)) if (!ids.has(id)) delete this.#state.openFailures[id];
+      }
+
+      const conditions = evaluateConditions(
+        {
+          ...base,
+          now,
+          lastSuccessAt: new Map(Object.entries(this.#state.lastSuccessAt)),
+          openFailures: new Map(Object.entries(this.#state.openFailures)),
+        },
+        this.#o.config.staleMs,
+      );
+      const present = new Set(conditions.map((c) => c.key));
+      // Could not ask the CLI: an open logged-out condition stays open (neither raised nor cleared).
+      if (base.loggedIn === 'unknown' && this.#state.active['logged-out'] !== undefined) present.add('logged-out');
+      // Same for a bridge we cannot see (the central monitor has lost the machine's heartbeat).
+      if (base.bridgeCondition === 'unknown' && this.#state.active['bridge-dead'] !== undefined) present.add('bridge-dead');
+      // Blind: everything open stays open (only `offline` is judged on its own evidence).
+      if (base.blind === true) for (const key of Object.keys(this.#state.active)) if (key !== 'offline') present.add(key);
+      const liveMachines = new Set(base.machines.filter((m) => m.enabled).map((m) => m.id));
+
+      if (this.#o.welcome !== false && this.#state.welcomed !== true) {
+        const ok = await this.#mail(
+          `[LowScramble] alerts are on for ${base.host}`,
+          `This machine will mail you here when it is logged out of Scramble, when its restore points get old, ` +
+            `or when a backup keeps failing — with the steps to fix it.\n\nThis is the only mail you get when all is well.`,
+        );
+        if (ok) this.#state.welcomed = true;
+      }
+
+      for (const c of conditions) {
+        const s = (this.#state.active[c.key] ??= { firstSeen: now });
+        s.title = c.subject.replace(/^\[LowScramble\]\s*/, '');
+        if (now - s.firstSeen < c.graceMs) continue;
+        if (s.lastSent !== undefined && now - s.lastSent < RENAG_MS) continue;
+        if (await this.#mail(c.subject, c.body)) s.lastSent = now;
+      }
+
+      for (const [key, s] of Object.entries(this.#state.active)) {
+        if (present.has(key)) continue;
+        // A machine that was disabled or removed is not "resolved", it is gone: say nothing.
+        const machineId = key.includes(':') ? key.slice(key.indexOf(':') + 1) : undefined;
+        if (machineId !== undefined && base.blind !== true && !liveMachines.has(machineId)) {
+          delete this.#state.active[key];
+          continue;
+        }
+        // Only say "resolved" about something we actually told them about - and if that mail fails,
+        // keep the entry so the next tick tries again (the owner would otherwise think it is open).
+        if (s.lastSent === undefined) {
+          delete this.#state.active[key];
+        } else if (
+          await this.#mail(
+            `[LowScramble] ${base.host}: resolved — ${s.title ?? key}`,
+            `This has cleared on ${base.host}: ${s.title ?? key}`,
+          )
+        ) {
+          delete this.#state.active[key];
+        }
+      }
+      this.#state.savedAt = now;
+      await this.#save();
+    } catch (err) {
+      this.#log.warn('alert evaluation failed', { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+}

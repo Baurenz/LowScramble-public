@@ -40,7 +40,12 @@ import { cp, mkdir, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
-import { BridgeSupervisor, DEFAULT_BRIDGE_HOST, type BridgeCondition } from './BridgeSupervisor.js';
+import {
+  BridgeSupervisor,
+  DEFAULT_BRIDGE_HOST,
+  type BridgeCondition,
+  type UpstreamProbe,
+} from './BridgeSupervisor.js';
 import type { SecretRef, SecretStore } from '../secrets/SecretStore.js';
 
 /**
@@ -123,6 +128,12 @@ export interface FarmSupervisorOptions {
   isTransferring?: () => boolean;
   /** Passed straight through to every slot's `BridgeSupervisor` — injectable for tests. */
   fetchImpl?: typeof fetch;
+  /**
+   * Passed to every slot so a Scramble outage reads `upstream-down` there too instead of each slot
+   * restart-looping on the empty 500 it relays (2026-10-21). Same contract as
+   * `BridgeSupervisorOptions.upstreamProbe`; unset = never asked.
+   */
+  upstreamProbe?: () => Promise<UpstreamProbe>;
   logger?: { info: (msg: string, meta?: Record<string, unknown>) => void; warn: (msg: string, meta?: Record<string, unknown>) => void };
 }
 
@@ -160,6 +171,7 @@ export class FarmSupervisor extends EventEmitter<FarmSupervisorEvents> {
     portProvider: () => Promise<number>;
     copySession: (fromHome: string, toHome: string) => Promise<void>;
     fetchImpl: typeof fetch | undefined;
+    upstreamProbe: (() => Promise<UpstreamProbe>) | undefined;
     logger: { info: (msg: string, meta?: Record<string, unknown>) => void; warn: (msg: string, meta?: Record<string, unknown>) => void };
   };
 
@@ -193,6 +205,7 @@ export class FarmSupervisor extends EventEmitter<FarmSupervisorEvents> {
       probeTimeoutMs: options.probeTimeoutMs ?? 5_000,
       isTransferring: options.isTransferring ?? ((): boolean => false),
       fetchImpl: options.fetchImpl,
+      upstreamProbe: options.upstreamProbe,
       logger: options.logger ?? nullLogger,
     };
   }
@@ -291,6 +304,7 @@ export class FarmSupervisor extends EventEmitter<FarmSupervisorEvents> {
       probeTimeoutMs: this.#opts.probeTimeoutMs,
       isTransferring: this.#opts.isTransferring,
       ...(this.#opts.fetchImpl !== undefined ? { fetchImpl: this.#opts.fetchImpl } : {}),
+      ...(this.#opts.upstreamProbe !== undefined ? { upstreamProbe: this.#opts.upstreamProbe } : {}),
     });
     bridge.on('state', () => this.emit('change'));
     try {

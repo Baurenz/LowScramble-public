@@ -22,11 +22,18 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { homedir } from 'node:os';
 import { ControlError } from './errors.js';
 import { nullLogger, type LoggerLike } from './logging.js';
 
 export interface SessionInfo {
   loggedIn: boolean;
+  /**
+   * True when `loggedIn:false` is only a guess: the CLI timed out or could not be spawned, so
+   * nothing actually said "not logged in". Anything that ACTS on logged-out (alerts) must not
+   * treat this as an answer.
+   */
+  unreadable?: true;
   email?: string;
   user?: string;
 }
@@ -106,6 +113,16 @@ export interface ScrambleSessionOptions {
   logger?: LoggerLike;
   /** Timeout for a one-shot command (`status`, `info`, `logout`). Default 30 s. */
   commandTimeoutMs?: number;
+  /**
+   * How long `verify` waits for the CLI to FINISH after it was handed the code. Default 2 min.
+   *
+   * Separate from {@link commandTimeoutMs} (30 s) on purpose: a wrong code is answered by a re-print
+   * of the prompt within a second, so this bound is only ever reached by a CLI that accepted the
+   * code and is still working - the key derivation is CPU-bound obfuscated JS, and on a loaded box
+   * it outran 30 s. Observed live 2026-10-02: two verifies "timed out" and killed a login that had
+   * in fact written a valid session, leaving the daemon logged out with an error on screen.
+   */
+  verifyTimeoutMs?: number;
   /** How long a login may sit at the 2FA prompt before the child is killed. Default 3 min. */
   loginTimeoutMs?: number;
   /** Session-status cache lifetime. Default 15 s. */
@@ -138,7 +155,30 @@ interface PendingLogin {
 const MAX_CAPTURED_CHARS = 8_192;
 
 const defaultSpawn: SessionSpawn = (binary, args, env) =>
-  spawn(binary, [...args], { env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  // An explicit cwd: the CLI calls `process.cwd()` at start, and a child that inherits an unreadable
+  // directory from its parent dies before it can say anything useful.
+  spawn(binary, [...args], {
+    env,
+    cwd: env['USERPROFILE'] ?? env['HOME'] ?? homedir(),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+
+/**
+ * True when captured output is a Node crash (uncaught exception: `node:internal/…` header or
+ * stack frames) rather than the CLI's own words. A crash says nothing about the credentials.
+ */
+export function looksLikeNodeCrash(text: string): boolean {
+  return /^node:internal\//m.test(text) || /^\s+at\s.+(\(.+\)|:\d+:\d+)\s*$/m.test(text);
+}
+
+/** The `Error: …` line of a crash, which is the part a person can act on. */
+export function crashSummary(text: string): string {
+  const lines = text.split(/\r?\n/).map((l) => l.trim());
+  const errorLine = [...lines].reverse().find((l) => /^\w*Error\b.*:/.test(l));
+  const line = errorLine ?? lines.find((l) => l.length > 0) ?? 'unknown failure';
+  return line.length > 200 ? `${line.slice(0, 200)}…` : line;
+}
 
 export class ScrambleSession {
   readonly #binary: string;
@@ -146,6 +186,7 @@ export class ScrambleSession {
   readonly #stateHome: string | undefined;
   readonly #log: LoggerLike;
   readonly #commandTimeoutMs: number;
+  readonly #verifyTimeoutMs: number;
   readonly #loginTimeoutMs: number;
   readonly #statusTtlMs: number;
   readonly #accountTtlMs: number;
@@ -173,6 +214,7 @@ export class ScrambleSession {
     this.#stateHome = options.stateHome;
     this.#log = options.logger ?? nullLogger;
     this.#commandTimeoutMs = options.commandTimeoutMs ?? 30_000;
+    this.#verifyTimeoutMs = options.verifyTimeoutMs ?? 120_000;
     this.#loginTimeoutMs = options.loginTimeoutMs ?? 180_000;
     this.#statusTtlMs = options.statusTtlMs ?? 15_000;
     this.#accountTtlMs = options.accountTtlMs ?? 300_000;
@@ -196,7 +238,7 @@ export class ScrambleSession {
       this.#log.warn('could not read the Scramble session status', {
         error: err instanceof Error ? err.message : String(err),
       });
-      value = { loggedIn: false };
+      value = { loggedIn: false, unreadable: true };
     }
     this.#status = { value, at: this.#now() };
     return value;
@@ -383,9 +425,16 @@ export class ScrambleSession {
       };
 
       const timer = setTimeout(() => {
+        // What the CLI last said, password scrubbed - the only evidence of whether it was still
+        // working or had hung after succeeding. Logged, never put in the user-facing message.
+        const tail = pending.output.split(pending.password).join('[redacted]').trim().split('\n').slice(-3).join(' | ');
+        this.#log.warn('the Scramble login did not finish after the verification code', {
+          afterMs: this.#verifyTimeoutMs,
+          lastOutput: tail.slice(-300),
+        });
         this.#killPending('verification timed out');
         settle(() => reject(new ControlError('internal', 'the login did not finish in time')));
-      }, this.#commandTimeoutMs);
+      }, this.#verifyTimeoutMs);
       timer.unref?.();
 
       // A rejected code makes `scramble-cli` re-print the same `2FA Code:` prompt and keep
@@ -397,6 +446,25 @@ export class ScrambleSession {
           clearTimeout(timer);
           this.#killPending('verification code rejected');
           settle(() => reject(new ControlError('unauthorized', 'Scramble rejected that verification code — try again')));
+        } else if (/login successful/i.test(chunk)) {
+          // The CLI SAYS it is done; whether the process then exits promptly is its own business
+          // (it did not, in time, on 2026-10-02). Waiting for `close` would turn a good login into
+          // an error and leave the bridge un-restarted. Give the child a moment to exit by itself,
+          // then stop it - the session is already on disk by the time this line is printed.
+          clearTimeout(timer);
+          pending.finished = true;
+          this.#pending = undefined;
+          this.#status = undefined;
+          const reaper = setTimeout(() => {
+            try {
+              pending.child.kill('SIGTERM');
+            } catch {
+              /* already gone */
+            }
+          }, 10_000);
+          reaper.unref?.();
+          pending.child.once('close', () => clearTimeout(reaper));
+          settle(() => resolve());
         }
       };
       pending.child.stdout?.on('data', onReprompt);
@@ -447,6 +515,11 @@ export class ScrambleSession {
   #loginFailure(pending: PendingLogin): ControlError {
     // The captured output is scrubbed of the password before it can reach a message or a log.
     const safe = pending.output.split(pending.password).join('[redacted]');
+    // A crashed CLI is not a rejected password: telling the user "not authorised" sent them to
+    // retype credentials (and the UI to a bearer-token hint) for a fault that was ours.
+    if (looksLikeNodeCrash(safe)) {
+      return new ControlError('internal', `the Scramble CLI crashed while signing in — ${crashSummary(safe)}`);
+    }
     const line = firstMeaningfulLine(safe);
     return new ControlError('unauthorized', line ?? 'Scramble rejected the login');
   }

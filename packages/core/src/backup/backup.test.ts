@@ -44,6 +44,7 @@ import {
   buildBackupArgs,
   buildCatConfigArgs,
   buildForgetArgs,
+  buildImageArgs,
   buildInitArgs,
   buildResticEnv,
   buildSnapshotsArgs,
@@ -185,13 +186,32 @@ void test('a Windows source that is NOT a drive root gets no root excludes', () 
 
 void test('a Linux machine gets none of the Windows names, but does get its own root excludes', () => {
   const excludes = mergeMachineExcludes({ sourcePaths: ['/'], os: 'linux' });
-  assert.deepEqual(excludes, ['/proc', '/sys', '/dev', '/run']);
+  assert.deepEqual(excludes, [
+    '/proc',
+    '/sys',
+    '/dev',
+    '/run',
+    '/var/tmp/scramble-webdav-upload-*',
+    '/tmp/scramble-webdav-upload-*',
+  ]);
   assert.ok(!excludes.some((p) => p.toLowerCase().includes('pagefile')), excludes.join(' '));
 });
 
 void test('a Linux root source always gets its mandatory pseudo-filesystem excludes, even with none configured', () => {
   const excludes = mergeMachineExcludes({ sourcePaths: ['/'], os: 'linux' });
-  assert.deepEqual(excludes, ['/proc', '/sys', '/dev', '/run']);
+  for (const p of ['/proc', '/sys', '/dev', '/run']) assert.ok(excludes.includes(p), excludes.join(' '));
+});
+
+void test("the bridge's scratch upload buffers are excluded on Linux — they vanish mid-walk and read as unreadable", () => {
+  const excludes = mergeMachineExcludes({ sourcePaths: ['/'], os: 'linux' });
+  // The exact patterns, not a prefix: an over-broad `/var/tmp` exclude would drop files a user keeps.
+  assert.ok(excludes.includes('/var/tmp/scramble-webdav-upload-*'), excludes.join(' '));
+  assert.ok(excludes.includes('/tmp/scramble-webdav-upload-*'), excludes.join(' '));
+  assert.ok(!excludes.includes('/var/tmp'), excludes.join(' '));
+  assert.ok(!excludes.includes('/tmp'), excludes.join(' '));
+  // And only where the bridge's tmpdir can be: a non-root Linux source, or any other OS, gets none.
+  assert.deepEqual(mergeMachineExcludes({ sourcePaths: ['/home/sam'], os: 'linux' }), []);
+  assert.deepEqual(mergeMachineExcludes({ sourcePaths: ['/'], os: 'macos' }), []);
 });
 
 void test('a Linux source that is NOT the root gets no root excludes', () => {
@@ -1447,4 +1467,38 @@ void test('exit 3 on a non-Windows machine names the cause restic reported, not 
     assert.doesNotMatch(neutral.message, /no permission|symbolic links/, neutral.message);
   }
   assert.doesNotMatch(classifyResticExit({ code: 3, os: 'linux' }).message, /no permission/);
+});
+
+// ── disk image argv ──────────────────────────────────────────────────────────────────────────────
+
+void test('a partition image is read through --stdin-from-command with the exact argv', () => {
+  assert.deepEqual(
+    buildImageArgs({ device: '/dev/sda1', disk: 'sda', partition: 1, host: 'homeserver', runId: '0123abcd-ef01', prefix: ['elevate', '-n'] }),
+    ['backup', '--json', '--stdin-from-command', '--stdin-filename', 'disk-images/sda/sda1.img', '--tag', 'image', '--tag', 'disk:sda', '--tag', 'part:1', '--tag', 'run:0123abcd-ef01', '--host', 'homeserver', '--', 'elevate', '-n', 'nice', '-n', '19', 'cat', '/dev/sda1'],
+  );
+});
+
+void test('the image argv has no dd and no of= operand and ends with the nice cat reader', () => {
+  const bare = buildImageArgs({ device: '/dev/sda1', disk: 'sda', partition: 1 });
+  assert.deepEqual(bare.slice(-6), ['--', 'nice', '-n', '19', 'cat', '/dev/sda1']);
+  assert.ok(!bare.includes('dd') && !bare.some((a) => a.includes('of=')));
+});
+
+void test('image argv refuses a bad device, disk, partition, runId or prefix — naming the field — and "." / ".."', () => {
+  const field = (f: string) => ({ name: 'MachineBackupError', field: f });
+  for (const device of ['sda1', '/dev/', '/dev/../etc/passwd', '/dev/sda1 ; id', '/dev/sda1/x', '/dev/..', '/dev/.']) {
+    assert.throws(() => buildImageArgs({ device, disk: 'sda', partition: 1 }), field('device'), device);
+  }
+  for (const disk of ['', 'sda/x', 'sda ', 'a,b', '..', '.']) {
+    assert.throws(() => buildImageArgs({ device: '/dev/sda1', disk, partition: 1 }), field('disk'), disk);
+  }
+  for (const partition of [0, -1, 1.5, Number.NaN, 2 ** 53]) {
+    assert.throws(() => buildImageArgs({ device: '/dev/sda1', disk: 'sda', partition }), field('partition'));
+  }
+  for (const runId of ['', 'short', '0123ABCD-ef01', 'not-a-run-id!']) {
+    assert.throws(() => buildImageArgs({ device: '/dev/sda1', disk: 'sda', partition: 1, runId }), field('runId'));
+  }
+  for (const entry of ['', 'bad entry', 'a;b', '$(id)', 'x'.repeat(65)]) {
+    assert.throws(() => buildImageArgs({ device: '/dev/sda1', disk: 'sda', partition: 1, prefix: [entry] }), field('prefix'));
+  }
 });

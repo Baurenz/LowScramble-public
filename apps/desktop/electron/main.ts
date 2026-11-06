@@ -12,8 +12,10 @@
  */
 import { BrowserWindow, app, session } from 'electron';
 import { join } from 'node:path';
+import type { DaemonStatus } from '@lowscramble/ipc';
 import { PUSH_CHANNELS, type ConnectionStatus, type NavigateTarget } from './bridge-api.js';
 import { AutoUpdateController } from './autoUpdate.js';
+import { ensureAutostartOnLaunch } from './autostart.js';
 import { ConnectionStore } from './connection.js';
 import { DaemonBridge } from './daemon.js';
 import { registerIpcHandlers, unregisterIpcHandlers } from './handlers.js';
@@ -196,9 +198,94 @@ async function syncEverything(): Promise<void> {
   }
 }
 
+/** True while the tray is showing a bridge fault, so the recovery event knows to clear it. */
+let bridgeFaultOnTray = false;
+/** Scramble's own API is down (bridge condition `upstream-down`), as last reported by the daemon. */
+let upstreamDownNow = false;
+let upstreamDownDetail = '';
+/**
+ * The ids of the daemon's Scramble vaults, from the last status. A failed job only reads as "the
+ * outage" when it is one of THESE: a direct-SFTP (NAS) job never touches Scramble, so its failure
+ * during an outage is its own news and must keep the plain error state.
+ */
+let scrambleVaultIds: ReadonlySet<string> = new Set();
+/** Whether the daemon connection is up, so a late status response cannot repaint a dropped link. */
+let daemonConnected = false;
+
+/**
+ * Where the tray comes to rest when nothing is running. `bridge.status` fires once per CHANGE, so
+ * every later `sync.progress` frame (a job that was already in flight, the direct SFTP scheduler
+ * which an outage does not gate) or a reconnect used to overwrite the outage state with a plain
+ * "Idle" and nothing re-asserted it. Anything that used to say `idle` says this instead.
+ */
+function restingTrayState(): { state: TrayState; detail: string } {
+  return upstreamDownNow
+    ? { state: 'upstream-down', detail: upstreamDownDetail }
+    : { state: 'idle', detail: '' };
+}
+
+/**
+ * Drive the tray from a daemon status snapshot. Shared by the `status` heartbeat and the one-off
+ * fetch after a (re)connect, because the daemon replays neither `bridge.status` nor `status` on
+ * subscribe: without the fetch a reconnect during an outage read "Idle — everything in sync" until
+ * the next heartbeat (up to 30 s).
+ */
+function applyDaemonStatus(status: DaemonStatus): void {
+  tray?.setConflicts(status.vaults.reduce((sum, vlt) => sum + vlt.totalConflicts, 0));
+  scrambleVaultIds = new Set(status.vaults.map((vlt) => vlt.id));
+  // Always refreshed — also while a decision is pending — so the flags never go stale behind it.
+  const bridgeInfo = status.bridge;
+  upstreamDownNow = bridgeInfo?.condition === 'upstream-down';
+  upstreamDownDetail = upstreamDownNow ? (bridgeInfo?.lastError ?? '') : '';
+  // Driven from `status`, not from `sync.progress`, because this has to be DURABLE: the
+  // progress stream is transient and a reconnect would drop the tray back to "idle" while a
+  // folder is still held. `status` carries the hold itself and repeats on a heartbeat.
+  const pending = status.vaults.reduce(
+    (sum, vlt) =>
+      sum +
+      vlt.folders.filter((f) => f.hold?.kind === 'needs-decision' && f.hold.acknowledgedAt === undefined)
+        .length,
+    0,
+  );
+  if (pending > 0) {
+    tray?.setState(
+      'attention',
+      pending === 1
+        ? 'A folder needs an upload-allowance decision'
+        : `${String(pending)} folders need an upload-allowance decision`,
+    );
+  } else if (upstreamDownNow && tray?.current() === 'idle') {
+    // The heartbeat repeats the bridge's condition, so the tray converges on the truth even if the
+    // one-shot `bridge.status` event was missed or overwritten by a progress frame. Only an idle
+    // tray is touched — a running sync or an unresolved conflict outranks both states.
+    tray.setState('upstream-down', upstreamDownDetail);
+  } else if (!upstreamDownNow && tray?.current() === 'upstream-down') {
+    tray.setState('idle');
+  }
+}
+
 function wireBridgeToUi(): void {
   bridge.onStateChange((status) => {
-    tray?.setState(trayStateFor(status), status.lastError ?? '');
+    daemonConnected = status.state === 'connected';
+    if (!daemonConnected) {
+      // Nothing is known about the daemon until it talks again.
+      upstreamDownNow = false;
+      scrambleVaultIds = new Set();
+    } else {
+      void bridge
+        .request<DaemonStatus>({ op: 'status' })
+        .then((res) => {
+          if (daemonConnected && res.ok && res.data) applyDaemonStatus(res.data);
+        })
+        .catch(() => undefined); // the next heartbeat repairs it
+    }
+    const next = trayStateFor(status);
+    if (next === 'idle') {
+      const rest = restingTrayState();
+      tray?.setState(rest.state, rest.detail);
+    } else {
+      tray?.setState(next, status.lastError ?? '');
+    }
     pushToRenderer(PUSH_CHANNELS.connectionState, status);
   });
 
@@ -210,7 +297,13 @@ function wireBridgeToUi(): void {
         if (phase === 'transferring' || phase === 'checking' || phase === 'queued') {
           tray?.setState('syncing', event.progress.currentFile ?? '');
         } else if (phase === 'error') {
-          tray?.setState('error', 'A sync job failed');
+          // A job that was already in flight when Scramble went down fails with the outage; that is
+          // not "Attention needed", it is the outage the tray already says.
+          if (upstreamDownNow && scrambleVaultIds.has(event.progress.vaultId)) {
+            tray?.setState('upstream-down', upstreamDownDetail);
+          } else {
+            tray?.setState('error', 'A sync job failed');
+          }
         } else if (phase === 'conflict') {
           // ADR-0005: a conflict is terminal-until-resolved and must be visible, never auto-picked.
           tray?.setState('error', 'Conflicts need your decision');
@@ -219,38 +312,34 @@ function wireBridgeToUi(): void {
           // the dashboard said "Waiting on you". Reported from a screenshot, 2026-07-27.
           tray?.setState('attention', 'A folder needs an upload-allowance decision');
         } else {
-          tray?.setState('idle');
+          const rest = restingTrayState();
+          tray?.setState(rest.state, rest.detail);
         }
         break;
       }
       case 'conflict.new':
         tray?.setState('error', 'Conflicts need your decision');
         break;
-      case 'status': {
-        tray?.setConflicts(event.status.vaults.reduce((sum, vlt) => sum + vlt.totalConflicts, 0));
-        // Driven from `status`, not from `sync.progress`, because this has to be DURABLE: the
-        // progress stream is transient and a reconnect would drop the tray back to "idle" while a
-        // folder is still held. `status` carries the hold itself and repeats on a heartbeat.
-        const pending = event.status.vaults.reduce(
-          (sum, vlt) =>
-            sum +
-            vlt.folders.filter(
-              (f) => f.hold?.kind === 'needs-decision' && f.hold.acknowledgedAt === undefined,
-            ).length,
-          0,
-        );
-        if (pending > 0) {
-          tray?.setState(
-            'attention',
-            pending === 1
-              ? 'A folder needs an upload-allowance decision'
-              : `${String(pending)} folders need an upload-allowance decision`,
-          );
-        }
+      case 'status':
+        applyDaemonStatus(event.status);
         break;
-      }
       case 'bridge.status':
-        if (!event.bridge.healthy) tray?.setState('error', event.bridge.lastError ?? 'Bridge unhealthy');
+        upstreamDownNow = event.bridge.condition === 'upstream-down';
+        upstreamDownDetail = upstreamDownNow ? (event.bridge.lastError ?? '') : '';
+        if (upstreamDownNow) {
+          // Scramble's own API is down, not this device — say so instead of "Attention needed".
+          bridgeFaultOnTray = true;
+          tray?.setState('upstream-down', upstreamDownDetail);
+        } else if (!event.bridge.healthy) {
+          bridgeFaultOnTray = true;
+          tray?.setState('error', event.bridge.lastError ?? 'Bridge unhealthy');
+        } else if (bridgeFaultOnTray) {
+          // Recovery used to reach the tray only via a later `sync.progress`, so a bridge that came
+          // back (or Scramble returning) left "Attention needed" up until the next sync happened to
+          // start. A held folder re-asserts itself on the next `status` heartbeat.
+          bridgeFaultOnTray = false;
+          tray?.setState('idle');
+        }
         break;
       default:
         break;
@@ -272,6 +361,7 @@ if (gotTheLock) {
 
   void app.whenReady().then(async () => {
     lockDownSession(session.defaultSession);
+    ensureAutostartOnLaunch();
     if (devServerUrl === undefined) {
       // In dev the CSP comes from the `<meta>` tag the Vite plugin injects (it has to allow the dev
       // server + HMR websocket); in production it is additionally a real response header.

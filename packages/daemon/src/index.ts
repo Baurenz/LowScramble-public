@@ -10,7 +10,9 @@
  * Everything that is actually the daemon lives in `daemon.ts`.
  */
 
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { configPaths, configRoot } from '@lowscramble/core';
 import { DaemonUsageError, parseDaemonArgs, resolveControlToken, USAGE } from './config.js';
 import { Daemon } from './daemon.js';
@@ -197,9 +199,45 @@ function describeError(err: unknown): string {
 }
 
 const entry = process.argv[1];
-const isEntrypoint = entry !== undefined && import.meta.url === pathToFileURL(entry).href;
+/**
+ * "Was this file started directly?" Compared on REAL paths: `import.meta.url` is always the resolved
+ * path, while `process.argv[1]` keeps whatever the launcher gave it — a symlinked checkout
+ * (homeserver: `~/git -> /mnt/ssd/...`) or a `..` segment (`systemd/launch.sh` passes
+ * `<dir>/../dist/index.js`) made the two differ, so the daemon exited 0 without a word and
+ * systemd reported "inactive (dead)". A plain URL comparison stays as the fallback.
+ */
+function startedDirectly(argv1: string | undefined): boolean {
+  if (argv1 === undefined) return false;
+  try {
+    return realpathSync(argv1) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return import.meta.url === pathToFileURL(argv1).href;
+  }
+}
+const isEntrypoint = startedDirectly(entry);
+
+/**
+ * A daemon started from a directory it cannot read (an elevated child of a GUI launched from a
+ * network/mapped/deleted folder, a Task Scheduler start with an odd cwd) fails EVERY child process
+ * that calls `process.cwd()` — observed 2026-11-06: `scramble-cli login` died with
+ * `node:internal/bootstrap/switches/does_own_process_state:142` and the UI called it "not
+ * authorised". Only moves when the current directory is actually unusable, so relative flags keep
+ * their meaning in every working setup.
+ */
+function ensureUsableCwd(): void {
+  try {
+    process.cwd();
+  } catch {
+    try {
+      process.chdir(homedir());
+    } catch {
+      /* nothing better to try — the per-child cwd in session.ts still covers the CLI */
+    }
+  }
+}
 
 if (isEntrypoint) {
+  ensureUsableCwd();
   main(process.argv.slice(2))
     .then((code) => {
       process.exitCode = code;

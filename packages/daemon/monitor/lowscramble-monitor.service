@@ -1,0 +1,58 @@
+# LowScramble CENTRAL monitor — a SYSTEM service on an always-on host (ByHoster; homeserver as standby).
+# Operate: see README.md next to this file.
+#
+# It holds the only mail key in the system and needs no Scramble session, no root and no home dir:
+# DynamicUser + a StateDirectory for what it must remember, and monitor.json / resend.key arrive as
+# systemd credentials (root-owned files, readable by this service only, never in argv or env).
+
+[Unit]
+Description=LowScramble central monitor (heartbeats -> alerts)
+Documentation=https://github.com/Baurenz/LowScramble
+# `tailscale ip -4` must already answer when this starts; if it does not yet, the process exits and
+# Restart= tries again, which is exactly the right behaviour at boot.
+After=network-online.target tailscaled.service
+Wants=network-online.target
+# No start limit: until the tailnet is up `tailscale ip -4` fails, and a monitor that gives up at boot
+# is a monitor nobody is watching. Restart=always with RestartSec keeps trying.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=lowscramble-monitor
+StateDirectoryMode=0700
+LoadCredential=monitor.json:/etc/lowscramble-monitor/monitor.json
+LoadCredential=resend.key:/etc/lowscramble-monitor/resend.key
+
+# %d = this service's credentials directory, %S = /var/lib (the StateDirectory root) — specifiers,
+# not $VARIABLES: they are resolved by systemd itself, whatever ExecStart expands.
+# Adjust the two paths: node (system install) and the checkout that was built with `npm run build`.
+ExecStart=/usr/bin/node /opt/LowScramble/packages/daemon/dist/monitorMain.js --config-dir %d --state-dir %S/lowscramble-monitor
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=lowscramble-monitor
+
+# Hardening: unlike the backup daemon this one needs none of root's reach, so it gets none.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallFilter=@system-service
+UMask=0077
+# MemoryDenyWriteExecute is deliberately absent: V8's JIT needs writable+executable pages.
+
+[Install]
+WantedBy=multi-user.target

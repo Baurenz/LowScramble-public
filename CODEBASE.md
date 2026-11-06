@@ -24,6 +24,7 @@ is the code map only.
 | Define rclone remotes for the unlocked vaults | `packages/core/src/transport/RcloneRemotes.ts` — `baseRemoteEnv()`, `vaultCryptRemoteEnv()`, `buildVaultRemoteEnv()` (crypt-over-webdav, remote-name collision checks), layered on `rclone/env.ts` |
 | Work on settings persistence | `packages/core/src/settings/paths.ts` (config root + per-pair bisync workdir, `SCRAMBLESYNC_CONFIG_DIR` override), `atomicWrite.ts` (temp+fsync+rename, `AsyncQueue`), `migrations.ts` (v1→v2 + repair-don't-crash), `guards.ts` (`assertGlobalIsSyncSafe`), `SettingsStore.ts` |
 | Work on vaults / folder pairs | `packages/core/src/vaults/VaultManager.ts` (assembles `Vault` = `GlobalVaultDef` + `FolderPair[]` + SecretStore state; create/update/remove, addFolder/updateFolder/removeFolder, unlock/lock/forgetKey, `cryptMaterial()`), `vaults/types.ts` (`VaultEncryption` — read the ADR-0014 note first), `vaults/validation.ts` (overlap + traversal rules) |
+| Work on alerts / central monitoring (logged out, stale restore point, failed backup, machine silent) | `packages/daemon/src/alerts.ts` (**pure `evaluateConditions` + `AlertMonitor` state machine + Resend sender**; read the module doc first), `heartbeat.ts` (the daemon's `HeartbeatReporter` + the strict `parseHeartbeat` + `heartbeat.json` loader; wired by `daemon.ts` `#startHeartbeat`), `hub.ts` (**`MonitorHub`: the receiver, one `AlertMonitor` per machine, offline detection, standby gating — read its module doc first**), `monitorMain.ts` (the service entry), `packages/daemon/monitor/` (example configs, systemd unit, README). **A machine never sends mail and holds no mail key**; the monitor (always-on host) does |
 | Work on the daemon | `packages/daemon/src/daemon.ts` (**the composition root — read this first**: settings → secrets → vaults → bridge → rclone → engine → scheduler → control server, plus `applyRemotes()`/`resolveSyncTarget()`), `handler.ts` (every `ControlRequest` op, validation, back-pressure), `ports.ts` (the interface the handler is written against), `index.ts` (flags, signals, crash handlers) |
 | Add a new control-API operation | Add the variant to `ControlRequest` in `packages/ipc/src/index.ts`, then to `CONTROL_OPS` + the `switch` in `packages/daemon/src/handler.ts` and the `DaemonPorts` method it calls (both fail the build until you do), implement it on `Daemon`, add a `packages/cli` command |
 | Map a core error to a control error code | `packages/daemon/src/errors.ts` — `BY_NAME` / `BY_SYNC_FAILURE` / `BY_ERRNO`; anything unmatched becomes `internal` + a log reference, never a raw message |
@@ -147,6 +148,55 @@ apps/
 
 ## Gotchas
 
+- **Mail comes from ONE central monitor, never from a machine — and silence is the signal.** A laptop
+  cannot report that it is off, asleep or off the tailnet, so daemons only push a heartbeat
+  (`heartbeat.json`, once a minute) and `hub.ts` judges what it receives *and what it stops
+  receiving*. The monitor names a machine by the **token** it presented, never by the payload (a
+  stolen laptop must not report as homeserver). Rules that only make sense together: silence is measured
+  from the later of the last heartbeat and the monitor's OWN start (a monitor reboot is not every
+  machine going dark); a machine silent for more than 10 min is shown to its `AlertMonitor` as
+  `'unknown'` (open conditions stay open — neither "resolved" nor newly raised on a guess) and the
+  only live condition is `offline`, whose allowance is per machine (`offlineAfterHours`: homeserver 2,
+  a laptop 72). A `standby` monitor on a second host stays silent while the primary answers
+  `/healthz` and speaks after `takeoverMinutes`; a duplicate mail around a switch-over is accepted,
+  a missing one is not. The listener binds loopback or a 100.64.0.0/10 literal only.
+- **Four rules in `hub.ts` that only make sense together.** (1) *Blind mode:* when a machine's last beat
+  is stale (older than `min(10 min, its allowance)`) its `AlertMonitor` is told `blind` — open conditions
+  stay open, a never-mailed condition's grace is frozen (not run down by silence), nothing is pruned or
+  resolved, and only `offline` is judged. "I can't see it" must never read as "it recovered". (2) *Silence
+  floor:* silence is `now - max(lastSeen, floor)`; the floor is the monitor's own start — except 0 for a
+  machine that was ALREADY past its allowance at the monitor's last persisted round (`lastTickAt`), so a
+  restart neither resolves nor re-raises an open offline. (3) *Mail budget:* 12 mails/hour per machine,
+  then ONE digest ("unusual number of alerts") and the rest wait — a leaked token that flaps cannot flood
+  the inbox. (4) *`/healthz` means "working", not "answering":* 200 only if a round completed in the last
+  5 min and fewer than 3 consecutive sends failed — otherwise a standby would stay quiet behind a monitor
+  that can't mail. A token is exactly 64 hex chars (`openssl rand -hex 32`); placeholders are refused at
+  load. Machine names and `lastRun.message` are stripped of control characters before they reach a mail
+  body (a hostile heartbeat must not forge a paragraph in a mail sent from the owner's domain).
+- **`index.ts` decides "was I started directly?" on REAL paths (`startedDirectly`).** `import.meta.url`
+  is always resolved while `process.argv[1]` keeps the launcher's spelling — the reference install's `~/git` is a
+  symlink and `systemd/launch.sh` passes `<dir>/../dist/index.js` — so a plain URL comparison made the
+  daemon exit 0 without a word (systemd: "inactive (dead)" after 465 ms). A restart after the guard
+  landed (27c7f2b) left homeserver with no daemon until 8e4fd81.
+- **Alert timing (per machine, unchanged from the per-daemon design):** a condition must persist past
+  its grace (logged-out 10 min, bridge-dead 20 min, failed 30 min, stale 3 h — a laptop off all
+  weekend boots "stale"; a gap >30 min between ticks restarts every unsent grace) before the first
+  mail, is re-mailed at most every 24 h, and sends ONE "resolved" mail; a failed send is never
+  recorded as sent. State is persisted (`alerts-state-<machine>.json`). `upstream-down`, `saturated`
+  and quota/user-stopped runs are deliberately NOT alerts. `session.status()` reports
+  `loggedIn:false` when the CLI merely times out — flagged `unreadable`, sent as `'unknown'`.
+
+- **Windows launch-at-login is a Scheduled Task, never the Run key.** The exe is
+  `requireAdministrator`, and a Run-key entry for such an exe raises a UAC prompt at every login, so
+  the machine silently stops backing up after each reboot until someone clicks. `autostart.ts`
+  registers a logon task (`HighestAvailable`, interactive token, 20 s delay, no battery/time limits,
+  explicit working directory) and removes the old Run entry; first run turns it on (marker file in
+  userData records that, so an explicit "off" sticks). Registering needs the elevated process, so
+  it only works from the packaged app. A child that inherits an unreadable cwd dies in
+  `process.cwd()` (`node:internal/bootstrap/switches/does_own_process_state:142`) — the daemon now
+  `chdir`s home when its cwd is unusable and `ScrambleSession` spawns with an explicit cwd; a CLI
+  crash at login is `internal`, never `unauthorized`.
+
 - **The local daemon supervisor respawns a *voluntary* `daemon.shutdown` exit within ~500 ms** — it
   cannot tell one from a crash, and that respawn is exactly what makes "Restart daemon (safe)"
   restart something. Any code that drains the daemon in order to then do something else (the
@@ -247,6 +297,30 @@ apps/
   unbounded allowance would make the one condition a restart fixes the one condition never
   restarted. `daemon.ts`'s `#assertSyncable` accepts `saturated` for the same reason `status()`
   reports it healthy: refusing there rejects a manual sync on a dashboard that says all is well.
+- **Scramble's OWN API being down is not a bridge fault, and a restart cannot cure it.** The bridge
+  swallows vendor errors and answers an empty-body HTTP 500, so an outage and a wedged bridge look
+  identical — on 2026-10-21 `api.scramble.cloud` served a bare nginx 503 for ~4.5 h and the supervisor
+  restarted a healthy bridge every ~45 s (dropping live uploads), the tray read "Attention needed ·
+  HTTP 500:", and the scheduler counted every failed run until folders were PARKED. Hence
+  `BridgeSupervisor`'s `upstreamProbe` (daemon enables `createUpstreamProbe()`; OFF by default in
+  core so tests with a fake `fetchImpl` never touch the network): consulted **only** when the
+  bridge's own probe is `server-error`/`unexpected`, one unauthenticated GET to `api.scramble.cloud`.
+  5xx there ⇒ condition `upstream-down` (no restart, `bridgeRestartWorthwhile` false, clears on the
+  first `ok` probe); anything inconclusive (DNS, TLS, timeout) is `unknown` and keeps the old path —
+  "can't reach Scramble" from THIS machine is never read as "Scramble is down". `Scheduler`'s
+  `upstreamDown` makes it a clock like the quota wall: launch nothing, re-arm ~60 s later, never
+  touch `consecutiveFailures`. Three rules that only make sense together: (1) the verdict is dropped
+  if the child stopped, died, or was respawned (`isRunning`/`pid`) while the probe was in flight — a
+  late `down` must not repaint a dead bridge as an outage; (2) the excuse is bounded: a non-`down`
+  answer while `upstream-down` is tolerated only `serverErrorRestartThreshold` times, then the
+  ordinary degraded/restart path resumes; (3) the daemon's `bridgeUnavailableMessage()` and the
+  clients match the prefix "Scramble Cloud is not answering" — change the wording in one place and
+  the amber/calm rendering silently reverts to red. Tray (`apps/desktop/electron/main.ts`): state
+  `upstream-down` is shown only for a Scramble vault's failed frame while the daemon says the outage
+  is on (`scrambleVaultIds`; a direct SFTP target failing is still a real error), is re-derived from
+  a one-off `status` request after every reconnect (`bridge.status` is not replayed on subscribe), and
+  never hides a pending decision. Official second signal, not used in code:
+  `scramble.hyperping.app`. **Unit-tested only** — the live outage path has not been seen.
 - **A per-file `FileSizeLimitExceeded` is NOT the daily quota**, even though both arrive as a 403
   from the same bridge. It gets its own `file-too-large` signal and `SyncFailureKind` and takes the
   ordinary back-off-then-park path — waiting does not shrink a file, so the quota's pause-and-never-

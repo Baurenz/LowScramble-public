@@ -52,6 +52,11 @@ export interface SystemLayoutCommand {
   needsRoot: boolean;
   /** One line saying what this fact is for, written into the dump's own README. */
   why: string;
+  /**
+   * An empty answer (or "not supported here") is a true answer rather than a failure: a machine
+   * without LVM prints nothing from `pvs`, and a BIOS-booted one has no EFI variables to list.
+   */
+  optional?: boolean;
 }
 
 /**
@@ -119,24 +124,28 @@ function linuxCommands(disks: readonly string[]): SystemLayoutCommand[] {
     },
     {
       file: 'lvm-pvs.txt',
+      optional: true,
       argv: ['pvs', '-o', '+pv_used,pv_free'],
       needsRoot: true,
       why: 'LVM physical volumes.',
     },
     {
       file: 'lvm-vgs.txt',
+      optional: true,
       argv: ['vgs', '-o', '+vg_free_count,vg_extent_size'],
       needsRoot: true,
       why: 'LVM volume groups, including free extents — the figure that decides whether a snapshot-based restore is even possible.',
     },
     {
       file: 'lvm-lvs.txt',
+      optional: true,
       argv: ['lvs', '-o', '+lv_path,lv_size'],
       needsRoot: true,
       why: 'LVM logical volumes and their sizes. Recreating these in the wrong order or size is the usual way a hand-built restore fails.',
     },
     {
       file: 'efibootmgr.txt',
+      optional: true,
       argv: ['efibootmgr', '-v'],
       needsRoot: true,
       why: 'The EFI NVRAM boot entries. These live in motherboard firmware, NOT on the disk, so no disk image contains them — they must be recreated by hand from this.',
@@ -233,6 +242,36 @@ export interface SystemLayoutResult {
   error?: string;
   /** True when this failed *because* it needed privileges we did not have. */
   needsRoot?: boolean;
+  /** Present on an `ok` result that is an honest "nothing here" — said in the README, not hidden. */
+  note?: string;
+}
+
+/**
+ * Decide whether one layout command's outcome is a captured fact, a true "nothing here", or a miss.
+ *
+ * Before this existed an empty `pvs` on a machine with no LVM was reported as `FAILED — exit 0` and
+ * "needed privileges this backup did not have" — a false alarm that taught the reader to ignore the
+ * ⚠ section, which is the one place a real gap is supposed to stand out.
+ */
+export function classifyLayoutOutput(
+  command: Pick<SystemLayoutCommand, 'optional'> & { file?: string },
+  r: { code: number | null; stdout: string; stderr: string },
+  hints: { hasLvmMember?: boolean; efiFirmware?: boolean } = {},
+): { ok: boolean; note?: string } {
+  if (r.code === 0 && r.stdout.trim().length > 0) return { ok: true };
+  if (command.optional === true) {
+    // An empty LVM listing is only believable when the disks show no LVM member at all.
+    if (r.code === 0) {
+      if (hints.hasLvmMember === true && /^lvm-/.test(command.file ?? '')) return { ok: false };
+      return { ok: true, note: 'nothing to report on this machine (e.g. no LVM)' };
+    }
+    // "EFI variables not supported" also appears on an EFI machine whose efivarfs is not mounted;
+    // only a machine that did not boot via EFI firmware may call it BIOS.
+    if (/EFI variables are not supported/i.test(r.stderr) && hints.efiFirmware !== true) {
+      return { ok: true, note: 'not an EFI-booted machine — BIOS boot, so no NVRAM entries exist to restore' };
+    }
+  }
+  return { ok: false };
 }
 
 /**
@@ -275,14 +314,28 @@ export function systemLayoutReadme(input: {
     '5. Fix `/etc/fstab` against the NEW UUIDs — the restored fstab refers to the old ones in `blkid.txt`.',
     '6. `chroot` in, then `grub-install` + `update-grub`, and recreate the EFI entries from `efibootmgr.txt`.',
     '',
-    '**None of this is automated and it must be rehearsed before it is trusted.**',
+    'If a `raw/` directory and `restore-disk.sh` sit beside these files, steps 2 and 4 are automated:',
+    '`raw/` holds the byte-exact first/last MiB of each disk and every boot partition, and the script',
+    'rebuilds the disk with the ORIGINAL partition and filesystem UUIDs, then tells you the one',
+    '`restic restore` command that brings the files back. Read `raw/MANIFEST.json` first — it lists',
+    'anything that could not be captured raw. ⚠ `raw/` holds byte-exact boot partitions: an initramfs',
+    'can embed LUKS keyfiles. It is only ever stored in the encrypted restic repository, mode 0700.',
+    '',
+    '**A restore must be rehearsed before it is trusted — use a spare disk or a loop device.**',
     '',
     '## What each file is',
     '',
   ];
   for (const command of input.commands) {
     const result = byFile.get(command.file);
-    const state = result === undefined ? '(not run)' : result.ok ? 'ok' : `FAILED — ${result.error ?? 'unknown'}`;
+    const state =
+      result === undefined
+        ? '(not run)'
+        : result.ok
+          ? result.note !== undefined
+            ? `ok — ${result.note}`
+            : 'ok'
+          : `FAILED — ${result.error ?? 'unknown'}`;
     lines.push(`- **${command.file}** — ${command.why}`);
     lines.push(`  \`${command.argv.join(' ')}\` → ${state}`);
   }

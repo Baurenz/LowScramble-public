@@ -514,6 +514,79 @@ describe('SyncEngine', () => {
       assert.equal(fake.calls[1]?.args.includes('--dry-run'), false, 'the second call is the real one');
     });
 
+    /**
+     * Found 2026-10-21: a plan of ZERO files / ZERO bytes was held as "does not fit". The ledger's
+     * `headroom(0)` answers `wait` as soon as the day's spend is above the planning ceiling (machine
+     * backups run at ~97 %), and the gate believed it. Nothing to send needs no allowance.
+     */
+    it('never holds a plan with nothing to upload, even when the day is already over the ceiling', async () => {
+      await establishBaseline('pair-1');
+      const engineWithGate = gated(-3_000_000_000); // 3 GB past the 80 % ceiling
+      fake.script = [
+        { lines: [dryRunStats(0, 0)], code: 0 }, // the estimate: nothing to move
+        { lines: [], code: 0 }, // the real run — which must happen
+      ];
+
+      const result = await engineWithGate.run({ vaultId: VAULT, pair: pair() });
+
+      assert.equal(result.failure, undefined, 'an empty plan is not a refusal');
+      assert.equal(result.ok, true);
+      assert.equal(result.plan, undefined);
+      assert.equal(fake.calls.length, 2, 'the estimate, then the real run');
+    });
+
+    /**
+     * Review finding, verified against rclone v1.74.4: a file changed on BOTH sides makes a bisync
+     * `--dry-run` report 0 bytes / 0 transfers ("There was nothing to transfer") while the real run
+     * keeps both versions and moves real bytes. A predicted conflict is not an empty plan.
+     */
+    it('does not treat a dry-run that predicts a conflict as an empty plan', async () => {
+      await establishBaseline('pair-1');
+      const engineWithGate = gated(-3_000_000_000);
+      fake.script = [{ lines: [CONFLICT_LINE, dryRunStats(0, 0)], code: 0 }];
+
+      const result = await engineWithGate.run({ vaultId: VAULT, pair: pair() });
+
+      assert.equal(result.failure, 'quota-plan-required', 'the 0 is not a measurement — the ledger decides');
+      assert.equal(fake.calls.length, 1, 'no real run behind a refusal');
+      // The words must describe what is being waited for, not "would upload 0.0 GB … fits once".
+      assert.match(result.message, /changed on both sides/);
+      assert.doesNotMatch(result.message, /would upload/);
+    });
+
+    /**
+     * Review finding F1: the estimate-skip ("cheap pair") is only earned on a day that had room. An
+     * empty plan waved through on an over-ceiling day must keep being measured, or a big change
+     * arriving later would start unmeasured on a day with no room for it.
+     */
+    it('an empty plan on an over-ceiling day does not earn the estimate-skip', async () => {
+      await establishBaseline('pair-1');
+      const engineWithGate = gated(-3_000_000_000);
+      fake.script = [
+        { lines: [dryRunStats(0, 0)], code: 0 }, // estimate #1: nothing to move
+        { lines: [], code: 0 }, // real run #1
+        { lines: [dryRunStats(0, 0)], code: 0 }, // estimate #2 — must still happen
+        { lines: [], code: 0 }, // real run #2
+      ];
+
+      await engineWithGate.run({ vaultId: VAULT, pair: pair() });
+      await engineWithGate.run({ vaultId: VAULT, pair: pair() });
+
+      assert.equal(fake.calls.length, 4, 'two runs, each preceded by its own estimate');
+      assert.equal(fake.calls[2]?.args.includes('--dry-run'), true, 'the second run is measured again');
+    });
+
+    it('still holds a one-byte plan when the day is over the ceiling — the zero case is not a loophole', async () => {
+      await establishBaseline('pair-1');
+      const engineWithGate = gated(-3_000_000_000);
+      fake.script = [{ lines: [dryRunStats(1, 1)], code: 0 }];
+
+      const result = await engineWithGate.run({ vaultId: VAULT, pair: pair() });
+
+      assert.equal(result.failure, 'quota-plan-required');
+      assert.equal(fake.calls.length, 1, 'no real run behind a refusal');
+    });
+
     it('does not re-estimate a pair that just finished small — but re-arms after a failure', async () => {
       await establishBaseline('pair-1');
       const engineWithGate = gated(56_000_000_000);

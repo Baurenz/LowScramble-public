@@ -35,8 +35,8 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
-import type { Stats } from 'node:fs';
+import { chmod, lstat, mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createWriteStream, existsSync, type Stats } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { hostname, homedir } from 'node:os';
 import {
@@ -58,6 +58,7 @@ import {
   restic as coreRestic,
   resticRestore,
   systemLayout,
+  rawBoot,
   sync as coreSync,
   transport as coreTransport,
   diag as coreDiag,
@@ -159,6 +160,7 @@ import {
   type MachineRunState,
   type QuotaBrake,
 } from './machineBackups.js';
+import { HeartbeatReporter, loadHeartbeatConfig } from './heartbeat.js';
 import {
   mapBridge,
   mapConflict,
@@ -328,6 +330,7 @@ export class Daemon implements DaemonPorts {
    */
   readonly #machineSnapshots = new Map<string, { at: number; points: RestorePointInfo[] }>();
   #machineTimer: NodeJS.Timeout | undefined;
+  #heartbeat: HeartbeatReporter | undefined;
   /**
    * Machine id of a run between "allowed to start" and "spawned".
    *
@@ -498,6 +501,9 @@ export class Daemon implements DaemonPorts {
       // The one place a scheduled run can be capped. Answers `capped` only for a pair the user put
       // into the staged set via `sync.decide`, so automation can never invent a partial upload.
       stagedBudgetFor: (pair) => this.#stagedLaunchFor(pair),
+      // A Scramble outage is a clock too: launch nothing while the bridge says Scramble itself is
+      // down, and never count a run that fails anyway towards parking the pair.
+      upstreamDown: () => this.#bridge.condition === 'upstream-down',
       onError: (err) => this.#log.warn('scheduled sync failed to start', { error: describe(err) }),
     });
     this.#directScheduler = new coreSync.Scheduler({
@@ -605,6 +611,11 @@ export class Daemon implements DaemonPorts {
         const d = ref.daemon;
         return d !== undefined && d.#loadsTheBridge();
       },
+      // The bridge answers an empty HTTP 500 both when it is wedged and when Scramble's own API is
+      // down, and only the first is cured by a restart. On a 5xx probe the supervisor asks Scramble
+      // directly; a 5xx there is `upstream-down` (no restart, no folder parked), anything
+      // inconclusive keeps the old behaviour. Observed 2026-10-21, ~4.5 h of 503s.
+      upstreamProbe: coreTransport.createUpstreamProbe(),
     });
 
     // Optional download-only bridge farm (PERFORMANCE.md Tier 2): manual opt-in via
@@ -632,6 +643,8 @@ export class Daemon implements DaemonPorts {
           const d = ref.daemon;
           return d !== undefined && d.#loadsTheBridge();
         },
+        // Without it every slot restart-loops through a Scramble outage on the empty 500 it relays.
+        upstreamProbe: coreTransport.createUpstreamProbe(),
       });
       farm = theFarm;
       farmProxy = new coreTransport.BridgeFarmProxy({
@@ -776,6 +789,7 @@ export class Daemon implements DaemonPorts {
     }
     this.#statusHeartbeat = setInterval(() => this.#statusEvents.request(), STATUS_HEARTBEAT_MS);
     this.#statusHeartbeat.unref?.();
+    await this.#startHeartbeat();
     // Warm the account snapshot now, while becoming ready — otherwise the FIRST status poll after a
     // (re)start finds `account()` empty (it refreshes lazily) and a client can't tell "signed in,
     // account still loading" from "logged out". On an already-logged-in restart there is no `login`
@@ -845,6 +859,7 @@ export class Daemon implements DaemonPorts {
       this.#scheduler.stop();
       this.#directScheduler.stop();
       this.#stopMachineScheduler();
+      await guard(this.#log, 'stop the heartbeat reporter', () => this.#stopHeartbeat());
       // Before the bridge goes: restic uploads through it, and a child left to discover that on its
       // own would spend its 30 s grace failing rather than releasing the repository lock.
       await guard(this.#log, 'stop the machine backup', () => this.#stopMachineRuns('shutdown'));
@@ -1165,7 +1180,9 @@ export class Daemon implements DaemonPorts {
         message:
           condition === 'saturated'
             ? 'Scramble bridge: busy transferring (health probe queued behind transfers)'
-            : `Scramble bridge: ${condition}`,
+            : condition === 'upstream-down'
+              ? 'Scramble Cloud is down — waiting for it to come back, nothing to fix on this device'
+              : `Scramble bridge: ${condition}`,
       });
       this.#statusDirty();
     });
@@ -1454,9 +1471,12 @@ export class Daemon implements DaemonPorts {
     if (!session.loggedIn) issues.push('Not logged in to Scramble Cloud — run `lowscramble login`.');
     if (!bridgeStatus.healthy) {
       issues.push(
-        `Scramble bridge is ${bridgeStatus.condition}${
-          bridgeStatus.lastError !== undefined ? `: ${bridgeStatus.lastError}` : ''
-        }`,
+        bridgeStatus.condition === 'upstream-down'
+          ? // The supervisor's own sentence already says it is Scramble and not this device.
+            (bridgeStatus.lastError ?? 'Scramble Cloud is down — nothing is wrong on this device')
+          : `Scramble bridge is ${bridgeStatus.condition}${
+              bridgeStatus.lastError !== undefined ? `: ${bridgeStatus.lastError}` : ''
+            }`,
       );
     }
     if (!this.#rclone.isRunning) issues.push('rclone is not running — syncs cannot start.');
@@ -2434,7 +2454,7 @@ export class Daemon implements DaemonPorts {
     // already reports it as healthy, so refusing here would reject a manual sync with "the bridge
     // is not running" on a dashboard that says it is.
     if (condition !== 'healthy' && condition !== 'starting' && condition !== 'saturated') {
-      throw new ControlError('bridge_down', `the Scramble bridge is ${condition}`);
+      throw new ControlError('bridge_down', bridgeUnavailableMessage(condition));
     }
   }
 
@@ -3224,6 +3244,84 @@ export class Daemon implements DaemonPorts {
     return out;
   }
 
+  // ── central monitoring ─────────────────────────────────────────────────────
+
+  /**
+   * Starts the heartbeat reporter if `heartbeat.json` names a monitor; otherwise does nothing.
+   *
+   * This machine NEVER sends mail and holds no mail key: the central monitor (`hub.ts`, on an
+   * always-on host) mails when this daemon is logged out, its restore point is old, or — the case a
+   * machine cannot report about itself — when these heartbeats simply stop. Runs whether or not
+   * auto-sync is on: a machine whose scheduler is off is exactly the one nobody is looking at.
+   */
+  async #startHeartbeat(): Promise<void> {
+    let targets;
+    try {
+      targets = await loadHeartbeatConfig(this.#paths.root);
+    } catch (err) {
+      // A typo here must be loud, but must never keep a backup daemon from starting.
+      this.#log.error('heartbeat.json is invalid — central monitoring is OFF', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    if (targets === undefined) {
+      if (existsSync(join(this.#paths.root, 'alerts.env'))) {
+        // The per-machine mailer this replaced: silently dropping it would turn alerts off unnoticed.
+        this.#log.warn(
+          'alerts.env is IGNORED: machines no longer mail — alerts now come from the central monitor. ' +
+            'Add heartbeat.json (see packages/daemon/monitor/README.md) to be monitored.',
+        );
+      } else {
+        this.#log.info('central monitoring is off (no heartbeat.json)');
+      }
+      return;
+    }
+    const reporter = new HeartbeatReporter({
+      targets,
+      logger: this.#log,
+      snapshot: async () => {
+        const session = await this.#session.status();
+        return {
+          v: 1 as const,
+          host: hostname(),
+          platform: process.platform,
+          daemonVersion: DAEMON_VERSION,
+          sentAt: new Date().toISOString(),
+          loggedIn: session.unreadable === true ? ('unknown' as const) : session.loggedIn,
+          bridgeCondition: this.#bridge.status().condition,
+          machines: this.#machines.list().map((machine) => ({
+            id: machine.id,
+            name: machine.displayName,
+            enabled: machine.enabled,
+            createdAt: machine.createdAt,
+            ...(machine.firstSnapshotAt !== undefined ? { firstSnapshotAt: machine.firstSnapshotAt } : {}),
+            ...(machine.lastRun !== undefined
+              ? {
+                  lastRun: {
+                    ok: machine.lastRun.ok,
+                    message: machine.lastRun.message.slice(0, 1_000),
+                    ...(machine.lastRun.stopped !== undefined ? { stopped: machine.lastRun.stopped } : {}),
+                    ...(machine.lastRun.finishedAt !== undefined ? { finishedAt: machine.lastRun.finishedAt } : {}),
+                    ...(machine.lastRun.snapshotId !== undefined ? { snapshotId: machine.lastRun.snapshotId } : {}),
+                  },
+                }
+              : {}),
+          })),
+        };
+      },
+    });
+    this.#heartbeat = reporter;
+    reporter.start();
+    this.#log.info('central monitoring is on', { targets: targets.length });
+  }
+
+  async #stopHeartbeat(): Promise<void> {
+    // A beat already in flight would spawn the CLI while everything is torn down.
+    await this.#heartbeat?.stop();
+    this.#heartbeat = undefined;
+  }
+
   // ── the machine-backup executor ────────────────────────────────────────────
 
   /**
@@ -3894,12 +3992,23 @@ export class Daemon implements DaemonPorts {
     // cannot be listed simply gets no partition dump, recorded as missing, rather than a command
     // that fails on every run.
     let disks: string[] = [];
+    let inventory = '';
+    const hints: { hasLvmMember?: boolean; efiFirmware?: boolean } = {};
     if (machine.os === 'linux') {
       const found = await captureCommand(
         systemLayout.LINUX_DISK_DISCOVERY,
         systemLayout.SYSTEM_LAYOUT_TIMEOUT_MS,
       );
       if (found.code === 0) disks = systemLayout.parseDiskPaths(found.stdout);
+      const inv = await captureCommand(rawBoot.LINUX_BLOCK_INVENTORY, systemLayout.SYSTEM_LAYOUT_TIMEOUT_MS);
+      if (inv.code === 0) {
+        inventory = inv.stdout;
+        const parsed = rawBoot.parseBlockInventory(inv.stdout);
+        hints.hasLvmMember = parsed.some((d) => d.partitions.some((p) => p.fstype === 'LVM2_member'));
+      } else {
+        this.#log.warn('raw boot capture skipped: could not list block devices', { error: firstLine(inv.stderr) });
+      }
+      hints.efiFirmware = existsSync('/sys/firmware/efi');
     }
     const commands = systemLayout.systemLayoutCommands(machine.os, { disks });
     if (commands.length === 0) return;
@@ -3922,11 +4031,12 @@ export class Daemon implements DaemonPorts {
           ? ['sudo', '-n', ...command.argv]
           : [...command.argv];
       const result = await captureCommand(argv, systemLayout.SYSTEM_LAYOUT_TIMEOUT_MS);
-      const ok = result.code === 0 && result.stdout.trim().length > 0;
+      const verdict = systemLayout.classifyLayoutOutput(command, result, hints);
+      const ok = verdict.ok;
       try {
         await writeFile(
           join(dir, command.file),
-          ok ? result.stdout.slice(0, systemLayout.SYSTEM_LAYOUT_MAX_BYTES) : '',
+          result.code === 0 ? result.stdout.slice(0, systemLayout.SYSTEM_LAYOUT_MAX_BYTES) : '',
           'utf8',
         );
       } catch {
@@ -3936,13 +4046,19 @@ export class Daemon implements DaemonPorts {
         file: command.file,
         ok,
         ...(ok
-          ? {}
+          ? verdict.note !== undefined
+            ? { note: verdict.note }
+            : {}
           : {
               error: firstLine(result.stderr) || `exit ${String(result.code ?? 'spawn-failed')}`,
               ...(command.needsRoot ? { needsRoot: true } : {}),
             }),
       });
     }
+
+    // The byte-exact half: disk edges + boot partitions + the script that applies them. Linux only
+    // (Windows has no equivalent we have verified), and it never throws.
+    if (machine.os === 'linux' && inventory !== '') await this.#captureRawBoot(dir, inventory);
 
     try {
       await writeFile(
@@ -3965,6 +4081,100 @@ export class Daemon implements DaemonPorts {
       captured: results.length - missing,
       missing,
     });
+  }
+
+  /**
+   * Capture the bytes a file-level restore point cannot hold — see `rawBoot.ts` for what, why, and
+   * what honestly is not preserved. Written under `<layout dir>/raw/` so the very snapshot this run
+   * produces carries them: the restore point is then one thing, not a snapshot plus a side file.
+   *
+   * **Never throws, never fails the run.** Every read is `sudo -n head|tail|cat` on a device (no
+   * output path, nothing to modify). A short read, a refusal or a timeout is recorded in the
+   * manifest's `failed` list and the capture carries on; a stale capture from an earlier run is
+   * removed so the manifest never describes bytes that are not the same age as the snapshot.
+   */
+  #rawCaptureRunning = false;
+
+  async #captureRawBoot(layoutDir: string, inventory: string): Promise<void> {
+    // Two overlapping runs would each delete the other's files and renames.
+    if (this.#rawCaptureRunning) return;
+    this.#rawCaptureRunning = true;
+    try {
+      const rawDir = join(layoutDir, rawBoot.RAW_DIRNAME);
+      const scriptPath = join(layoutDir, rawBoot.RESTORE_SCRIPT_FILE);
+      // FIRST, unconditionally, before anything that can return or throw: whatever a previous run
+      // left is stale by definition, and a stale script beside a new snapshot is worse than none.
+      await rm(rawDir, { recursive: true, force: true });
+      await rm(scriptPath, { force: true });
+      await chmod(layoutDir, 0o700);
+
+      const disks = rawBoot.parseBlockInventory(inventory);
+      const plan = rawBoot.planRawCaptures(disks);
+      // mkdir's mode does not tighten an existing directory, and these may carry initramfs keyfiles.
+      await mkdir(rawDir, { recursive: true, mode: 0o700 });
+      await chmod(rawDir, 0o700);
+      const deadline = Date.now() + rawBoot.RAW_OVERALL_DEADLINE_MS;
+
+      const files: rawBoot.RawManifestEntry[] = [];
+      const failed: Array<{ file: string; error: string }> = [];
+      for (const job of plan.jobs) {
+        if (Date.now() > deadline) {
+          failed.push({ file: job.file, error: 'overall raw-capture deadline reached' });
+          continue;
+        }
+        const dest = join(rawDir, job.file);
+        // `timeout` runs AS ROOT inside sudo, so it can kill the reader; the daemon's own SIGKILL
+        // to a root-owned sudo is refused (EPERM) and would leave `cat /dev/…` running for ever.
+        // `nice`/`ionice` keep a multi-GiB read from starving the machine's real workload.
+        const r = await captureRawToFile(
+          [
+            'sudo', '-n', 'nice', '-n', '19', 'timeout', '-s', 'KILL', String(Math.ceil(rawBoot.RAW_CAPTURE_TIMEOUT_MS / 1000)),
+            ...job.argv,
+          ],
+          `${dest}.part`,
+          job.bytes,
+          rawBoot.RAW_CAPTURE_TIMEOUT_MS,
+        );
+        if (r.error !== undefined) {
+          await rm(`${dest}.part`, { force: true });
+          failed.push({ file: job.file, error: r.error });
+          continue;
+        }
+        await rename(`${dest}.part`, dest);
+        files.push({
+          file: job.file,
+          kind: job.kind,
+          disk: job.disk,
+          device: job.device,
+          ...(job.partition !== undefined ? { partition: job.partition } : {}),
+          bytes: r.bytes,
+          sha256: r.sha256,
+          ...(job.offsetBytes !== undefined ? { offsetBytes: job.offsetBytes } : {}),
+        });
+      }
+      const manifest: rawBoot.RawManifest = {
+        schema: 1,
+        capturedAt: new Date().toISOString(),
+        disks: disks.map((d) => ({ name: d.name, sizeBytes: d.sizeBytes, tableType: d.tableType, partitions: d.partitions })),
+        files,
+        skipped: plan.skipped,
+        failed,
+      };
+      await writeFile(join(rawDir, rawBoot.RAW_MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+      const script = join(layoutDir, rawBoot.RESTORE_SCRIPT_FILE);
+      await writeFile(script, rawBoot.restoreDiskScript(manifest), { mode: 0o700 });
+      await chmod(script, 0o700);
+      this.#log.info('raw boot structures captured', {
+        files: files.length,
+        bytes: files.reduce((n, f) => n + f.bytes, 0),
+        failed: failed.length,
+        skipped: plan.skipped.length,
+      });
+    } catch (err) {
+      this.#log.warn('raw boot capture failed', { error: describe(err) });
+    } finally {
+      this.#rawCaptureRunning = false;
+    }
   }
 
   /**
@@ -4085,7 +4295,7 @@ export class Daemon implements DaemonPorts {
     // to answer a health probe (ADR-0011). `status()` reports it healthy, so refusing here would
     // reject a backup with "the bridge is not running" on a dashboard that says it is.
     if (condition !== 'healthy' && condition !== 'starting' && condition !== 'saturated') {
-      throw new ControlError('bridge_down', `the Scramble bridge is ${condition}`);
+      throw new ControlError('bridge_down', bridgeUnavailableMessage(condition));
     }
   }
 
@@ -4343,7 +4553,7 @@ export class Daemon implements DaemonPorts {
     }
     this.#speedTestAt = Date.now();
     if (!this.#bridge.status().healthy) {
-      throw new ControlError('bridge_down', `the Scramble bridge is ${this.#bridge.condition}`);
+      throw new ControlError('bridge_down', bridgeUnavailableMessage(this.#bridge.condition));
     }
     const password = await this.#secrets.get(coreTransport.BRIDGE_SECRET_REF);
     if (password === null || password.length === 0) {
@@ -4528,6 +4738,17 @@ function describe(err: unknown): string {
 }
 
 /**
+ * Why a bridge-bound operation was refused, for a person. `upstream-down` must not read as a local
+ * fault: the bridge is fine, Scramble's own API is answering 5xx, and a client that says "the
+ * bridge is upstream-down" sends the user looking at their own machine.
+ */
+function bridgeUnavailableMessage(condition: coreTransport.BridgeCondition): string {
+  return condition === 'upstream-down'
+    ? 'Scramble Cloud is not answering right now — nothing is wrong on this device, try again once it is back (scheduled syncs and backups resume by themselves)'
+    : `the Scramble bridge is ${condition}`;
+}
+
+/**
  * One sentence for a machine's hold, written for a person.
  *
  * The same text is used for the activity line and for the error a refused `backup.now` returns, so
@@ -4638,6 +4859,89 @@ async function captureCommand(
     child.on('close', (code) => {
       clearTimeout(timer);
       done({ code, stdout, stderr });
+    });
+  });
+}
+
+/**
+ * Stream one read-only command's BINARY stdout into a file, hashing as it goes.
+ *
+ * Exists because `captureCommand` decodes to a string, which would corrupt a disk image. Refuses a
+ * short or long read — the caller asked for exactly `expectedBytes`, and "close enough" is how a
+ * truncated partition ends up looking like a backup. Never rejects; failure is `{ error }`.
+ */
+async function captureRawToFile(
+  argv: readonly string[],
+  dest: string,
+  expectedBytes: number,
+  timeoutMs: number,
+): Promise<{ bytes: number; sha256: string; error?: string }> {
+  const [binary, ...args] = argv;
+  const fail = (error: string): { bytes: number; sha256: string; error: string } => ({ bytes: 0, sha256: '', error });
+  if (binary === undefined) return fail('empty argv');
+  return new Promise((resolve) => {
+    let settled = false;
+    const hash = rawBoot.newSha256();
+    let bytes = 0;
+    let stderr = '';
+    let child: ReturnType<typeof spawn>;
+    const out = createWriteStream(dest, { mode: 0o600 });
+    const done = (r: { bytes: number; sha256: string; error?: string }): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      // The stream's own verdict wins over ours: a last chunk that fails to flush (ENOSPC, EIO)
+      // must not be reported as a capture whose hash matches bytes that never reached the disk.
+      out.once('error', () => undefined);
+      out.end((err?: Error | null) => {
+        if (r.error !== undefined) return resolve(r);
+        if (err) return resolve(fail(describe(err)));
+        if (out.bytesWritten !== expectedBytes) {
+          return resolve(fail(`wrote ${String(out.bytesWritten)} bytes, expected ${String(expectedBytes)}`));
+        }
+        resolve(r);
+      });
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* already gone */
+      }
+      done(fail(`timed out after ${String(timeoutMs)}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    try {
+      child = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch (err) {
+      done(fail(describe(err)));
+      return;
+    }
+    out.on('error', (err) => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* already gone */
+      }
+      done(fail(describe(err)));
+    });
+    child.stdout?.on('data', (chunk: Buffer) => {
+      bytes += chunk.length;
+      hash.update(chunk);
+      if (!out.write(chunk)) {
+        child.stdout?.pause();
+        out.once('drain', () => child.stdout?.resume());
+      }
+    });
+    child.stderr?.setEncoding('utf8');
+    child.stderr?.on('data', (c: string) => {
+      if (stderr.length < 2000) stderr += c;
+    });
+    child.on('error', (err) => done(fail(describe(err))));
+    child.on('close', (code) => {
+      if (code !== 0) return done(fail(firstLine(stderr) || `exit ${String(code ?? 'signal')}`));
+      if (bytes !== expectedBytes) return done(fail(`short or long read: got ${String(bytes)} bytes, expected ${String(expectedBytes)}`));
+      done({ bytes, sha256: hash.digest('hex') });
     });
   });
 }
