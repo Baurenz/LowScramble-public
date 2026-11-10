@@ -204,15 +204,13 @@ export interface ConnectionInput {
  * `storage` — it holds files but cannot run a daemon (a NAS: too little RAM, no Node), so it is
  *   driven *through* another device that mounts it. It is still a first-class entity in the
  *   picker; only the transport differs.
- * `account` — not a machine at all. Laurenz asked for this by name (2026-09-08) after the rail's
- *   "Storage device: NasBox" reading confused which machine a restore point belonged to
- *   (`ThisDevicePanel.tsx`): every OTHER row here answers "which host do I reach", but a vault
- *   definition and its ciphertext live in the Scramble account itself, not on any one of them.
- *   Exactly one such entry exists (`SCRAMBLE_CLOUD_DEVICE_ID`), it has no `host`/`via` — there is
- *   nothing to dial — and picking it navigates straight to the Overview screen instead of calling
- *   `connection.set`.
+ *
+ * There used to be a third role, `account`, for a synthetic "Scramble Cloud" row that opened the
+ * Overview screen (2026-09-08). It was removed on 2026-11-10 when Overview and Backups became the
+ * Home screen: the row and the "Overview" menu entry were two doors to the same page, and the
+ * account-wide numbers it stood for (upload allowance, storage) now sit at the top of Home.
  */
-export type DeviceRole = 'daemon' | 'storage' | 'account';
+export type DeviceRole = 'daemon' | 'storage';
 
 /** Which daemon reaches a `storage` device, and where that device's files appear on it. */
 /** What {@link LowScrambleBridge.autoBindDevice} found, so the GUI can show its evidence. */
@@ -222,9 +220,6 @@ export interface AutoBindResult {
   sample: string[];
   devices: DeviceCandidate[];
 }
-
-/** Stable id of the one synthetic `role: 'account'` entry `discoverDevices` always prepends. */
-export const SCRAMBLE_CLOUD_DEVICE_ID = 'scramble-cloud';
 
 export interface StorageBinding {
   /** Tailnet IPv4 of the hosting daemon, or `'local'` for this machine. */

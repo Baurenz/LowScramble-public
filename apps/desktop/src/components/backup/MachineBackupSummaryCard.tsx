@@ -7,7 +7,7 @@ import { isActiveBackupPhase, machineTone, useAppStore } from '@/store/useAppSto
 
 /**
  * One machine-backup row, compact — the Dashboard's answer to "is my machine backup okay",
- * without repeating the full detail `MachineBackupControl` already gives on "My machines".
+ * without repeating the full detail `MachineBackupControl` already gives on "Backup & SSH sync".
  *
  * Same tone/recoverability rules as that screen (`machineTone`, `machineIsRecoverable`) so the two
  * views can never disagree about whether a machine is protected — only how much they say about it.

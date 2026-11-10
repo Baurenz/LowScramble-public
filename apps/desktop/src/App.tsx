@@ -10,9 +10,8 @@ import { ConflictsScreen } from '@/screens/ConflictsScreen';
 import { ConnectScreen, StartingScreen, SwitchingScreen } from '@/screens/ConnectScreen';
 import { DashboardScreen } from '@/screens/DashboardScreen';
 import { DirectScreen } from '@/screens/DirectScreen';
+import { HomeScreen } from '@/screens/HomeScreen';
 import { LoginScreen } from '@/screens/LoginScreen';
-import { BackupsScreen } from '@/screens/BackupsScreen';
-import { OverviewScreen } from '@/screens/OverviewScreen';
 import { SettingsScreen } from '@/screens/SettingsScreen';
 import type { UpdateStatus } from '../electron/bridge-api';
 import { api, hasBridge } from '@/lib/api';
@@ -126,8 +125,21 @@ export default function App(): React.JSX.Element {
     );
   }
 
+  // `home` stays reachable in steps 2 and 3: it asks every device for its own status and never uses
+  // the daemon this window happens to be driving. Showing the connect/starting screen instead would
+  // hide the whole fleet exactly when it is most useful — "my usual device is down, how are the
+  // others?" — and the rail keeps Settings and the device switcher within reach.
+  const homeStaysUp = route === 'home';
+
   // ── 2 · no daemon behind the window ───────────────────────────────────────
   if (!connected || (bootstrapped && status === undefined)) {
+    if (homeStaysUp) {
+      return (
+        <Frame withRail={bootstrapped}>
+          <HomeScreen />
+        </Frame>
+      );
+    }
     return (
       <Frame>
         <ConnectScreen />
@@ -137,6 +149,13 @@ export default function App(): React.JSX.Element {
 
   // ── 3 · daemon present but still coming up ────────────────────────────────
   if (status?.health === 'starting') {
+    if (homeStaysUp) {
+      return (
+        <Frame withRail>
+          <HomeScreen />
+        </Frame>
+      );
+    }
     return (
       <Frame>
         <StartingScreen />
@@ -151,10 +170,12 @@ export default function App(): React.JSX.Element {
   // able to do, and hide the screen that says so. The machine backups that also live on that screen
   // DO need a session — but they say so themselves, per machine, rather than taking the SSH half
   // of the screen down with them.
-  // `overview` is exempt for a different reason: it fetches OTHER devices' status independently of
+  // `home` is exempt for a different reason: it fetches OTHER devices' status independently of
   // this device's own session, so a login problem here says nothing about whether homeserver (say) is
-  // fine — hiding the one screen that would show that would be exactly backwards.
-  if (!loggedIn && route !== 'settings' && route !== 'direct' && route !== 'overview' && route !== 'backups') {
+  // fine — hiding the one screen that would show that would be exactly backwards. (It is also where
+  // the app opens, so gating it would turn a signed-out device into a login wall before anything
+  // else could be seen.)
+  if (!loggedIn && route !== 'settings' && route !== 'direct' && route !== 'home') {
     return (
       <Frame withRail>
         <LoginScreen />
@@ -165,9 +186,8 @@ export default function App(): React.JSX.Element {
   // ── 5 · the app ───────────────────────────────────────────────────────────
   return (
     <Frame withRail>
+      {route === 'home' ? <HomeScreen /> : null}
       {route === 'dashboard' ? <DashboardScreen /> : null}
-      {route === 'overview' ? <OverviewScreen /> : null}
-      {route === 'backups' ? <BackupsScreen /> : null}
       {route === 'direct' ? <DirectScreen /> : null}
       {route === 'conflicts' ? <ConflictsScreen /> : null}
       {route === 'activity' ? <ActivityScreen /> : null}

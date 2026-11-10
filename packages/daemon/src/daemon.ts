@@ -1588,7 +1588,14 @@ export class Daemon implements DaemonPorts {
         ? { progress: this.#progressWithSource(job.progress, pair.localPath) }
         : {}),
       ...(last !== undefined
-        ? { lastSync: { at: last.finishedAt, ok: last.ok, summary: last.message } }
+        ? {
+            lastSync: {
+              at: last.finishedAt,
+              ok: last.ok,
+              summary: last.message,
+              ...(last.phase === 'cancelled' || last.failure === 'cancelled' ? { cancelled: true } : {}),
+            },
+          }
         : {}),
       conflictCount: this.#conflicts.count(vaultId, pair.id),
       needsResync,

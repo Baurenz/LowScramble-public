@@ -19,5 +19,7 @@
       "@/*": ["./src/*"]
     }
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "electron/bridge-api.ts"]
+  "include": ["src/**/*.ts", "src/**/*.tsx", "electron/bridge-api.ts"],
+  // Tests need Node types the renderer config deliberately lacks; tsconfig.test.json checks them.
+  "exclude": ["src/**/*.test.ts", "src/**/*.test.tsx"]
 }

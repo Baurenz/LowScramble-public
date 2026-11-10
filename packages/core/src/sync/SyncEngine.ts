@@ -23,6 +23,7 @@ import { stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { RcCoreStats } from '../rclone/types.js';
 import { ensurePairStateDir, pairStateDir } from '../settings/paths.js';
+import { clearStaleBisyncLocks } from './staleLock.js';
 import { uploadPriorityRank } from '../vaults/types.js';
 import type { FolderPair } from '../vaults/types.js';
 import { vaultFsSpec } from '../transport/RcloneRemotes.js';
@@ -858,6 +859,9 @@ export class SyncEngine {
     }
 
     const workdir = await this.#pairDir(record.vaultId, pair.id);
+    // A run that died without releasing its lock makes every later run fail `prior lock file
+    // found`. This engine runs one bisync per pair at a time, so anything left here is a dead run's.
+    await clearStaleBisyncLocks(workdir);
     const resync = job.kind === 'resync';
     if (resync) {
       // Seed the --check-access marker locally so the resync propagates it; every subsequent run

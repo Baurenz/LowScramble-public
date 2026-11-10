@@ -12,7 +12,7 @@ import { useAppStore } from '@/store/useAppStore';
 /**
  * The machine you are driving, as a machine.
  *
- * It sits at the top of "My machines" because it was the one machine missing from that screen:
+ * It sits at the top of "Backup & SSH sync" because it was the one machine missing from that screen:
  * the list showed only SSH targets, so the computer actually running the daemon — the one whose
  * disks every action here applies to — appeared nowhere. Laurenz called this out by name.
  *

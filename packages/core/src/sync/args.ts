@@ -531,6 +531,13 @@ export function buildBisyncArgs(input: BisyncArgsInput): string[] {
     '--max-delete',
     String(maxDeletePercent),
     '--create-empty-src-dirs',
+    // A bisync lock is written with an expiry of `--max-lock` from now (renewed while the run is
+    // alive). The default is "never": a run killed mid-flight — an installer replacing the app, a
+    // reboot — left a lock that expired in the year 2226 and blocked every later run of that pair
+    // with `prior lock file found` (PRIMARY_SHARE ⇄ NAS, 2026-11-06 → 2026-11-10). 2m is rclone's
+    // minimum. A live run renews it, so this never lets two runs overlap.
+    '--max-lock',
+    '2m',
   ];
 
   if (resync) {

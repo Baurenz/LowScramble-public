@@ -16,7 +16,7 @@ import { execFile } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { existsSync } from 'node:fs';
 import { assertTailscaleRange, DEFAULT_TAILSCALE_PORT } from '@lowscramble/ipc';
-import { SCRAMBLE_CLOUD_DEVICE_ID, type DeviceCandidate, type StorageBinding } from './bridge-api.js';
+import type { DeviceCandidate, StorageBinding } from './bridge-api.js';
 
 /** Only these can actually run the Node daemon — filters out phones/tablets on the tailnet. */
 const DAEMON_CAPABLE_OS = new Set(['linux', 'windows', 'macos', 'darwin']);
@@ -127,7 +127,9 @@ export async function discoverDevices(
     const ip = firstIPv4(peer.TailscaleIPs);
     const os = peer.OS?.toLowerCase();
     if (ip === undefined || os === undefined || !DAEMON_CAPABLE_OS.has(os)) continue;
-    if (peer.Online !== true) continue;
+    // An OFFLINE peer is kept for now: whether it is a machine the user runs (a daemon token saved
+    // for it) or just somebody's laptop is only known after the token lookup below. A server that
+    // is switched off is exactly the device the fleet view has to show, not hide.
     // Enforce the ADR-0007 invariant at the point of use — every other tailnet-TCP dial in the
     // codebase does. Even though `tailscale status` should only ever report 100.64.0.0/10 CGNAT
     // addresses, we do not TRUST that: a tampered/spoofed status output must not turn the probe
@@ -153,7 +155,7 @@ export async function discoverDevices(
       os,
       host: ip,
       port,
-      online: true,
+      online: peer.Online === true,
       isThisDevice: false,
       hasDaemon: false,
       hasToken: false,
@@ -171,7 +173,8 @@ export async function discoverDevices(
     ...tailnet.map(async (d) => {
       if (d.host === undefined || d.port === undefined) return;
       const [open, token] = await Promise.all([
-        portOpen(d.host, d.port, 1_500),
+        // Nothing to dial on a peer tailscale already reports as offline.
+        d.online ? portOpen(d.host, d.port, 1_500) : Promise.resolve(false),
         tokenFor(d.host, d.port),
       ]);
       d.hasDaemon = open;
@@ -183,9 +186,31 @@ export async function discoverDevices(
   // still a device you may want to sync, just one that needs a host to reach it. That is exactly
   // the NAS case — the DS220j has far too little RAM to run the daemon itself, so "no daemon here"
   // is its permanent, correct state rather than a setup step that is still pending.
+  //
+  // Only a LINUX peer, though. A NAS is Linux (Synology DSM reports `linux`); a Mac or a Windows PC
+  // with no daemon on it is somebody's computer, not a mount point — and on a shared tailnet it is
+  // often somebody ELSE's. A friend's "MacBook Pro" sat in the switcher as a storage device for
+  // weeks, one click from a screen that talked about restoring it. A daemon-less Mac/Windows peer
+  // that the user has explicitly BOUND to a host stays (`via` is set), and one that starts a daemon
+  // turns up as a normal `daemon` device on its own.
+  //
+  // A peer we hold a daemon TOKEN for is the opposite case: the user connected to it before, so it
+  // is a daemon device whose daemon is currently down — a dead remote server must show up as "can't be
+  // reached", not quietly turn into a NAS. Same for an offline one. Both stay `daemon` and are
+  // marked unreachable by whoever probes them.
+  const unusable = new Set<DeviceCandidate>();
   for (const d of tailnet) {
-    if (!d.hasDaemon && d.via === undefined) d.role = 'storage';
+    if (d.hasDaemon || d.hasToken) continue;
+    // Offline and not a known daemon host: nothing to show (a switched-off NAS used to vanish too).
+    if (!d.online) {
+      unusable.add(d);
+      continue;
+    }
+    if (d.via !== undefined) continue;
+    if (d.os === 'linux') d.role = 'storage';
+    else unusable.add(d);
   }
+  const offered = tailnet.filter((d) => !unusable.has(d));
 
   // This device first, then devices you can drive right now, then ones needing setup.
   const rank = (d: DeviceCandidate): number => {
@@ -193,23 +218,6 @@ export async function discoverDevices(
     if (d.hasDaemon) return 1;
     return d.via !== undefined ? 2 : 3;
   };
-  // Not a machine — the account itself. Always present, always first: every row below it answers
-  // "which host do I reach", and this one answers a different question. `kind`/`online`/`hasDaemon`
-  // are unused for this role (`DeviceSwitcher` never dials it) but stay populated with harmless
-  // values rather than `as any`-ing the type just for this one entry.
-  const account: DeviceCandidate = {
-    id: SCRAMBLE_CLOUD_DEVICE_ID,
-    kind: 'local',
-    role: 'account',
-    hostname: 'Scramble Cloud',
-    online: true,
-    isThisDevice: false,
-    hasDaemon: false,
-    hasToken: false,
-  };
 
-  return [
-    account,
-    ...[local, ...tailnet].sort((a, b) => rank(a) - rank(b) || a.hostname.localeCompare(b.hostname)),
-  ];
+  return [local, ...offered].sort((a, b) => rank(a) - rank(b) || a.hostname.localeCompare(b.hostname));
 }

@@ -24,13 +24,13 @@ import { describeError, type DescribedError } from '@/lib/errors';
 import { applyTheme, loadTheme, saveTheme, type ThemePref } from '@/lib/theme';
 
 export type Route =
+  /** Every device at a glance — the start page. Not tied to the device this window drives. */
+  | 'home'
   | 'dashboard'
   | 'direct'
   | 'conflicts'
   | 'activity'
-  | 'settings'
-  | 'overview'
-  | 'backups';
+  | 'settings';
 
 /** A folder pair is identified by (vault, pair) everywhere in the contract. */
 export function pairKey(vaultId: string, pairId: string): string {
@@ -221,7 +221,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   backupSpeedBps: {},
   machineOverrides: {},
   paused: false,
-  route: 'dashboard',
+  route: 'home',
   theme: loadTheme(),
   updateState: undefined,
   pendingAction: undefined,

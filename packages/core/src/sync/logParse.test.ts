@@ -39,6 +39,10 @@ const F = {
     '{"time":"2026-07-22T18:36:35.949125763Z","level":"error","msg":"\\u001b[31mBisync aborted. Must run --resync to recover.\\u001b[0m","source":"bisync/operations.go:210"}',
   failedBisyncAborted:
     '{"time":"2026-07-22T18:36:35.949326984Z","level":"notice","msg":"Failed to bisync: bisync aborted","source":"cmd/cmd.go:334"}',
+  // Captured live 2026-11-10 (rclone v1.74.4) by planting a dead run's lock; the path is shortened.
+  // The message is MULTI-LINE (a "Tip:" follows) — a single-line matcher never saw this failure.
+  failedPriorLock:
+    '{"time":"2026-11-10T17:18:20.3369116+01:00","level":"notice","msg":"Failed to bisync: \\u001b[31mprior lock file found: \\u001b[93mC:\\\\state\\\\a.lck\\u001b[0m\\n\\u001b[35mTip: this indicates that another bisync run (of these same paths) either is still running or was interrupted before completion. \\n\\u001b[0m","source":"cmd/cmd.go:334"}',
   accessTestFailed:
     '{"time":"2026-07-22T18:36:36.583969641Z","level":"error","msg":"Access test failed: Path1 count 1, Path2 count 0 - RCLONE_TEST","source":"bisync/operations.go:507"}',
   checkFileCheckFailed:
@@ -265,6 +269,16 @@ describe('RunLogAccumulator', () => {
     assert.equal(obs.safetyAbort, false);
     assert.equal(obs.needsResync, false);
     assert.equal(obs.stats?.transfers, 5);
+  });
+
+  it('reports a leftover bisync lock in words instead of "rclone exited with code 1"', () => {
+    const acc = new RunLogAccumulator();
+    acc.push(F.failedPriorLock);
+    const obs = acc.observations();
+    assert.match(obs.failureReason ?? '', /running or was interrupted and left a lock/);
+    assert.doesNotMatch(obs.failureReason ?? '', /lck|Tip/);
+    // It is retryable noise, not a baseline problem.
+    assert.equal(obs.needsResync, false);
   });
 
   it('folds a too-many-deletes run into a safety abort that does NOT need a resync', () => {

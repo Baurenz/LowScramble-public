@@ -311,7 +311,7 @@ export function DashboardScreen(): React.JSX.Element {
 
         {/* ── restore points ──────────────────────────────────────────────────
             The Dashboard's answer to "is my whole-machine backup okay" — previously only visible
-            by navigating to "My machines". Shown only when a machine backup is configured, same
+            by navigating to "Backup & SSH sync". Shown only when a machine backup is configured, same
             reasoning as the direct-targets section below it. */}
         {machineBackups.length > 0 ? (
           <div className="space-y-3">
@@ -336,10 +336,13 @@ export function DashboardScreen(): React.JSX.Element {
           </div>
         ) : null}
 
-        {/* ── my machines ─────────────────────────────────────────────────────
-            Shown only when there are any: a user who syncs to the cloud alone should not carry an
-            empty section for a feature they do not use. The "add a machine" invitation lives on the
-            machines screen, which the rail always offers. */}
+        {/* ── SSH sync targets ────────────────────────────────────────────────
+            Other machines this device's folders are mirrored to over SSH — NOT machines of this
+            device (the label used to read "My machines", which made a laptop look like it owned the
+            home server and the NAS). Shown only when there are any: a user who syncs to the cloud
+            alone should not carry an empty section for a feature they do not use. The "add a
+            machine" invitation lives on the "Backup & SSH sync" screen, which the rail always
+            offers. */}
         {machines.length > 0 ? (
           <div className="space-y-3">
             <SectionLabel
@@ -358,7 +361,7 @@ export function DashboardScreen(): React.JSX.Element {
                 </span>
               }
             >
-              My machines
+              Folders sent to other machines (SSH)
             </SectionLabel>
 
             {machines.map((target) => (

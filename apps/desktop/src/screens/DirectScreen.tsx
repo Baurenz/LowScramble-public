@@ -98,8 +98,8 @@ export function DirectScreen(): React.JSX.Element {
   return (
     <>
       <TopBar
-        title="My machines"
-        subtitle="This device and the hardware you own — restore points for whole machines, and folders sent straight over SSH."
+        title="Backup & SSH sync"
+        subtitle="This device's restore points, and the other machines its folders are sent to over SSH — no Scramble Cloud involved."
         actions={
           <Button size="xs" variant="secondary" onClick={() => setAddTargetOpen(true)}>
             <Plus className="size-3" /> Add machine
@@ -115,7 +115,7 @@ export function DirectScreen(): React.JSX.Element {
         />
 
         <section className="space-y-2.5">
-          <SectionLabel>Other machines</SectionLabel>
+          <SectionLabel>Folders sent to other machines (SSH)</SectionLabel>
 
           {targets.length === 0 && unattached.length === 0 ? (
             <Panel className="p-6">

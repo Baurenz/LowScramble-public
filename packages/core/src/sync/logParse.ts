@@ -195,7 +195,15 @@ const ACCESS_FAIL_RE = /^Access test failed:\s*(.+)$/;
 const SUCCESS_RE = /^Bisync successful$/;
 // rclone summarises with either `Failed to bisync: X` or `Failed to bisync with 2 errors: last
 // error was: X` — both observed, so both are matched.
-const FAILED_RE = /^Failed to (?:bi)?sync(?: with \d+ errors?)?:\s*(?:last error was:\s*)?(.+)$/;
+//
+// `[\s\S]+`, not `.+`: rclone appends a multi-line "Tip: …" to some failures — the stale-lock one
+// is `Failed to bisync: prior lock file found: <path>\nTip: this indicates that another bisync run
+// …` (measured live, v1.74.4, 2026-11-10). A single-line `.+$` never matched it, so the failure
+// surfaced as the contentless "rclone exited with code 1" for the four days a dead run's lock
+// blocked every run of the PRIMARY_SHARE ⇄ NAS pair. Only the first line is the reason.
+const FAILED_RE = /^Failed to (?:bi)?sync(?: with \d+ errors?)?:\s*(?:last error was:\s*)?([\s\S]+)$/;
+/** rclone's own wording for a leftover bisync lock (a run that died without releasing it). */
+const STALE_LOCK_RE = /prior lock file found/i;
 const TRANSFERRED_RE = /^(?:Copied|Updated|Renamed|Moved|Deleted|Multi-thread Copied)\b/;
 /** See the module docs' "Quota errors — caveat" section. */
 const QUOTA_RE = /DailyUploadQuotaExceeded|FileSizeLimitExceeded/;
@@ -261,7 +269,20 @@ export function classifyLogRecord(record: RcloneLogRecord): BisyncSignal | null 
   }
 
   const failed = FAILED_RE.exec(msg);
-  if (failed?.[1] !== undefined) return { kind: 'failed', reason: failed[1] };
+  if (failed?.[1] !== undefined) {
+    const reason = firstLine(failed[1]);
+    // The lock path is noise to a person; what they need is that the folder is locked by another
+    // run, and that it is retried. A dead run's lock clears itself (`--max-lock`, and the engine
+    // drops it before the next run) — a live one (a manual rclone) ends when that run ends — so
+    // the wording must hold for both.
+    if (STALE_LOCK_RE.test(reason)) {
+      return {
+        kind: 'failed',
+        reason: 'Another sync of this folder is running or was interrupted and left a lock — a dead run’s lock clears itself, the next run retries.',
+      };
+    }
+    return { kind: 'failed', reason };
+  }
 
   if (record.object !== undefined && TRANSFERRED_RE.test(msg)) {
     return record.size !== undefined

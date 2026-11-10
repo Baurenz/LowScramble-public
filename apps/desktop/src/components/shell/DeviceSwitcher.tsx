@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, ChevronsUpDown, Cloud, HardDrive, Laptop, LayoutGrid, Network, Server, ShieldCheck } from 'lucide-react';
+import { Check, ChevronsUpDown, HardDrive, Laptop, LayoutGrid, Network, Server } from 'lucide-react';
 import { toast } from 'sonner';
 import type { DaemonStatus } from '@lowscramble/ipc';
 import { Button } from '@/components/ui/button';
@@ -14,10 +14,11 @@ import {
 import { Led, TONE_TEXT } from '@/components/primitives/Led';
 import { VersionTag } from '@/components/primitives/VersionTag';
 import { summariseDaemon } from '@/lib/daemonState';
-import { healthOf } from '@/screens/BackupsScreen';
+import { weakestMachine } from '@/lib/fleetHealth';
 import { newestRestorePointAt } from '@/lib/ipcGuards';
 import { formatAbsolute, formatRelative } from '@/lib/format';
 import { api } from '@/lib/api';
+import { whyUnreachable } from '@/lib/deviceReach';
 import { cn } from '@/lib/utils';
 import { aggregate, useAppStore, type Tone } from '@/store/useAppStore';
 import type { DeviceCandidate } from '../../../electron/bridge-api';
@@ -50,9 +51,9 @@ export function DeviceSwitcher(): React.JSX.Element {
   /** The storage device currently being set up, if any — shows the inline binding form. */
   const [binding, setBinding] = useState<DeviceCandidate | undefined>();
   /**
-   * Per-daemon health, keyed by device id — the same independent, disposable probe
-   * `OverviewScreen`/`BackupsScreen` run, just scoped to this dropdown so the badges are ready by
-   * the time a user actually looks at the list rather than only on the dedicated screens.
+   * Per-daemon health, keyed by device id — the same independent, disposable probe `HomeScreen`
+   * runs, just scoped to this dropdown so the badges are ready by the time a user actually looks at
+   * the list rather than only on the Home screen.
    */
   const [health, setHealth] = useState<Record<string, DeviceHealth>>({});
   const activeDevice = useAppStore((s) => s.activeDevice);
@@ -70,7 +71,7 @@ export function DeviceSwitcher(): React.JSX.Element {
       setDevices(found);
 
       // Only `daemon`-role devices have a status of their own to probe — a `storage` device is
-      // reached THROUGH one of these, and `account` isn't a host at all (see DeviceRole).
+      // reached THROUGH one of these (see DeviceRole).
       const daemons = found.filter((d) => d.role === 'daemon');
       setHealth((prev) => {
         const next = { ...prev };
@@ -82,9 +83,10 @@ export function DeviceSwitcher(): React.JSX.Element {
       });
       await Promise.all(
         daemons.map(async (d) => {
-          // Same reachability gate as `OverviewScreen`/`BackupsScreen`: a peer with no saved
-          // token can't be probed silently, so leave it unresolved rather than guessing offline.
-          if (!d.isThisDevice && !d.hasToken) {
+          // Same reachability gate as `HomeScreen`: a peer with no saved token can't be probed
+          // silently, so leave it unresolved rather than guessing offline. One that tailscale says
+          // is off is not worth a connect timeout either.
+          if ((!d.isThisDevice && !d.hasToken) || !d.online) {
             setHealth((prev) => ({ ...prev, [d.id]: { loading: false } }));
             return;
           }
@@ -115,8 +117,6 @@ export function DeviceSwitcher(): React.JSX.Element {
    */
   const reachVia = useCallback(
     (d: DeviceCandidate): { host?: string; port?: number } | undefined => {
-      // Not reachable by definition — `switchTo` short-circuits this role before it would ever ask.
-      if (d.role === 'account') return undefined;
       if (d.role === 'storage') {
         if (d.via === undefined) return undefined;
         return d.via.host === 'local' ? {} : { host: d.via.host, port: d.via.port };
@@ -141,14 +141,6 @@ export function DeviceSwitcher(): React.JSX.Element {
   );
 
   const switchTo = async (d: DeviceCandidate): Promise<void> => {
-    // The account isn't a host — there is nothing to dial, so it never touches `connection.set` or
-    // `activeDevice`. It just opens the one screen that already reads every reachable daemon's
-    // vaults and machine backups side by side.
-    if (d.role === 'account') {
-      setOpen(false);
-      setRoute('overview');
-      return;
-    }
     // A storage device with no host yet can't be driven — but which daemon reaches it is a FACT
     // about the machines, not a preference, and the daemons can already see it. Look it up instead
     // of making the user do it; the form below is only the fallback for an unusual mount point.
@@ -195,6 +187,13 @@ export function DeviceSwitcher(): React.JSX.Element {
 
     setSwitching(true);
     try {
+      // Ask first: `connection.set` persists the target before it connects, so a daemon that is
+      // down would strand the window on a dead host (and reopen onto it at every launch).
+      const unreachable = await whyUnreachable(via);
+      if (unreachable !== undefined) {
+        toast.error(`${d.hostname} can't be reached — staying where you are.`, { description: unreachable });
+        return;
+      }
       // `connection.set` already (re)connects in the main process and returns the resulting status;
       // the new connection state also arrives via the pushed connectionState, so the store stays
       // current without a second full connect cycle. Only reload the new daemon's data here.
@@ -311,13 +310,9 @@ export function DeviceSwitcher(): React.JSX.Element {
           ))
         )}
         <DropdownMenuSeparator />
-        <DropdownMenuItem className="text-2xs" onSelect={() => setRoute('backups')}>
-          <ShieldCheck className="size-3.5" aria-hidden="true" />
-          Backups — every machine…
-        </DropdownMenuItem>
-        <DropdownMenuItem className="text-2xs" onSelect={() => setRoute('overview')}>
+        <DropdownMenuItem className="text-2xs" onSelect={() => setRoute('home')}>
           <LayoutGrid className="size-3.5" aria-hidden="true" />
-          Overview — every device at once…
+          Home — every device at a glance…
         </DropdownMenuItem>
         <DropdownMenuItem className="text-2xs" onSelect={() => setRoute('settings')}>
           <Network className="size-3.5" aria-hidden="true" />
@@ -371,18 +366,19 @@ function DeviceRow({
   disabled: boolean;
 }): React.JSX.Element {
   const storage = device.role === 'storage';
-  const account = device.role === 'account';
   const daemon = device.role === 'daemon';
-  const Icon = account ? Cloud : storage ? HardDrive : device.kind === 'local' ? Laptop : Server;
+  const Icon = storage ? HardDrive : device.kind === 'local' ? Laptop : Server;
   // Every device is now selectable. A storage device with no host yet opens its setup form rather
   // than connecting — "not configured" is a step, not a dead end, which is the whole point of
   // listing devices rather than daemons.
   const needsSetup = storage && device.via === undefined;
+  // A daemon the tailnet says is off cannot be driven, and trying would strand the window on it.
+  const offline = daemon && device.kind !== 'local' && !device.online;
 
   // Only a `daemon` device has a status of its own to read — a storage device's "health" would
   // really be its host's, which is already its own row right here, and an account isn't a host at
   // all. Showing a badge that quietly means something different per row would be worse than none.
-  // Mirrors `OverviewScreen`'s `DeviceCard`: loading is its own tone, a failed/unreachable probe
+  // Mirrors `HomeScreen`'s `DeviceCard`: loading is its own tone, a failed/unreachable probe
   // reads `offline` rather than asking `summariseDaemon` to explain a status it never got.
   const loadingHealth = health === undefined || health.loading;
   const daemonSummary =
@@ -402,7 +398,7 @@ function DeviceRow({
 
   return (
     <DropdownMenuItem
-      disabled={disabled}
+      disabled={disabled || offline}
       onSelect={(e) => {
         e.preventDefault();
         onPick();
@@ -425,14 +421,14 @@ function DeviceRow({
           {device.isThisDevice ? <span className="text-ink-3 font-normal">· this device</span> : null}
         </span>
         <span className={cn('truncate text-2xs', needsSetup ? 'text-ink-3' : 'text-ink-2')}>
-          {account
-            ? 'every vault and machine backup, whichever device holds it'
-            : storage
-              ? device.via !== undefined
-                ? `storage · via ${hostLabel(devices, device.via.host)} · ${device.via.rootPath}`
-                : 'storage · tap to choose which device reaches it'
-              : device.kind === 'local'
-                ? 'Unix socket · no token needed'
+          {storage
+            ? device.via !== undefined
+              ? `storage · via ${hostLabel(devices, device.via.host)} · ${device.via.rootPath}`
+              : 'storage · tap to choose which device reaches it'
+            : device.kind === 'local'
+              ? 'Unix socket · no token needed'
+              : !device.online
+                ? `${device.host} · offline on the tailnet`
                 : device.hasToken
                   ? `${device.host} · token saved`
                   : `${device.host} · needs a token`}
@@ -456,44 +452,29 @@ function DeviceRow({
 function worstMachineHealth(status: DaemonStatus): { tone: Tone; label: string; title: string } | undefined {
   const machines = status.machineBackups;
   if (machines === undefined || machines.length === 0) return undefined;
-  const RANK: Record<Tone, number> = { error: 0, warn: 1, offline: 2, sync: 2, ok: 3 };
-  const now = Date.now();
-  let worst: { tone: Tone; at: string | undefined; since: string | undefined; name: string } | undefined;
-  for (const machine of machines) {
-    const h = healthOf(machine, now);
-    const at = newestRestorePointAt(machine);
-    const candidate = { tone: h.tone, at, since: machine.firstSnapshotAt, name: machine.displayName };
-    // One line has room for one verdict, so it is the weakest guarantee. Between machines that read
-    // the same, that is the one whose newest restore point is OLDEST — otherwise "7 h ago" beside a
-    // machine whose newest is 11 h old would promise more than the daemon can back up. A machine
-    // whose newest point is unknown ranks as the weakest of its tone.
-    const weaker =
-      worst === undefined ||
-      RANK[candidate.tone] < RANK[worst.tone] ||
-      (candidate.tone === worst.tone &&
-        (candidate.at === undefined
-          ? worst.at !== undefined
-          : worst.at !== undefined && Date.parse(candidate.at) < Date.parse(worst.at)));
-    if (weaker) worst = candidate;
-  }
+  // One line has room for one verdict, so it is the weakest guarantee — the same pick Home makes
+  // (`weakestMachine`), so the two can never name different machines for one device.
+  const worst = weakestMachine(machines, Date.now());
   if (worst === undefined) return undefined;
+  const at = newestRestorePointAt(worst.machine);
+  const since = worst.machine.firstSnapshotAt;
   // `firstSnapshotAt` is never offered as the newest point: it dates a machine to its own seed.
   const label =
-    worst.at !== undefined
-      ? `Restore point ${formatRelative(worst.at)}`
-      : worst.since !== undefined
-        ? `Recoverable since ${formatRelative(worst.since)}`
+    at !== undefined
+      ? `Restore point ${formatRelative(at)}`
+      : since !== undefined
+        ? `Recoverable since ${formatRelative(since)}`
         : 'No restore point yet';
-  const when = worst.at ?? worst.since;
+  const when = at ?? since;
   return {
-    tone: worst.tone,
+    tone: worst.health.tone,
     label,
     // Name the machine: this daemon may run backups for several (homeserver itself AND the NAS it
     // mounts), and the row's one line is about whichever is weakest.
     title:
       when !== undefined
-        ? `${worst.name}: ${formatAbsolute(when)}`
-        : `${worst.name}: this machine has never completed a backup.`,
+        ? `${worst.machine.displayName}: ${formatAbsolute(when)}`
+        : `${worst.machine.displayName}: this machine has never completed a backup.`,
   };
 }
 

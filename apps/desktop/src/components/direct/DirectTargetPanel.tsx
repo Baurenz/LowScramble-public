@@ -8,7 +8,7 @@ import { pairKey, useAppStore } from '@/store/useAppStore';
 /**
  * One machine and the folders sent to it.
  *
- * Shared by the Dashboard and the "My machines" screen rather than duplicated, because the Dashboard
+ * Shared by the Dashboard and the "Backup & SSH sync" screen rather than duplicated, because the Dashboard
  * calls itself "the whole system in one view" and was silently lying: it rendered `status.vaults`
  * only, so a 127 GB transfer to the NAS ran with no trace of it anywhere on the home screen — the
  * throughput readout even excluded its bytes. Two copies of this markup would let them drift apart

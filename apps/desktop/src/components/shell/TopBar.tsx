@@ -14,13 +14,26 @@ export function TopBar({
   title,
   subtitle,
   actions,
+  onRefresh,
+  refreshing: refreshingOverride,
+  refreshLabel = 'Refresh from the daemon',
 }: {
   title: string;
   subtitle?: React.ReactNode;
   actions?: React.ReactNode;
+  /**
+   * For a screen that is NOT a mirror of the device this window drives (Home reads every device):
+   * replaces the default "refresh the active daemon" so there is exactly one refresh button, and it
+   * refreshes what the screen shows.
+   */
+  onRefresh?: () => void;
+  refreshing?: boolean;
+  refreshLabel?: string;
 }): React.JSX.Element {
-  const refresh = useAppStore((s) => s.refresh);
-  const refreshing = useAppStore((s) => s.refreshing);
+  const storeRefresh = useAppStore((s) => s.refresh);
+  const storeRefreshing = useAppStore((s) => s.refreshing);
+  const refresh = onRefresh ?? ((): void => void storeRefresh());
+  const refreshing = refreshingOverride ?? storeRefreshing;
 
   return (
     <header className="border-line bg-bg/85 sticky top-0 z-10 flex items-center gap-3 border-b px-6 py-3 backdrop-blur">
@@ -36,9 +49,9 @@ export function TopBar({
           variant="ghost"
           size="icon"
           className="size-7"
-          aria-label="Refresh from the daemon"
-          title="Refresh from the daemon"
-          onClick={() => void refresh()}
+          aria-label={refreshLabel}
+          title={refreshLabel}
+          onClick={() => refresh()}
           disabled={refreshing}
         >
           <RefreshCw className={cn('size-3.5', refreshing ? 'animate-spin' : '')} />

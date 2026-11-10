@@ -318,7 +318,8 @@ export interface FolderPairStatus {
    */
   staged?: boolean;
   progress?: SyncProgress;
-  lastSync?: { at: string; ok: boolean; summary: string };
+  /** `cancelled`: stopped deliberately (user, vault lock, shutdown) — `ok: false`, but not a fault. */
+  lastSync?: { at: string; ok: boolean; summary: string; cancelled?: boolean };
   conflictCount: number;
   /** True until the first successful `bisync --resync` baseline exists for this pair. */
   needsResync: boolean;
