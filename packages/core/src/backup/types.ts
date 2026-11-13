@@ -176,6 +176,15 @@ export const DEFAULT_RESERVE_BYTES = 2 * 1024 ** 3;
 export const MIN_RESERVE_BYTES = DEFAULT_RESERVE_BYTES;
 
 /**
+ * Longest burst window a machine may be configured with: 720 minutes (12 h).
+ *
+ * The burst is only sound because it runs "shortly before the reset": the room the normal reserve
+ * keeps for manual uploads during the day stops being needed as the window closes, and 12 h is half
+ * of it — past that the premise no longer holds and the window is a second daily budget in disguise.
+ */
+export const MAX_BURST_WINDOW_MINUTES = 720;
+
+/**
  * Smallest daily budget a machine may be given: 1 GB.
  *
  * Same sampling argument as {@link MIN_RESERVE_BYTES} — a budget smaller than two poll intervals
@@ -397,6 +406,25 @@ export interface MachineBackup {
    * {@link DEFAULT_RESERVE_BYTES}, and never below {@link MIN_RESERVE_BYTES}.
    */
   reserveBytes: number;
+  /**
+   * Whole minutes before the account's daily upload-quota reset during which this machine may spend
+   * past its normal {@link reserveBytes} and {@link dailyBudgetBytes}, down to
+   * {@link burstReserveBytes}. Absent or 0 = feature off. Never above
+   * {@link MAX_BURST_WINDOW_MINUTES}.
+   *
+   * The normal reserve keeps room for manual uploads during the day; shortly before the reset that
+   * room is no longer needed, so the rest may be used down to a small safety floor that keeps the
+   * account clear of `DailyUploadQuotaExceeded` — a non-retryable 403 that takes every vault sync
+   * on the account down with it for the rest of the window.
+   */
+  burstWindowMinutes?: number;
+  /**
+   * The floor that still holds inside the burst window (see {@link burstWindowMinutes}). Absent =
+   * {@link MIN_RESERVE_BYTES}, never below it — it is the reserve that stands between the burst and
+   * the non-retryable quota 403, so a smaller one would fail at exactly the moment the window
+   * exists for.
+   */
+  burstReserveBytes?: number;
   retention: BackupRetention;
   executor: MachineBackupExecutor;
   /**

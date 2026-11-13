@@ -13,6 +13,6 @@
     { "name": "homeserver",     "token": "<64 hex chars: openssl rand -hex 32>", "offlineAfterHours": 2 },
     { "name": "workstation",      "token": "<64 hex chars: openssl rand -hex 32>", "offlineAfterHours": 72 },
     { "name": "workstation-linux","token": "<64 hex chars: openssl rand -hex 32>", "offlineAfterHours": 72 },
-    { "name": "lowcontabo",  "token": "<64 hex chars: openssl rand -hex 32>", "offlineAfterHours": 2 }
+    { "name": "cloudserver",  "token": "<64 hex chars: openssl rand -hex 32>", "offlineAfterHours": 2 }
   ]
 }

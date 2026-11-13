@@ -24,6 +24,7 @@ import {
   MACHINE_BACKUP_REPO_ROOT,
   MIN_DAILY_BUDGET_BYTES,
   MIN_RESERVE_BYTES,
+  MAX_BURST_WINDOW_MINUTES,
   MachineBackupError,
   NO_VSS_TAG,
   defaultRepoPathFor,
@@ -975,6 +976,76 @@ void test('a filesystem root is a legal source — capturing C:/ is the whole fe
   assert.equal(machine.sourcePaths.length, 1);
 });
 
+void test('burst settings store what was given, and a machine without them stays without them', async () => {
+  const manager = await openManager();
+  const machine = await manager.create({
+    displayName: 'Workstation (Windows)',
+    os: 'windows',
+    sourcePaths: [ROOT],
+    burstWindowMinutes: 45,
+    burstReserveBytes: 3 * 1024 ** 3,
+  });
+  assert.equal(machine.burstWindowMinutes, 45);
+  assert.equal(machine.burstReserveBytes, 3 * 1024 ** 3);
+
+  // 0 is the stored off-switch, not an absent value: writing it must switch the burst off and
+  // leave nothing behind.
+  const off = await manager.update(machine.id, { burstWindowMinutes: 0 });
+  assert.equal(off.burstWindowMinutes, 0);
+  const backOn = await manager.update(machine.id, { burstWindowMinutes: MAX_BURST_WINDOW_MINUTES });
+  assert.equal(backOn.burstWindowMinutes, MAX_BURST_WINDOW_MINUTES);
+
+  const plain = await manager.create({ displayName: 'Plain', os: 'linux', sourcePaths: [ABS('plain')] });
+  assert.equal(plain.burstWindowMinutes, undefined);
+  assert.equal(plain.burstReserveBytes, undefined);
+});
+
+void test('burst settings are refused, never clamped, outside their ranges', async () => {
+  const manager = await openManager();
+  for (const burstWindowMinutes of [MAX_BURST_WINDOW_MINUTES + 1, -1, 1.5]) {
+    await assert.rejects(
+      () =>
+        manager.create({
+          displayName: 'A',
+          os: 'linux',
+          sourcePaths: [ABS('a')],
+          burstWindowMinutes,
+        }),
+      MachineBackupError,
+    );
+  }
+  for (const burstReserveBytes of [MIN_RESERVE_BYTES - 1, 0, -1, 1.5]) {
+    await assert.rejects(
+      () =>
+        manager.create({
+          displayName: 'A',
+          os: 'linux',
+          sourcePaths: [ABS('a')],
+          burstReserveBytes,
+        }),
+      MachineBackupError,
+    );
+  }
+
+  // An update is the likelier way to smuggle a bad number in, so the same bounds hold there.
+  const machine = await manager.create({ displayName: 'M', os: 'linux', sourcePaths: [ABS('m')] });
+  for (const burstWindowMinutes of [MAX_BURST_WINDOW_MINUTES + 1, -1, 1.5]) {
+    await assert.rejects(
+      () => manager.update(machine.id, { burstWindowMinutes }),
+      MachineBackupError,
+    );
+  }
+  for (const burstReserveBytes of [MIN_RESERVE_BYTES - 1, 0]) {
+    await assert.rejects(
+      () => manager.update(machine.id, { burstReserveBytes }),
+      MachineBackupError,
+    );
+  }
+  // A refused patch must not have written anything.
+  assert.equal(manager.require(machine.id).burstWindowMinutes, undefined);
+  assert.equal(manager.require(machine.id).burstReserveBytes, undefined);
+});
+
 void test('an unknown machine id throws rather than returning an empty shape', async () => {
   const manager = await openManager();
   assert.throws(() => manager.require('nope'), MachineBackupNotFoundError);
@@ -1378,6 +1449,40 @@ void test('a stored brake floor below the enforceable minimum is raised, never o
   // And a machine configured above the floor keeps exactly what it was given.
   const raised = loadDevice({ machineBackups: [{ ...STORED, reserveBytes: 10 * 1024 ** 3 }] });
   assert.equal(raised.doc.machineBackups[0]?.reserveBytes, 10 * 1024 ** 3);
+});
+
+void test('burst settings survive a load round trip, and broken ones are repaired on the way in', () => {
+  const kept = loadDevice({
+    machineBackups: [{ ...STORED, burstWindowMinutes: 45, burstReserveBytes: 3 * 1024 ** 3 }],
+  });
+  assert.equal(kept.doc.machineBackups[0]?.burstWindowMinutes, 45);
+  assert.equal(kept.doc.machineBackups[0]?.burstReserveBytes, 3 * 1024 ** 3);
+
+  // 0 is the stored off-switch, not a missing value — positiveInt would have dropped it for being
+  // zero, so the window reads through the non-negative check.
+  const zeroed = loadDevice({ machineBackups: [{ ...STORED, burstWindowMinutes: 0 }] });
+  assert.equal(zeroed.doc.machineBackups[0]?.burstWindowMinutes, 0);
+
+  for (const burstWindowMinutes of [MAX_BURST_WINDOW_MINUTES + 1, -1, 1.5]) {
+    const dropped = loadDevice({ machineBackups: [{ ...STORED, burstWindowMinutes }] });
+    assert.equal(dropped.doc.machineBackups.length, 1);
+    assert.equal(dropped.doc.machineBackups[0]?.burstWindowMinutes, undefined);
+    assert.ok(dropped.report.repairs.some((line) => line.includes('invalid burstWindowMinutes')));
+  }
+
+  // Below the enforceable minimum is raised, never obeyed — the same sampling-interval argument as
+  // the normal reserve. Above the byte ceiling, or not an integer at all, is dropped.
+  const raised = loadDevice({ machineBackups: [{ ...STORED, burstReserveBytes: 100 * 1024 ** 2 }] });
+  assert.equal(raised.doc.machineBackups[0]?.burstReserveBytes, MIN_RESERVE_BYTES);
+  assert.ok(
+    raised.report.repairs.some((line) =>
+      line.includes('burstReserveBytes was below the enforceable minimum'),
+    ),
+  );
+
+  const tooBig = loadDevice({ machineBackups: [{ ...STORED, burstReserveBytes: 2 * 1024 ** 4 }] });
+  assert.equal(tooBig.doc.machineBackups[0]?.burstReserveBytes, undefined);
+  assert.ok(tooBig.report.repairs.some((line) => line.includes('invalid burstReserveBytes')));
 });
 
 void test('an unusable id is reassigned, and the machine keeps its repository', () => {

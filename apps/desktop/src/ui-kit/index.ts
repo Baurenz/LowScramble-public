@@ -1,4 +1,4 @@
-// Aether 2 ui-kit — ported from lowbrain/aether2. Import from "@/ui-kit".
+// Aether 2 ui-kit — ported from the Aether 2 design system. Import from "@/ui-kit".
 export { Eyebrow } from './Eyebrow';
 export { ViewScaffold } from './ViewScaffold';
 export { Card } from './Card';

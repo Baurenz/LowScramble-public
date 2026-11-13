@@ -8,6 +8,7 @@ import type {
   DaemonStatus,
   DeviceSettingsPatch,
   MachineBackupInfo,
+  MachineBackupPatch,
   MachineBackupStatus,
   VaultCreateInput,
 } from '@lowscramble/ipc';
@@ -465,6 +466,60 @@ void test('a machine backup may not be given a zero reserve or a zero budget', a
     input: { ...create, reserveBytes: 2 * 1024 ** 3, dailyBudgetBytes: 68 * 1024 ** 3 },
   });
   assert.equal(ok.ok, true);
+});
+
+void test('burst settings pass through backup.update, and out-of-range ones are refused', async () => {
+  // 0 is a legitimate burstWindowMinutes — the off switch — so only the 721/-1 ends are refused;
+  // burstReserveBytes keeps the normal reserve floor, because it is the last thing between the
+  // burst and the non-retryable quota 403.
+  let seen: MachineBackupPatch | undefined;
+  let created = false;
+  const handle = createControlHandler({
+    ports: fakePorts({
+      createMachineBackup: async () => {
+        created = true;
+        return MACHINE_INFO;
+      },
+      updateMachineBackup: async (_machineId, patch) => {
+        seen = patch;
+        return MACHINE_INFO;
+      },
+    }),
+  });
+  const ok = await handle({
+    op: 'backup.update',
+    machineId: 'm1',
+    patch: { burstWindowMinutes: 45, burstReserveBytes: 3 * 1024 ** 3 },
+  });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(seen, { burstWindowMinutes: 45, burstReserveBytes: 3 * 1024 ** 3 });
+
+  const off = await handle({
+    op: 'backup.update',
+    machineId: 'm1',
+    patch: { burstWindowMinutes: 0 },
+  });
+  assert.equal(off.ok, true);
+  assert.deepEqual(seen, { burstWindowMinutes: 0 });
+
+  const create = { displayName: 'Workstation (Windows)', os: 'windows' as const, sourcePaths: ['C:/'] };
+  const bad: ControlRequest[] = [
+    { op: 'backup.update', machineId: 'm1', patch: { burstWindowMinutes: 721 } },
+    { op: 'backup.update', machineId: 'm1', patch: { burstWindowMinutes: -1 } },
+    { op: 'backup.update', machineId: 'm1', patch: { burstReserveBytes: 0 } },
+    { op: 'backup.update', machineId: 'm1', patch: { burstReserveBytes: 100 * 1024 ** 2 } },
+    { op: 'backup.create', input: { ...create, burstWindowMinutes: 721 } },
+    { op: 'backup.create', input: { ...create, burstWindowMinutes: -1 } },
+    { op: 'backup.create', input: { ...create, burstReserveBytes: 0 } },
+  ];
+  for (const request of bad) {
+    const response = await handle(request);
+    assert.equal(response.ok, false, `${JSON.stringify(request)} should have been rejected`);
+    // Rejected, never clamped: a silently narrowed window or raised floor would leave the caller
+    // believing the burst was configured differently than it is.
+    assert.equal(response.error?.code, 'bad_request');
+  }
+  assert.equal(created, false, 'a refused burst setting reached a port');
 });
 
 void test('daemon.shutdown defaults timeoutMs to two minutes when omitted', async () => {

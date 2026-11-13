@@ -44,7 +44,7 @@ import type {
 import type { CryptOptions, UploadPriority, VaultMode } from '@lowscramble/core';
 // Values, not types: the two brake floors are re-checked here so a bad number is refused at the
 // wire before it ever reaches core's own validation — and there is exactly one definition of them.
-import { MIN_DAILY_BUDGET_BYTES, MIN_RESERVE_BYTES, normaliseLocalPath } from '@lowscramble/core';
+import { MIN_DAILY_BUDGET_BYTES, MIN_RESERVE_BYTES, MAX_BURST_WINDOW_MINUTES, normaliseLocalPath } from '@lowscramble/core';
 import { ControlError, toControlError } from './errors.js';
 import { nullLogger, type LoggerLike } from './logging.js';
 import type { DaemonPorts } from './ports.js';
@@ -927,6 +927,22 @@ function machineBackupCreateInput(value: unknown): MachineBackupCreateInput {
     MAX_BACKUP_BYTES,
   );
   const reserveBytes = optInt(raw['reserveBytes'], 'input.reserveBytes', MIN_RESERVE_BYTES, MAX_BACKUP_BYTES);
+  // The burst window starts at 0 — a client switches the burst off by writing 0, and a floor of 1
+  // would turn that off-switch into a bad_request. Same refuse-never-clamp discipline as above.
+  const burstWindowMinutes = optInt(
+    raw['burstWindowMinutes'],
+    'input.burstWindowMinutes',
+    0,
+    MAX_BURST_WINDOW_MINUTES,
+  );
+  // The burst floor matches the normal reserve floor: it is the last thing between the burst and
+  // the non-retryable quota 403, so it may never be zeroed to "make room".
+  const burstReserveBytes = optInt(
+    raw['burstReserveBytes'],
+    'input.burstReserveBytes',
+    MIN_RESERVE_BYTES,
+    MAX_BACKUP_BYTES,
+  );
   const retention = optRetention(raw['retention'], 'input.retention');
   const executor = optExecutor(raw['executor'], 'input.executor');
   return {
@@ -938,6 +954,8 @@ function machineBackupCreateInput(value: unknown): MachineBackupCreateInput {
     ...(enabled !== undefined ? { enabled } : {}),
     ...(dailyBudgetBytes !== undefined ? { dailyBudgetBytes } : {}),
     ...(reserveBytes !== undefined ? { reserveBytes } : {}),
+    ...(burstWindowMinutes !== undefined ? { burstWindowMinutes } : {}),
+    ...(burstReserveBytes !== undefined ? { burstReserveBytes } : {}),
     ...(retention !== undefined ? { retention } : {}),
     ...(executor !== undefined ? { executor } : {}),
   };
@@ -957,6 +975,18 @@ function machineBackupPatch(value: unknown): MachineBackupPatch {
     MAX_BACKUP_BYTES,
   );
   const reserveBytes = optInt(raw['reserveBytes'], 'patch.reserveBytes', MIN_RESERVE_BYTES, MAX_BACKUP_BYTES);
+  const burstWindowMinutes = optInt(
+    raw['burstWindowMinutes'],
+    'patch.burstWindowMinutes',
+    0,
+    MAX_BURST_WINDOW_MINUTES,
+  );
+  const burstReserveBytes = optInt(
+    raw['burstReserveBytes'],
+    'patch.burstReserveBytes',
+    MIN_RESERVE_BYTES,
+    MAX_BACKUP_BYTES,
+  );
   const retention = optRetention(raw['retention'], 'patch.retention');
   const executor = optExecutor(raw['executor'], 'patch.executor');
   return {
@@ -966,6 +996,8 @@ function machineBackupPatch(value: unknown): MachineBackupPatch {
     ...(enabled !== undefined ? { enabled } : {}),
     ...(dailyBudgetBytes !== undefined ? { dailyBudgetBytes } : {}),
     ...(reserveBytes !== undefined ? { reserveBytes } : {}),
+    ...(burstWindowMinutes !== undefined ? { burstWindowMinutes } : {}),
+    ...(burstReserveBytes !== undefined ? { burstReserveBytes } : {}),
     ...(retention !== undefined ? { retention } : {}),
     ...(executor !== undefined ? { executor } : {}),
   };

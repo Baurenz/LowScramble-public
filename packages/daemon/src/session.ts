@@ -207,6 +207,8 @@ export class ScrambleSession {
    */
   #account: { value: AccountInfo | undefined; dueAt: number } | undefined;
   #accountInFlight = false;
+  /** Why the most recent `info` produced no figure; cleared by the next one that does. */
+  #accountError: string | undefined;
 
   constructor(options: ScrambleSessionOptions = {}) {
     this.#binary = options.binary ?? 'scramble-cli';
@@ -261,17 +263,45 @@ export class ScrambleSession {
     return cached?.value;
   }
 
+  /**
+   * Why the last account refresh failed, in the CLI's own words — `undefined` while the figure is
+   * being read normally.
+   *
+   * For a log line, never for a decision: whether the figure is usable is `observedAt`'s job. It
+   * exists because "the allowance was unreadable" is the reason a machine backup gets stopped, and
+   * the journal should be able to say what `scramble-cli info` actually answered.
+   */
+  lastAccountError(): string | undefined {
+    return this.#accountError;
+  }
+
   /** Force an account/quota refresh. Never throws. */
   async refreshAccount(): Promise<AccountInfo | undefined> {
     if (this.#accountInFlight) return this.#account?.value;
     this.#accountInFlight = true;
     try {
       const session = await this.status();
+      // A status that could not be READ says nothing about the login. Falling through to the
+      // logged-out branch below would throw the snapshot away and wait a whole TTL to look again —
+      // turning one failed subprocess into five minutes without a figure, which is longer than a
+      // machine backup is allowed to run blind. It is a failed refresh like any other.
+      if (session.unreadable === true) {
+        throw new Error('the Scramble session status could not be read');
+      }
       if (!session.loggedIn || session.email === undefined) {
+        this.#accountError = undefined;
         this.#account = { value: undefined, dueAt: this.#now() + this.#accountTtlMs };
         return undefined;
       }
       const result = await this.#run(['info']);
+      // `info` exits non-zero with nothing parseable when its own request to Scramble stalls
+      // (`Error: TIMEOUT_ERROR` after the CLI's own 120 s — seen 2026-11-13 while a backup was
+      // walking, with a one-second answer a minute later). Stamping that as a reading would re-date
+      // an empty figure; it is a failed refresh.
+      if (result.code !== 0) {
+        const said = crashSummary([result.stdout, result.stderr].join('\n'));
+        throw new Error(`${this.#binary} info exited ${String(result.code)}: ${said}`);
+      }
       const observedAt = this.#now();
       const usage = parseDriveUsage(result.stdout);
       // Same one `info` call already being made — the daily quota block sits right below the drive
@@ -285,8 +315,10 @@ export class ScrambleSession {
         ...(Object.keys(upload).length > 0 ? { upload } : {}),
       };
       this.#account = { value, dueAt: observedAt + this.#accountTtlMs };
+      this.#accountError = undefined;
       return value;
     } catch (err) {
+      this.#accountError = err instanceof Error ? err.message : String(err);
       const now = this.#now();
       const previous = this.#account?.value;
       // The numbers are KEPT — an old storage figure still beats none — but `observedAt` travels

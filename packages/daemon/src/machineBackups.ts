@@ -37,8 +37,13 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { process as coreProcess } from '@lowscramble/core';
-import type { DeviceSettings, MachineBackup, MachineWindowSpend } from '@lowscramble/core';
+import { MIN_RESERVE_BYTES, process as coreProcess } from '@lowscramble/core';
+import type {
+  DeviceSettings,
+  MachineBackup,
+  MachineBackupStopReason,
+  MachineWindowSpend,
+} from '@lowscramble/core';
 import type { MachineBackupHold, MachineSeedProgress, UploadQuotaStatus } from '@lowscramble/ipc';
 
 /**
@@ -68,15 +73,49 @@ export const QUOTA_POLL_MS = 60_000;
  * a non-retryable 403 that takes every vault sync on the account down with it for the rest of the
  * window.
  *
- * **Three, not twenty.** The bridge's ceiling can afford ~10 minutes because a restart there is
- * disruptive; here the opposite holds — see the module docs: stopping is *free*. An interrupted
- * restic keeps every pack it uploaded and the next run resumes from them, so a wrong stop costs one
- * tree walk. Being wrong the other way costs the account its day. And the arithmetic agrees: at the
- * bridge's measured peak of ~8.6 MiB/s the 2 GB reserve is about four minutes of uploading, so three
- * blind minutes is the most that can pass without the run outrunning the very reserve it was
- * given.
+ * **Ten at most, three when it is tight — it used to be a flat three, and that was wrong.** The flat
+ * three rested on "stopping is free" (module docs). It is not, for the one machine that needs the
+ * brake most: a seed has no parent snapshot, so every restart re-READS everything already stored
+ * before it reaches a single new byte. Observed 2026-11-06…13 on the NAS root (116 GB over sshfs,
+ * ~3 h to get back to where it was): `scramble-cli info` went quiet for three minutes somewhere in
+ * every walk, the run was stopped with 60+ GB of allowance left, restarted five minutes later and
+ * re-read the same tree — eleven times in a row, a week without one restore point.
+ *
+ * So the allowance for blindness is now sized by what blindness can actually cost
+ * ({@link unreadableTickLimit}): a run may stay blind only for as long as uploading at the bridge's
+ * peak could not carry the account below the hard floor, capped at this many ticks. With tens of GB
+ * of headroom that is ten minutes; close to the floor it shrinks back to the old three, which is
+ * where three was the right answer all along.
  */
-export const MAX_UNREADABLE_QUOTA_TICKS = 3;
+export const MAX_UNREADABLE_QUOTA_TICKS = 10;
+
+/** The blind allowance never shrinks below this — one failed `info` must never stop a run. */
+export const MIN_UNREADABLE_QUOTA_TICKS = 3;
+
+/**
+ * What one blind poll interval can cost: the bridge's measured peak of ~8.6 MiB/s for
+ * {@link QUOTA_POLL_MS} is ~0.54 GB, rounded up.
+ */
+export const BLIND_TICK_BYTES = 600_000_000;
+
+/**
+ * How many polls in a row a run may go without a fresh account figure, given what the account had
+ * left the last time anyone could see it.
+ *
+ * `floor((lastRemaining - hardFloor) / BLIND_TICK_BYTES)`, clamped to
+ * [{@link MIN_UNREADABLE_QUOTA_TICKS}, {@link MAX_UNREADABLE_QUOTA_TICKS}]. The hard floor is the
+ * smallest reserve that exists (`MIN_RESERVE_BYTES`), not the machine's own stop line: overshooting
+ * a daytime reserve by a few GB while blind eats into room kept for manual uploads, which is a pity;
+ * running into `DailyUploadQuotaExceeded` takes every sync on the account down for the rest of the
+ * window, which is the thing a brake is for.
+ */
+export function unreadableTickLimit(lastRemainingBytes: number | undefined, hardFloorBytes: number): number {
+  if (lastRemainingBytes === undefined || !Number.isFinite(lastRemainingBytes)) {
+    return MIN_UNREADABLE_QUOTA_TICKS;
+  }
+  const affordable = Math.floor((lastRemainingBytes - hardFloorBytes) / BLIND_TICK_BYTES);
+  return Math.min(MAX_UNREADABLE_QUOTA_TICKS, Math.max(MIN_UNREADABLE_QUOTA_TICKS, affordable));
+}
 
 /** How often the daemon asks whether any machine is due. Purely local; costs nothing. */
 export const MACHINE_TICK_MS = 60_000;
@@ -279,6 +318,125 @@ export interface QuotaBrake {
   stopAtBytes: number;
   /** `startedWithBytes - stopAtBytes` — this run's budget. */
   spendableBytes: number;
+  /**
+   * Which rule produced {@link stopAtBytes}. Absent reads as `normal`.
+   *
+   * `burst` means the line is the burst floor rather than the daytime reserve or the machine's
+   * budget — see {@link brakeLineFor}.
+   */
+  mode?: BrakeMode;
+}
+
+export type BrakeMode = 'normal' | 'burst';
+
+/** The four numbers the brake reads off a machine. */
+export type BrakePolicy = Pick<
+  MachineBackup,
+  'dailyBudgetBytes' | 'reserveBytes' | 'burstWindowMinutes' | 'burstReserveBytes'
+>;
+
+/**
+ * Where a run stands inside the quota window it is currently spending from.
+ *
+ * Kept per run and re-based when the window rolls, because a run started shortly before the reset
+ * simply carries on into the next day — and from that moment its budget is the new day's, measured
+ * from what the account had when the new window opened for it.
+ */
+export interface BrakeWindow {
+  /** When this window resets, by the server's own figure. */
+  resetAt: number;
+  /** Account-wide allowance left when this run began spending from this window. */
+  startRemainingBytes: number;
+  /** Charged to this machine in this window before that moment. */
+  spentBeforeBytes: number;
+}
+
+// ── the burst window ──────────────────────────────────────────────────────────────────────────
+//
+// Laurenz's rule, 2026-11-13: "use the daily allowance fully, always keep 10 GB overhead for manual
+// uploads, and shortly before the reset the rest may be pushed out to the limit."
+//
+// The daytime reserve (`reserveBytes`) is room kept for a person. In the last stretch before the
+// reset nobody needs it any more — whatever is still unspent then simply expires — so inside the
+// machine's burst window the stop line drops from "reserve, and no more than this machine's budget"
+// to a small floor whose only job is to keep the account clear of the 403.
+
+/** The floor that holds inside the burst window: the machine's own, never above its daytime reserve. */
+export function burstFloorBytes(machine: Pick<MachineBackup, 'reserveBytes' | 'burstReserveBytes'>): number {
+  return Math.min(machine.burstReserveBytes ?? MIN_RESERVE_BYTES, machine.reserveBytes);
+}
+
+/** When this machine's burst window opens ahead of `resetAt` — `undefined` when it has none. */
+export function burstOpensAt(
+  machine: Pick<MachineBackup, 'burstWindowMinutes'>,
+  resetAt: number,
+): number | undefined {
+  const minutes = machine.burstWindowMinutes ?? 0;
+  if (!Number.isFinite(minutes) || minutes <= 0) return undefined;
+  return resetAt - minutes * 60_000;
+}
+
+/**
+ * Whether `now` is inside the machine's burst window.
+ *
+ * No upper bound on purpose. `resetAt` always comes from a reading at most a poll old, and in the
+ * last minute of a window the server says `Reset in: 00:00`, which resolves to *now or just before*.
+ * Treating that as "window over" would re-apply the daytime reserve for exactly one tick and stop a
+ * run seconds before the allowance refills — costing a seed its whole walk for nothing. Once the
+ * window has really rolled the server reports a reset ~24 h away and this is false again by itself.
+ */
+export function inBurstWindow(
+  machine: Pick<MachineBackup, 'burstWindowMinutes'>,
+  at: { resetAt: number; now: number },
+): boolean {
+  const opensAt = burstOpensAt(machine, at.resetAt);
+  return opensAt !== undefined && at.now >= opensAt;
+}
+
+/**
+ * Where the stop line is right now.
+ *
+ * - **normal**: the daytime reserve, or — when the machine's own budget for this window runs out
+ *   first — the point at which that budget is spent.
+ * - **burst**: the burst floor, and the budget does not apply. The budgets split the day between
+ *   machines; what is left over shortly before the reset is nobody's share any more.
+ */
+export function brakeLineFor(input: {
+  machine: BrakePolicy;
+  window: BrakeWindow;
+  now: number;
+  /**
+   * False when `window.resetAt` is not the server's own figure but the local ledger's guess (the
+   * `Reset in:` line was missing or unparseable). The burst rule is a statement about the clock —
+   * "the reset is this close" — so on a guessed reset time there is no burst, only the daytime line.
+   * Absent = true.
+   */
+  resetKnown?: boolean;
+}): { stopAtBytes: number; mode: BrakeMode } {
+  const { machine, window } = input;
+  if (input.resetKnown !== false && inBurstWindow(machine, { resetAt: window.resetAt, now: input.now })) {
+    return { stopAtBytes: burstFloorBytes(machine), mode: 'burst' };
+  }
+  const budgetLeft = Math.max(0, machine.dailyBudgetBytes - Math.max(0, window.spentBeforeBytes));
+  return {
+    stopAtBytes: Math.max(machine.reserveBytes, window.startRemainingBytes - budgetLeft),
+    mode: 'normal',
+  };
+}
+
+/**
+ * When a machine that is waiting for allowance may try again: when its burst window opens, if that
+ * is still ahead, else at the reset.
+ *
+ * The same answer for a refusal at the start gate and for a run braked in flight, so the card, the
+ * scheduler and a restarted daemon all agree on the time.
+ */
+export function quotaResumeAt(
+  machine: Pick<MachineBackup, 'burstWindowMinutes'>,
+  at: { resetAt: number; now: number },
+): number {
+  const opensAt = burstOpensAt(machine, at.resetAt);
+  return opensAt !== undefined && opensAt > at.now ? opensAt : at.resetAt;
 }
 
 export type BrakeDecision =
@@ -363,14 +521,25 @@ export function chargeWindowSpend(
  *
  * `spentThisWindowBytes` is what makes the budget mean what its own documentation says — per quota
  * window, across every run in it, not per run.
+ *
+ * Inside the machine's burst window ({@link brakeLineFor}) neither the budget nor the daytime
+ * reserve applies, only the burst floor. Outside it, a refusal's `until` is the moment that window
+ * opens when the machine has one — that is what starts a waiting machine again shortly before the
+ * reset instead of only after it.
  */
 export function decideQuotaBrake(input: {
   quota: UploadQuotaStatus;
-  machine: Pick<MachineBackup, 'dailyBudgetBytes' | 'reserveBytes'>;
+  machine: BrakePolicy;
   /** Charged to this machine already inside the current window. Absent = nothing yet. */
   spentThisWindowBytes?: number;
+  /** Epoch ms. Only the burst window reads it. */
+  now?: number;
+  /** False when `quota.nextResetAt` is a local guess, not the server's figure — see {@link brakeLineFor}. */
+  resetKnown?: boolean;
 }): BrakeDecision {
   const { quota, machine } = input;
+  const now = input.now ?? Date.now();
+  const resetKnown = input.resetKnown !== false;
   if (quota.source !== 'account') {
     return {
       kind: 'refuse',
@@ -383,28 +552,40 @@ export function decideQuotaBrake(input: {
     };
   }
   const remaining = accountRemainingBytes(quota);
-  const budgetLeft = machine.dailyBudgetBytes - Math.max(0, input.spentThisWindowBytes ?? 0);
-  const spendable = Math.min(budgetLeft, remaining - machine.reserveBytes);
+  const spentBefore = Math.max(0, input.spentThisWindowBytes ?? 0);
+  const line = brakeLineFor({
+    machine,
+    window: { resetAt: quota.nextResetAt, startRemainingBytes: remaining, spentBeforeBytes: spentBefore },
+    now,
+    resetKnown,
+  });
+  const spendable = remaining - line.stopAtBytes;
   if (spendable <= 0) {
     return {
       kind: 'refuse',
       // Which of the two ran out decides the wording, and they are genuinely different situations:
-      // the reserve is the account's, the budget is this machine's. Both reopen at the same reset.
+      // the reserve is the account's, the budget is this machine's. Inside the burst window the
+      // budget does not exist, so only the floor can refuse.
       hold: {
         kind: 'waiting-for-quota',
-        until: quota.nextResetAt,
-        cause: budgetLeft <= 0 ? 'budget-spent' : 'reserve-reached',
+        // On a guessed reset time the burst window's opening is a guess too: wait for the reset.
+        until: resetKnown ? quotaResumeAt(machine, { resetAt: quota.nextResetAt, now }) : quota.nextResetAt,
+        cause:
+          line.mode === 'normal' && machine.dailyBudgetBytes - spentBefore <= 0
+            ? 'budget-spent'
+            : 'reserve-reached',
       },
     };
   }
-  // `remaining - spendable` cannot fall below the reserve: `spendable` is capped at
-  // `remaining - reserveBytes` above.
+  // The line is never below the floor that applies: `brakeLineFor` takes the larger of the reserve
+  // and the budget line, or the burst floor on its own.
   return {
     kind: 'go',
     brake: {
       startedWithBytes: remaining,
-      stopAtBytes: remaining - spendable,
+      stopAtBytes: line.stopAtBytes,
       spendableBytes: spendable,
+      mode: line.mode,
     },
   };
 }
@@ -425,12 +606,55 @@ export function shouldStopForQuota(quota: UploadQuotaStatus, brake: QuotaBrake):
 
 /** What one poll of the brake decides. */
 export type BrakeTickVerdict =
-  /** Keep going. Both fields are this tick's memory — write them straight back onto the run. */
-  | { kind: 'continue'; unreadableTicks: number; observedAt?: number }
-  /** The expected end of a night: the run has spent what it was allowed. */
-  | { kind: 'stop'; cause: 'budget-line' }
+  /**
+   * Keep going. Every field is this tick's memory — write them straight back onto the run.
+   *
+   * `brake`, `window` and `rolled` are present only on a fresh tick that was given a `policy`: the
+   * stop line as it stands now, the window it was measured in, and whether that window is a new one.
+   */
+  | {
+      kind: 'continue';
+      unreadableTicks: number;
+      observedAt?: number;
+      brake?: QuotaBrake;
+      window?: BrakeWindow;
+      rolled?: boolean;
+    }
+  /**
+   * The expected end of a night: the run has spent what it was allowed.
+   *
+   * `window`/`rolled` as on `continue` — a tick can both find the allowance reset and find the new
+   * window's line already reached, and the settle path must charge and pause by the window the run
+   * stopped in, not the one it started in.
+   */
+  | { kind: 'stop'; cause: 'budget-line'; mode: BrakeMode; window?: BrakeWindow; rolled?: boolean }
   /** Nothing can brake this run any more, so it may not keep uploading. */
   | { kind: 'stop'; cause: 'quota-unreadable'; unreadableTicks: number };
+
+/**
+ * Carry a run's window forward to this tick's reading: unchanged inside the same window, re-based
+ * when the allowance has reset under the run.
+ *
+ * A re-based window starts from what the account has *now* with nothing charged yet — the run keeps
+ * going as the new day's run, on the new day's budget.
+ *
+ * Decided by the reset time alone, not by the clock ({@link sameQuotaWindow} also asks whether `now`
+ * is past the stored reset, which is right for a counter read back from disk). Here `at.resetAt` is
+ * a reading taken this very tick, and in a window's last minute the server says `Reset in: 00:00`:
+ * the reset time is then *now*, the allowance has not refilled, and calling that a new window would
+ * re-base the run onto the few GB that are left as if they were a fresh day.
+ */
+export function advanceBrakeWindow(
+  window: BrakeWindow,
+  at: { resetAt: number; remainingBytes: number },
+): { window: BrakeWindow; rolled: boolean } {
+  // Forward only: a reset time that jumps BACK is a worse reading, not a new day.
+  if (at.resetAt - window.resetAt <= WINDOW_MATCH_TOLERANCE_MS) return { window, rolled: false };
+  return {
+    window: { resetAt: at.resetAt, startRemainingBytes: at.remainingBytes, spentBeforeBytes: 0 },
+    rolled: true,
+  };
+}
 
 /**
  * One poll of the brake: stop at the budget, and stop being blind.
@@ -441,8 +665,17 @@ export type BrakeTickVerdict =
  * got. Comparing against the previous tick's stamp needs no staleness constant here and cannot be
  * fooled by a cache that answers instantly with an hour-old figure.
  *
- * After {@link MAX_UNREADABLE_QUOTA_TICKS} such ticks the run is stopped. Stopping is free (see the
- * module docs) and it is not a failure; uploading blind against a non-retryable 403 is neither.
+ * After `maxUnreadableTicks` such ticks the run is stopped — the caller sizes that with
+ * {@link unreadableTickLimit}; left out it is {@link MAX_UNREADABLE_QUOTA_TICKS}. A stop is not a
+ * failure; uploading blind against a non-retryable 403 is neither.
+ *
+ * ## The stop line is recomputed on every fresh tick
+ *
+ * Given a `policy`, the line is not the one fixed at the start gate but {@link brakeLineFor} applied
+ * to *this* reading. Two things move it under a run in flight, and both used to be invisible to a
+ * brake that had no clock: the machine's burst window opening (the line drops to the burst floor),
+ * and the allowance resetting (the run continues on the new window's budget). Without a `policy`
+ * the brake behaves exactly as before and stops at `brake.stopAtBytes`.
  */
 export function decideBrakeTick(input: {
   quota: UploadQuotaStatus;
@@ -454,8 +687,17 @@ export function decideBrakeTick(input: {
   /** The `observedAt` the previous tick accepted. */
   lastObservedAt?: number;
   maxUnreadableTicks?: number;
+  /**
+   * What to recompute the stop line from. Absent = `brake.stopAtBytes` stands for the whole run.
+   *
+   * `resetKnown: false` says this tick's `quota.nextResetAt` is the local ledger's guess rather than
+   * the server's figure. Nothing that depends on the clock is believed then: the window is not
+   * re-based (a guess that differs by hours would hand out a second budget mid-day) and the burst
+   * window does not open. The daytime line still holds, because that needs no clock at all.
+   */
+  policy?: { machine: BrakePolicy; window: BrakeWindow; now: number; resetKnown?: boolean };
 }): BrakeTickVerdict {
-  const { quota, observedAt, lastObservedAt } = input;
+  const { quota, observedAt, lastObservedAt, policy } = input;
   const fresh =
     quota.source === 'account' &&
     observedAt !== undefined &&
@@ -468,9 +710,61 @@ export function decideBrakeTick(input: {
     return { kind: 'continue', unreadableTicks: ticks };
   }
 
-  if (shouldStopForQuota(quota, input.brake)) return { kind: 'stop', cause: 'budget-line' };
-  return { kind: 'continue', unreadableTicks: 0, observedAt };
+  if (policy === undefined) {
+    if (shouldStopForQuota(quota, input.brake)) {
+      return { kind: 'stop', cause: 'budget-line', mode: input.brake.mode ?? 'normal' };
+    }
+    return { kind: 'continue', unreadableTicks: 0, observedAt };
+  }
+
+  const remaining = accountRemainingBytes(quota);
+  const resetKnown = policy.resetKnown !== false;
+  const { window, rolled } = resetKnown
+    ? advanceBrakeWindow(policy.window, { resetAt: quota.nextResetAt, remainingBytes: remaining })
+    : { window: policy.window, rolled: false };
+  const line = brakeLineFor({ machine: policy.machine, window, now: policy.now, resetKnown });
+  if (remaining <= line.stopAtBytes) {
+    return { kind: 'stop', cause: 'budget-line', mode: line.mode, window, rolled };
+  }
+  const brake: QuotaBrake = {
+    startedWithBytes: window.startRemainingBytes,
+    stopAtBytes: line.stopAtBytes,
+    spendableBytes: Math.max(0, window.startRemainingBytes - line.stopAtBytes),
+    mode: line.mode,
+  };
+  return { kind: 'continue', unreadableTicks: 0, observedAt, brake, window, rolled };
 }
+
+/**
+ * What a settled run's own record says about itself.
+ *
+ * `ResticRunner` words a `quota-brake` stop once, for the ordinary case ("today's upload allowance
+ * is spent"). A run the daemon stopped because it could no longer READ the allowance is also
+ * `quota-brake` on the wire (the stop reason is a closed set shared with the GUI), but nothing is
+ * known to have run out — so that sentence put a claim on the record that was false, and it is what
+ * the dashboard and the central monitor's mail show (observed 2026-11-12: the NAS seed's last run
+ * said "allowance is spent" at 6 GB used of 70). The hold carries the truthful text already; this
+ * makes the run agree with it. Every other outcome keeps the runner's own message.
+ */
+export function runMessageFor(input: {
+  message: string;
+  stopped?: MachineBackupStopReason;
+  brakeCause?: 'reserve-reached' | 'budget-spent' | 'quota-unreadable';
+}): string {
+  if (input.stopped === 'quota-brake' && input.brakeCause === 'quota-unreadable') {
+    return QUOTA_UNREADABLE_STOPPED_TEXT;
+  }
+  return input.message;
+}
+
+/**
+ * The one sentence for "stopped because the allowance went unreadable" — the run record and the
+ * machine's hold both say it, so they cannot drift apart.
+ */
+export const QUOTA_UNREADABLE_STOPPED_TEXT =
+  "Scramble's own daily upload figure stopped answering, so this backup was stopped rather than " +
+  'left uploading with nothing to brake it. Everything already uploaded is kept, and it continues ' +
+  'by itself once the figure is back.';
 
 /** Which of the two ways a run can hit its brake this was. */
 export function stopCauseFor(

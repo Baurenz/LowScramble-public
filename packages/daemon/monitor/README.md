@@ -1,7 +1,7 @@
 # LowScramble central monitor
 
 One always-on host (ByHoster; homeserver as standby) watches every machine and is the **only** thing that
-sends mail. Machines (Workstation Windows, Workstation Linux, homeserver, lowcontabo, and the NAS via whichever
+sends mail. Machines (Workstation Windows, Workstation Linux, homeserver, cloudserver, and the NAS via whichever
 daemon backs it up) push a small heartbeat once a minute; the monitor mails when a machine
 
 - is logged out of Scramble (with the exact steps to sign in again),

@@ -294,6 +294,97 @@ void test('session: a failed `info` keeps the numbers but NEVER re-stamps their 
   assert.equal(accountFigureIsFresh(healed, clock), true);
 });
 
+/** Like {@link fakeCli}, but a command can also END the way a stalled request does: output, exit 1. */
+function fakeCliExiting(answer: (op: string) => { out: string; code: number } | 'fail'): SessionSpawn {
+  return (_binary, args, _env) => {
+    const child = new EventEmitter() as unknown as ChildProcess;
+    const mkStream = (): EventEmitter & { setEncoding(): void } =>
+      Object.assign(new EventEmitter(), { setEncoding: (): void => {} });
+    const stdout = mkStream();
+    (child as unknown as { stdout: unknown }).stdout = stdout;
+    (child as unknown as { stderr: unknown }).stderr = mkStream();
+    (child as unknown as { stdin: unknown }).stdin = { end: (): void => {} };
+    const result = answer(args[args.length - 1] ?? '');
+    setImmediate(() => {
+      if (result === 'fail') {
+        child.emit('error', new Error('spawn failed'));
+        return;
+      }
+      stdout.emit('data', result.out);
+      child.emit('close', result.code);
+    });
+    return child;
+  };
+}
+
+void test('session: an `info` that exits non-zero is a failed refresh, and says what the CLI said', async () => {
+  // Measured live 2026-11-13: while a backup walks, `scramble-cli info` now and then ends after its
+  // own 120 s with `Error: TIMEOUT_ERROR` and exit 1 — and answers in a second a minute later. The
+  // exit code used to be ignored, so the empty output was parsed, stamped NOW and stored: the last
+  // good figure was gone and a reading with no quota in it looked fresh.
+  let clock = 1_000_000;
+  let stalled = false;
+  const session = new ScrambleSession({
+    spawnImpl: fakeCliExiting((op) => {
+      if (op === 'status') return { out: STATUS_OUT, code: 0 };
+      if (op === 'info') return stalled ? { out: 'Error: TIMEOUT_ERROR\n', code: 1 } : { out: INFO_OUT, code: 0 };
+      return { out: '', code: 0 };
+    }),
+    now: () => clock,
+  });
+
+  const first = await session.refreshAccount();
+  const readAt = clock;
+  assert.equal(first?.upload?.capBytes, 70_000_000_000);
+  assert.equal(session.lastAccountError(), undefined);
+
+  clock += 60_000;
+  stalled = true;
+  const second = await session.refreshAccount();
+  assert.equal(second?.upload?.capBytes, 70_000_000_000, 'the last good figure was thrown away');
+  assert.equal(second?.observedAt, readAt, 'a failed `info` re-stamped the figure');
+  assert.match(session.lastAccountError() ?? '', /exited 1/);
+  assert.match(session.lastAccountError() ?? '', /TIMEOUT_ERROR/);
+
+  // The next answer clears it: this is the last failure's reason, not a history.
+  clock += 60_000;
+  stalled = false;
+  const healed = await session.refreshAccount();
+  assert.equal(healed?.observedAt, clock);
+  assert.equal(session.lastAccountError(), undefined);
+});
+
+void test('session: a status that could not be read does not throw the account figure away', async () => {
+  // An unreadable status is not a logout. Treated as one, it replaced the snapshot with nothing and
+  // set the next look a whole TTL (5 min) away — longer than a machine backup may run blind, from
+  // one subprocess that failed to start.
+  let clock = 1_000_000;
+  let statusWorks = true;
+  const session = new ScrambleSession({
+    spawnImpl: fakeCliExiting((op) => {
+      if (op === 'status') return statusWorks ? { out: STATUS_OUT, code: 0 } : 'fail';
+      return { out: INFO_OUT, code: 0 };
+    }),
+    now: () => clock,
+  });
+
+  const first = await session.refreshAccount();
+  const readAt = clock;
+  assert.equal(first?.upload?.capBytes, 70_000_000_000);
+
+  clock += 60_000; // past the status cache
+  statusWorks = false;
+  const second = await session.refreshAccount();
+  assert.equal(second?.upload?.capBytes, 70_000_000_000, 'an unreadable status wiped the figure');
+  assert.equal(second?.observedAt, readAt);
+  assert.match(session.lastAccountError() ?? '', /status could not be read/);
+
+  clock += 60_000;
+  statusWorks = true;
+  const healed = await session.refreshAccount();
+  assert.equal(healed?.observedAt, clock);
+});
+
 void test('session: a figure stamped in the future is refused, not treated as infinitely fresh', () => {
   // A clock that jumped backwards must not be able to make an old figure look brand new — the
   // decision behind it is worth a non-retryable 403.

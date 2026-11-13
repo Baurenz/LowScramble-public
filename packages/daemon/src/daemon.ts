@@ -44,6 +44,7 @@ import {
   VaultManager,
   DirectTargetManager,
   MachineBackupManager,
+  MIN_RESERVE_BYTES,
   SEED_TAG,
   machineTagFor,
   createSecretStore,
@@ -136,8 +137,8 @@ import {
   type ResticCapture,
   MACHINE_TICK_MS,
   QUOTA_POLL_MS,
+  QUOTA_UNREADABLE_STOPPED_TEXT,
   RESTIC_PASSWORD_FILE,
-  MAX_UNREADABLE_QUOTA_TICKS,
   RESUME_AFTER_STOP_MS,
   USER_STOP_COOLDOWN_MS,
   accountRemainingBytes,
@@ -151,12 +152,16 @@ import {
   mountLooksMounted,
   nextMachineRunAt,
   passwordFileProblem,
+  quotaResumeAt,
   resolveResticBinary,
   resticPasswordFile,
+  runMessageFor,
   seedProgressFor,
   stopCauseFor,
+  unreadableTickLimit,
   windowSpentBytes,
   windowsRunsElevated,
+  type BrakeWindow,
   type MachineRunState,
   type QuotaBrake,
 } from './machineBackups.js';
@@ -242,14 +247,23 @@ interface ActiveMachineRun {
   /** Polls in a row that produced no new account figure. Bounded — see `decideBrakeTick`. */
   unreadableTicks: number;
   /**
-   * When the quota window this run was launched into resets.
+   * The quota window this run is currently spending from, and where it stood when it began to.
    *
-   * Taken from the server's own figure at the start gate, which is the only moment it is *known* to
-   * be fresh — the gate refuses to start otherwise. What this run spends is charged to this window,
-   * so a run that straddles a reset has its spending land in the window that ended and the new one
-   * opens with a full budget, which is exactly what "per window" means.
+   * Seeded from the server's own figure at the start gate, which is the only moment it is *known* to
+   * be fresh — the gate refuses to start otherwise — and re-based by the poll when the allowance
+   * resets under a run in flight (`decideBrakeTick`). What the run spends is charged to the window
+   * it is in when it settles: a run that carried on past a reset is the new day's run, and what it
+   * spent before the reset belongs to a window that no longer exists.
    */
-  windowResetAt: number;
+  window: BrakeWindow;
+  /** True once {@link window} has been re-based, i.e. this run has lived through a reset. */
+  rolled?: boolean;
+  /**
+   * Account-wide remaining at the last reading a poll accepted (the start gate's, before the first).
+   *
+   * What bounds how long the run may go blind: see `unreadableTickLimit`.
+   */
+  lastRemainingBytes: number;
   /** `AccountInfo.observedAt` of the last figure a poll accepted, so the next can tell it moved. */
   lastObservedAt?: number;
   /**
@@ -1564,6 +1578,18 @@ export class Daemon implements DaemonPorts {
     };
   }
 
+  /**
+   * Whether `#uploadStatus().nextResetAt` is the server's own figure right now.
+   *
+   * It falls back to the ledger's rolling estimate when `scramble-cli info` printed no parseable
+   * `Reset in:` line, and that estimate can be hours off. Everything in the machine-backup brake
+   * that reads the reset time against the clock (the burst window, a window roll) asks this first.
+   */
+  #resetTimeIsAccounts(): boolean {
+    const account = this.#session.account();
+    return accountFigureIsFresh(account, Date.now()) && account?.upload?.resetAt !== undefined;
+  }
+
   async #pairStatus(vault: Vault, pair: FolderPair): Promise<FolderPairStatus> {
     const vaultId = vault.id;
     const job = this.#engine.jobFor(pair.id);
@@ -2745,6 +2771,8 @@ export class Daemon implements DaemonPorts {
         enabled: machine.enabled,
         dailyBudgetBytes: machine.dailyBudgetBytes,
         reserveBytes: machine.reserveBytes,
+        ...(machine.burstWindowMinutes !== undefined ? { burstWindowMinutes: machine.burstWindowMinutes } : {}),
+        ...(machine.burstReserveBytes !== undefined ? { burstReserveBytes: machine.burstReserveBytes } : {}),
         retention: { ...machine.retention },
         executor: machine.executor,
         executedBy,
@@ -2808,6 +2836,8 @@ export class Daemon implements DaemonPorts {
       ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
       ...(input.dailyBudgetBytes !== undefined ? { dailyBudgetBytes: input.dailyBudgetBytes } : {}),
       ...(input.reserveBytes !== undefined ? { reserveBytes: input.reserveBytes } : {}),
+      ...(input.burstWindowMinutes !== undefined ? { burstWindowMinutes: input.burstWindowMinutes } : {}),
+      ...(input.burstReserveBytes !== undefined ? { burstReserveBytes: input.burstReserveBytes } : {}),
       ...(input.retention !== undefined ? { retention: input.retention } : {}),
       ...(input.executor !== undefined ? { executor: input.executor } : {}),
     });
@@ -2832,6 +2862,21 @@ export class Daemon implements DaemonPorts {
       // scope by ~95%, but the GUI kept showing the old ~1 TiB/16-day estimate indefinitely — nothing
       // ever resets a mark that only ever climbs. A scope change invalidates the old mark outright.
       this.#machineScanTotals.delete(machineId);
+    }
+    if (
+      patch.dailyBudgetBytes !== undefined ||
+      patch.reserveBytes !== undefined ||
+      patch.burstWindowMinutes !== undefined ||
+      patch.burstReserveBytes !== undefined
+    ) {
+      // A machine waiting for allowance was told when to try again under the OLD numbers. Dropping
+      // that wait lets the next tick ask the start gate afresh — which either starts it or sets the
+      // right time. A run in flight needs nothing: its poll reads the machine anew every minute.
+      const state = this.#machineState.get(machineId);
+      if (state?.hold?.kind === 'waiting-for-quota') {
+        delete state.pausedUntil;
+        delete state.hold;
+      }
     }
     if (patch.enabled !== undefined && patch.enabled !== before.enabled) {
       // Turning the switch off stops the run in flight, because that is what it is for: he travels
@@ -3457,18 +3502,24 @@ export class Daemon implements DaemonPorts {
     // minutes old, and five minutes is several gigabytes at full bridge speed.
     await this.#session.refreshAccount();
     const quota = this.#uploadStatus();
+    const startNow = Date.now();
+    // Through `currentWindowSpend`, never `#machineState` alone — on a daemon that has just started
+    // that map is empty, and a restart is exactly what a braked seed lives through.
+    const spentBefore = windowSpentBytes(currentWindowSpend(this.#machineState.get(machine.id), machine), {
+      resetAt: quota.nextResetAt,
+      now: startNow,
+    });
     const decision = decideQuotaBrake({
       quota,
       machine,
       // The budget is per quota WINDOW, not per run: a night already braked at it must not get the
       // whole thing again five minutes later, which is what a restart-dropped pause or a manual
-      // "Back up now" used to do. Through `currentWindowSpend`, never `#machineState` alone — on a
-      // daemon that has just started that map is empty, and a restart is exactly what a braked seed
-      // lives through.
-      spentThisWindowBytes: windowSpentBytes(
-        currentWindowSpend(this.#machineState.get(machine.id), machine),
-        { resetAt: quota.nextResetAt, now: Date.now() },
-      ),
+      // "Back up now" used to do.
+      spentThisWindowBytes: spentBefore,
+      // The clock is what opens the machine's burst window shortly before the reset — and only a
+      // reset time that is the server's own may be read against it.
+      now: startNow,
+      resetKnown: this.#resetTimeIsAccounts(),
     });
     if (decision.kind === 'refuse') {
       throw this.#refuseMachine(machine, decision.hold, 'busy');
@@ -3532,7 +3583,12 @@ export class Daemon implements DaemonPorts {
       env,
       poll,
       unreadableTicks: 0,
-      windowResetAt: quota.nextResetAt,
+      window: {
+        resetAt: quota.nextResetAt,
+        startRemainingBytes: brake.startedWithBytes,
+        spentBeforeBytes: spentBefore,
+      },
+      lastRemainingBytes: brake.startedWithBytes,
       ...(startObservedAt !== undefined ? { lastObservedAt: startObservedAt } : {}),
     };
     this.#machineRuns.set(machine.id, active);
@@ -3543,6 +3599,8 @@ export class Daemon implements DaemonPorts {
       runId,
       useFsSnapshot,
       spendableBytes: brake.spendableBytes,
+      stopAtBytes: brake.stopAtBytes,
+      brakeMode: brake.mode ?? 'normal',
     });
     this.#activity.add({
       level: 'info',
@@ -3607,7 +3665,7 @@ export class Daemon implements DaemonPorts {
         error: describe(err),
         unreadableTicks: ticks,
       });
-      if (ticks < MAX_UNREADABLE_QUOTA_TICKS) return;
+      if (ticks < unreadableTickLimit(active.lastRemainingBytes, MIN_RESERVE_BYTES)) return;
       active.brakeCause = 'quota-unreadable';
       active.run.stop('quota-brake');
     }
@@ -3629,25 +3687,61 @@ export class Daemon implements DaemonPorts {
     if (this.#machineRuns.get(machineId) !== active || active.brakeCause !== undefined) return;
     const quota = this.#uploadStatus();
     const observedAt = this.#session.account()?.observedAt;
+    // How long this run may go blind depends on how much room it had the last time anyone could
+    // see: ten minutes with tens of GB left, three when it is close to the floor.
+    const maxUnreadableTicks = unreadableTickLimit(active.lastRemainingBytes, MIN_RESERVE_BYTES);
     const verdict = decideBrakeTick({
       quota,
       brake: active.brake,
       unreadableTicks: active.unreadableTicks,
       ...(observedAt !== undefined ? { observedAt } : {}),
       ...(active.lastObservedAt !== undefined ? { lastObservedAt: active.lastObservedAt } : {}),
+      maxUnreadableTicks,
+      // The stop line is recomputed from every fresh reading: the machine's burst window opening
+      // lowers it under a run in flight, and a reset re-bases it onto the new window's budget.
+      policy: { machine, window: active.window, now: Date.now(), resetKnown: this.#resetTimeIsAccounts() },
     });
 
     if (verdict.kind === 'continue') {
       active.unreadableTicks = verdict.unreadableTicks;
       if (verdict.observedAt !== undefined) {
         active.lastObservedAt = verdict.observedAt;
-        // The high-water mark of this run's spending, for the window counter the settle path keeps.
         const remaining = accountRemainingBytes(quota);
+        active.lastRemainingBytes = remaining;
+        if (verdict.rolled === true) {
+          // The allowance reset under this run. From here on it is the new window's run: what it
+          // spent before belongs to a window that is over, so the spending mark starts again.
+          active.rolled = true;
+          delete active.lowestRemainingBytes;
+          this.#log.info('machine backup carried on into a new upload-allowance window', {
+            machineId,
+            remainingBytes: remaining,
+          });
+        }
+        if (verdict.window !== undefined) active.window = verdict.window;
+        if (verdict.brake !== undefined) {
+          if ((verdict.brake.mode ?? 'normal') !== (active.brake.mode ?? 'normal')) {
+            this.#log.info('machine backup stop line moved', {
+              machineId,
+              brakeMode: verdict.brake.mode ?? 'normal',
+              stopAtBytes: verdict.brake.stopAtBytes,
+              remainingBytes: remaining,
+            });
+          }
+          active.brake = verdict.brake;
+        }
+        // The high-water mark of this run's spending, for the window counter the settle path keeps.
         active.lowestRemainingBytes = Math.min(active.lowestRemainingBytes ?? remaining, remaining);
       } else {
-        this.#log.debug('the account upload figure did not refresh this tick', {
+        // `info`, not `debug`: a blind tick is rare, it is the only warning before a run is stopped
+        // for blindness, and the week the NAS seed lost to exactly this left no trace of WHY the
+        // figure was unreadable at the default log level.
+        const refreshError = this.#session.lastAccountError();
+        this.#log.info('the account upload figure did not refresh this tick', {
           machineId,
           unreadableTicks: verdict.unreadableTicks,
+          maxUnreadableTicks,
+          ...(refreshError !== undefined ? { error: refreshError } : {}),
         });
       }
       return;
@@ -3655,15 +3749,26 @@ export class Daemon implements DaemonPorts {
 
     if (verdict.cause === 'quota-unreadable') {
       active.brakeCause = 'quota-unreadable';
+      const refreshError = this.#session.lastAccountError();
       this.#log.warn('machine backup stopped: the upload allowance has been unreadable too long', {
         machineId,
         unreadableTicks: verdict.unreadableTicks,
+        maxUnreadableTicks,
+        ...(refreshError !== undefined ? { error: refreshError } : {}),
       });
     } else {
+      // A tick can find the allowance reset AND the new window's line already reached. The settle
+      // path charges and pauses by `active.window`, so it has to be the window the run stopped in.
+      if (verdict.rolled === true) {
+        active.rolled = true;
+        delete active.lowestRemainingBytes;
+      }
+      if (verdict.window !== undefined) active.window = verdict.window;
       active.brakeCause = stopCauseFor(quota, machine);
       this.#log.info('machine backup hit the upload-allowance brake', {
         machineId,
         cause: active.brakeCause,
+        brakeMode: verdict.mode,
         remainingBytes: accountRemainingBytes(quota),
       });
     }
@@ -3710,7 +3815,11 @@ export class Daemon implements DaemonPorts {
       message:
         outcome.ok && !committed
           ? 'Nothing had changed since the last restore point.'
-          : outcome.message,
+          : runMessageFor({
+              message: outcome.message,
+              ...(outcome.stopped !== undefined ? { stopped: outcome.stopped } : {}),
+              ...(active.brakeCause !== undefined ? { brakeCause: active.brakeCause } : {}),
+            }),
       ...(outcome.stopped !== undefined ? { stopped: outcome.stopped } : {}),
       ...(committed && outcome.snapshotId !== undefined ? { snapshotId: outcome.snapshotId } : {}),
       ...(outcome.uploadedBytes !== undefined ? { uploadedBytes: outcome.uploadedBytes } : {}),
@@ -3768,15 +3877,25 @@ export class Daemon implements DaemonPorts {
       // own — the start gate refuses by itself while the figure is still unreadable.
       state.failures = 0;
       delete state.pausedUntil;
-      state.hold = {
-        kind: 'quota-unreadable',
-        message:
-          "Scramble's own daily upload figure stopped answering, so this backup was stopped rather " +
-          'than left uploading with nothing to brake it. Everything already uploaded is kept, and it ' +
-          'continues by itself once the figure is back.',
-      };
+      state.hold = { kind: 'quota-unreadable', message: QUOTA_UNREADABLE_STOPPED_TEXT };
     } else if (outcome.stopped === 'quota-brake') {
-      const until = this.#uploads.nextResetAt();
+      // The run's own window is the server's figure, so that is the clock. And not necessarily the
+      // reset itself: a machine with a burst window is due again when that opens, which is what lets
+      // it use what is left of today instead of only starting on tomorrow.
+      //
+      // When that reset time has already passed, the run stopped in a window's last minute (a burst
+      // pushes right up to it, and the server still says `Reset in: 00:00` then). The refill is
+      // seconds away — so a short retry, and the start gate reads the real figure. NOT the ledger's
+      // `nextResetAt()`: that is a rolling 24 h estimate and would park the machine for up to a day.
+      const settledAt = Date.now();
+      const resetAt = active.window.resetAt;
+      const braked = this.#machines.get(machineId);
+      const until =
+        resetAt <= settledAt
+          ? settledAt + RESUME_AFTER_STOP_MS
+          : braked !== undefined
+            ? quotaResumeAt(braked, { resetAt, now: settledAt })
+            : resetAt;
       state.failures = 0;
       state.pausedUntil = until;
       state.hold = {
@@ -3818,6 +3937,9 @@ export class Daemon implements DaemonPorts {
       ...(outcome.stopped !== undefined ? { stopped: outcome.stopped } : {}),
       exitCode: outcome.exitCode,
       ...(outcome.uploadedBytes !== undefined ? { uploadedBytes: outcome.uploadedBytes } : {}),
+      ...(brakeCause !== undefined ? { brakeCause } : {}),
+      // A failed run's reason used to exist only in `lastRun`, which the next run overwrites.
+      ...(!outcome.ok && outcome.stopped === undefined ? { message: record.message.slice(0, 500) } : {}),
     });
     this.#statusDirty();
 
@@ -4357,9 +4479,15 @@ export class Daemon implements DaemonPorts {
     active: ActiveMachineRun,
     outcome: coreRestic.ResticBackupOutcome,
   ): MachineWindowSpend | undefined {
-    const lowest = active.lowestRemainingBytes ?? active.brake.startedWithBytes;
-    const observed = Math.max(0, active.brake.startedWithBytes - lowest);
-    const spent = Math.max(observed, outcome.uploadedBytes ?? 0);
+    const startedWith = active.window.startRemainingBytes;
+    const lowest = active.lowestRemainingBytes ?? startedWith;
+    const observed = Math.max(0, startedWith - lowest);
+    // A run that lived through a reset is charged what it spent in the window it ended in, and that
+    // is `observed` alone: restic's summary is the whole run's total, and charging yesterday's bytes
+    // to today would take them out of today's budget.
+    // (`observed` is sampled once a poll, so the bytes between the reset and the first reading after
+    // it are not in it — at most one poll's worth, on the side of the machine.)
+    const spent = active.rolled === true ? observed : Math.max(observed, outcome.uploadedBytes ?? 0);
     if (spent <= 0) return undefined;
     // The run's OWN window, not whatever the clock says now: settling reads `#uploadStatus()` at a
     // moment the account figure may have gone stale, and a reset time guessed by the local ledger
@@ -4371,7 +4499,7 @@ export class Daemon implements DaemonPorts {
     const carried = currentWindowSpend(state, this.#machines.get(machineId) ?? {});
     const next = chargeWindowSpend(carried, {
       bytes: spent,
-      resetAt: active.windowResetAt,
+      resetAt: active.window.resetAt,
       now: Date.now(),
     });
     state.windowSpend = next;
@@ -4406,6 +4534,8 @@ export class Daemon implements DaemonPorts {
       enabled: machine.enabled,
       dailyBudgetBytes: machine.dailyBudgetBytes,
       reserveBytes: machine.reserveBytes,
+      ...(machine.burstWindowMinutes !== undefined ? { burstWindowMinutes: machine.burstWindowMinutes } : {}),
+      ...(machine.burstReserveBytes !== undefined ? { burstReserveBytes: machine.burstReserveBytes } : {}),
       retention: { ...machine.retention },
       executor: machine.executor,
       createdAt: machine.createdAt,

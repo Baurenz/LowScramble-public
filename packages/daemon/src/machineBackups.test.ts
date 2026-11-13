@@ -18,25 +18,37 @@ import {
 } from '@lowscramble/core';
 import type { UploadQuotaStatus } from '@lowscramble/ipc';
 import {
+  BLIND_TICK_BYTES,
   DAILY_INTERVAL_MS,
   MACHINE_BACKOFF_MS,
   MAX_UNREADABLE_QUOTA_TICKS,
+  MIN_UNREADABLE_QUOTA_TICKS,
+  QUOTA_UNREADABLE_STOPPED_TEXT,
   RESUME_AFTER_STOP_MS,
   accountRemainingBytes,
+  advanceBrakeWindow,
+  brakeLineFor,
+  burstFloorBytes,
+  burstOpensAt,
   captureRestic,
   chargeWindowSpend,
   currentWindowSpend,
   decideBrakeTick,
   decideQuotaBrake,
+  inBurstWindow,
   machineBackoffMs,
   machineHold,
   nextMachineRunAt,
+  quotaResumeAt,
   resolveResticBinary,
   resticPasswordFile,
+  runMessageFor,
   seedProgressFor,
   shouldStopForQuota,
   stopCauseFor,
+  unreadableTickLimit,
   windowSpentBytes,
+  type BrakeWindow,
   type MachineRunState,
 } from './machineBackups.js';
 
@@ -227,6 +239,30 @@ void test('an unreadable figure buys a few ticks and then stops the run', () => 
   assert.equal(last.cause, 'quota-unreadable');
 });
 
+void test('a run stopped because the figure went dark does not claim the allowance is spent', () => {
+  // Observed 2026-11-12: the NAS seed was stopped by the unreadable-figure rule at 6 GB used of
+  // 70, and its run record said "today's upload allowance is spent". Same wire `stopped` value —
+  // the cause is what tells the two apart.
+  const runner = "Paused: today's upload allowance is spent. Everything already uploaded is kept.";
+  const unreadable = runMessageFor({ message: runner, stopped: 'quota-brake', brakeCause: 'quota-unreadable' });
+  assert.doesNotMatch(unreadable, /allowance is spent/);
+  assert.match(unreadable, /stopped answering/);
+  assert.match(unreadable, /Everything already uploaded is kept/);
+  // The hold says the same sentence (one constant), so the card and the run record cannot disagree.
+  assert.equal(unreadable, QUOTA_UNREADABLE_STOPPED_TEXT);
+
+  // Everything else is the runner's own sentence, untouched.
+  for (const brakeCause of ['budget-spent', 'reserve-reached', undefined] as const) {
+    assert.equal(
+      runMessageFor({ message: runner, stopped: 'quota-brake', ...(brakeCause !== undefined ? { brakeCause } : {}) }),
+      runner,
+    );
+  }
+  // A leftover cause on a run that ended some other way must not rewrite that run's message.
+  assert.equal(runMessageFor({ message: 'boom', brakeCause: 'quota-unreadable' }), 'boom');
+  assert.equal(runMessageFor({ message: 'Stopped.', stopped: 'user', brakeCause: 'quota-unreadable' }), 'Stopped.');
+});
+
 void test('a figure that never moves is not a readable tick, however fresh it claims to be', () => {
   // The exact shape of a failing refresh: the daemon keeps serving the last numbers it got, so
   // `source` still says `account`. Only a NEW reading — `observedAt` advancing — clears the excuse.
@@ -258,7 +294,379 @@ void test('a readable tick past the stop line still stops for the budget, not fo
     observedAt: 2_000,
     lastObservedAt: 1_000,
   });
-  assert.deepEqual(verdict, { kind: 'stop', cause: 'budget-line' });
+  assert.deepEqual(verdict, { kind: 'stop', cause: 'budget-line', mode: 'normal' });
+});
+
+// ── how long a run may go blind depends on how much room it has ─────────────
+
+void test('the blind allowance is ten ticks with room to spare and three near the floor', () => {
+  // Regression, 2026-11-06…13: the limit was a flat three. `scramble-cli info` stalls now and then
+  // (its own request times out after 120 s and the next call answers in a second), three stalls in a
+  // row happen somewhere in every multi-hour walk, and each stop sent the NAS seed back to re-read
+  // 116 GB over sshfs — eleven runs, no restore point, with 60+ GB of allowance untouched.
+  const floor = 2 * GB;
+  assert.equal(unreadableTickLimit(67e9, floor), MAX_UNREADABLE_QUOTA_TICKS);
+  assert.equal(unreadableTickLimit(10e9, floor), MAX_UNREADABLE_QUOTA_TICKS);
+  // Close to the floor a blind minute is expensive: 5 GB left is ~2.85 GB above it, four ticks' worth.
+  assert.equal(unreadableTickLimit(5e9, floor), Math.floor((5e9 - floor) / BLIND_TICK_BYTES));
+  assert.equal(unreadableTickLimit(5e9, floor), 4);
+  // …and it never drops below the old three: one failed `info` must not stop a run.
+  assert.equal(unreadableTickLimit(3e9, floor), MIN_UNREADABLE_QUOTA_TICKS);
+  assert.equal(unreadableTickLimit(1e9, floor), MIN_UNREADABLE_QUOTA_TICKS);
+  // Nothing known about the account is the tight case, not the generous one.
+  assert.equal(unreadableTickLimit(undefined, floor), MIN_UNREADABLE_QUOTA_TICKS);
+  assert.equal(unreadableTickLimit(Number.NaN, floor), MIN_UNREADABLE_QUOTA_TICKS);
+});
+
+void test('blind uploading at the allowed limit cannot carry the account below the hard floor', () => {
+  // The property the limit is built on, checked across the range rather than at chosen points.
+  const floor = 2 * GB;
+  for (let remaining = 4e9; remaining <= 70e9; remaining += 0.5e9) {
+    const limit = unreadableTickLimit(remaining, floor);
+    if (limit === MIN_UNREADABLE_QUOTA_TICKS) continue; // the floor of the allowance itself
+    assert.ok(
+      remaining - limit * BLIND_TICK_BYTES >= floor,
+      `${String(remaining)} B left allows ${String(limit)} blind ticks, which can reach below the floor`,
+    );
+  }
+});
+
+void test('a run with room survives nine blind ticks in a row and is stopped by the tenth', () => {
+  const maxUnreadableTicks = unreadableTickLimit(60e9, 2 * GB);
+  let ticks = 0;
+  for (let i = 1; i <= 9; i += 1) {
+    const verdict = decideBrakeTick({
+      quota: quota({ usedBytes: 10 * GB }),
+      brake: BRAKE,
+      unreadableTicks: ticks,
+      observedAt: 1_000,
+      lastObservedAt: 1_000,
+      maxUnreadableTicks,
+    });
+    assert.deepEqual(verdict, { kind: 'continue', unreadableTicks: i });
+    ticks = i;
+  }
+  const tenth = decideBrakeTick({
+    quota: quota({ usedBytes: 10 * GB }),
+    brake: BRAKE,
+    unreadableTicks: ticks,
+    observedAt: 1_000,
+    lastObservedAt: 1_000,
+    maxUnreadableTicks,
+  });
+  assert.deepEqual(tenth, { kind: 'stop', cause: 'quota-unreadable', unreadableTicks: 10 });
+});
+
+// ── the burst window: daytime reserve by day, a small floor shortly before the reset ─────────
+
+const MIN = 60_000;
+/** Laurenz's rule in numbers: 10 GB kept for manual uploads, a share of the rest, 45 min of burst. */
+const BURST: MachineBackup = {
+  ...MACHINE,
+  reserveBytes: 10e9,
+  dailyBudgetBytes: 35e9,
+  burstWindowMinutes: 45,
+  burstReserveBytes: 2 * GB,
+};
+const DAYTIME = RESET_AT - 6 * 60 * MIN;
+const IN_BURST = RESET_AT - 30 * MIN;
+const REAL_CAP = { capBytes: 70e9 };
+
+void test('by day a machine spends its share and never touches the 10 GB kept for manual uploads', () => {
+  const fresh = decideQuotaBrake({ quota: quota(REAL_CAP), machine: BURST, now: DAYTIME });
+  assert.equal(fresh.kind, 'go');
+  if (fresh.kind !== 'go') return;
+  // Its own 35 GB budget binds first on an untouched account.
+  assert.equal(fresh.brake.stopAtBytes, 35e9);
+  assert.equal(fresh.brake.spendableBytes, 35e9);
+  assert.equal(fresh.brake.mode, 'normal');
+
+  // Late in the day, with 22 GB left account-wide, the reserve binds: 12 GB and no more.
+  const late = decideQuotaBrake({ quota: quota({ ...REAL_CAP, usedBytes: 48e9 }), machine: BURST, now: DAYTIME });
+  assert.equal(late.kind, 'go');
+  if (late.kind !== 'go') return;
+  assert.equal(late.brake.stopAtBytes, 10e9);
+  assert.equal(late.brake.spendableBytes, 12e9);
+});
+
+void test('a machine held by day is due again when its burst window opens, not only at the reset', () => {
+  // This is what starts a waiting machine shortly before the reset: the hold's `until` is the
+  // scheduler's pause (`#refuseMachine`), and the card shows the same time.
+  const opensAt = RESET_AT - 45 * MIN;
+  const atReserve = decideQuotaBrake({ quota: quota({ ...REAL_CAP, usedBytes: 61e9 }), machine: BURST, now: DAYTIME });
+  assert.deepEqual(atReserve, {
+    kind: 'refuse',
+    hold: { kind: 'waiting-for-quota', until: opensAt, cause: 'reserve-reached' },
+  });
+  const budgetSpent = decideQuotaBrake({
+    quota: quota({ ...REAL_CAP, usedBytes: 35e9 }),
+    machine: BURST,
+    spentThisWindowBytes: 35e9,
+    now: DAYTIME,
+  });
+  assert.deepEqual(budgetSpent, {
+    kind: 'refuse',
+    hold: { kind: 'waiting-for-quota', until: opensAt, cause: 'budget-spent' },
+  });
+  // A machine without a burst window waits for the reset, as it always did.
+  const plain = decideQuotaBrake({
+    quota: quota({ ...REAL_CAP, usedBytes: 61e9 }),
+    machine: { ...BURST, burstWindowMinutes: 0 },
+    now: DAYTIME,
+  });
+  assert.equal(plain.kind === 'refuse' && plain.hold.kind === 'waiting-for-quota' ? plain.hold.until : -1, RESET_AT);
+});
+
+void test('inside the burst window what is left may go, down to the floor — budget or no budget', () => {
+  // 9 GB left: below the daytime reserve, and this machine's budget is long spent. Shortly before
+  // the reset neither matters — unspent allowance simply expires.
+  const decision = decideQuotaBrake({
+    quota: quota({ ...REAL_CAP, usedBytes: 61e9 }),
+    machine: BURST,
+    spentThisWindowBytes: 35e9,
+    now: IN_BURST,
+  });
+  assert.equal(decision.kind, 'go');
+  if (decision.kind !== 'go') return;
+  assert.equal(decision.brake.mode, 'burst');
+  assert.equal(decision.brake.stopAtBytes, 2 * GB);
+  assert.equal(decision.brake.spendableBytes, 9e9 - 2 * GB);
+});
+
+void test('the burst floor still refuses, and then the wait is for the reset', () => {
+  // 2 GB left (Scramble reports whole decimal GB, so this is what "2 GB" reads as): at the floor.
+  const decision = decideQuotaBrake({ quota: quota({ ...REAL_CAP, usedBytes: 68e9 }), machine: BURST, now: IN_BURST });
+  assert.deepEqual(decision, {
+    kind: 'refuse',
+    hold: { kind: 'waiting-for-quota', until: RESET_AT, cause: 'reserve-reached' },
+  });
+});
+
+void test('the burst floor defaults to the hard minimum and can never sit above the daytime reserve', () => {
+  assert.equal(burstFloorBytes({ reserveBytes: 10e9 }), 2 * GB);
+  assert.equal(burstFloorBytes({ reserveBytes: 10e9, burstReserveBytes: 3e9 }), 3e9);
+  // A "burst" that kept MORE back than the day does would be a stricter rule, not a burst.
+  assert.equal(burstFloorBytes({ reserveBytes: 2 * GB, burstReserveBytes: 5 * GB }), 2 * GB);
+});
+
+void test('the burst window is off unless the machine has one, and stays open through the last minute', () => {
+  assert.equal(burstOpensAt({}, RESET_AT), undefined);
+  assert.equal(burstOpensAt({ burstWindowMinutes: 0 }, RESET_AT), undefined);
+  assert.equal(burstOpensAt({ burstWindowMinutes: 45 }, RESET_AT), RESET_AT - 45 * MIN);
+  assert.equal(inBurstWindow({}, { resetAt: RESET_AT, now: RESET_AT - 1 }), false);
+  assert.equal(inBurstWindow(BURST, { resetAt: RESET_AT, now: RESET_AT - 45 * MIN - 1 }), false);
+  assert.equal(inBurstWindow(BURST, { resetAt: RESET_AT, now: RESET_AT - 45 * MIN }), true);
+  // `Reset in: 00:00` resolves to "now or just before". Reading that as "window over" would put the
+  // daytime reserve back for one tick and stop a run seconds before the allowance refills.
+  assert.equal(inBurstWindow(BURST, { resetAt: RESET_AT, now: RESET_AT + 20_000 }), true);
+});
+
+void test('a waiting machine resumes at the burst window when it is ahead, else at the reset', () => {
+  assert.equal(quotaResumeAt(BURST, { resetAt: RESET_AT, now: DAYTIME }), RESET_AT - 45 * MIN);
+  assert.equal(quotaResumeAt(BURST, { resetAt: RESET_AT, now: IN_BURST }), RESET_AT);
+  assert.equal(quotaResumeAt(MACHINE, { resetAt: RESET_AT, now: DAYTIME }), RESET_AT);
+});
+
+// ── the stop line is recomputed on every fresh tick ──────────────────────────
+
+/** A run that started by day on an untouched account. */
+const STARTED: BrakeWindow = { resetAt: RESET_AT, startRemainingBytes: 70e9, spentBeforeBytes: 0 };
+const STARTED_BRAKE = { startedWithBytes: 70e9, stopAtBytes: 35e9, spendableBytes: 35e9, mode: 'normal' as const };
+
+function tick(input: {
+  usedBytes: number;
+  now: number;
+  window?: BrakeWindow;
+  nextResetAt?: number;
+  machine?: MachineBackup;
+  resetKnown?: boolean;
+}): ReturnType<typeof decideBrakeTick> {
+  return decideBrakeTick({
+    quota: quota({ ...REAL_CAP, usedBytes: input.usedBytes, nextResetAt: input.nextResetAt ?? RESET_AT }),
+    brake: STARTED_BRAKE,
+    unreadableTicks: 0,
+    observedAt: 2_000,
+    lastObservedAt: 1_000,
+    policy: {
+      machine: input.machine ?? BURST,
+      window: input.window ?? STARTED,
+      now: input.now,
+      ...(input.resetKnown !== undefined ? { resetKnown: input.resetKnown } : {}),
+    },
+  });
+}
+
+void test('by day a run in flight stops at its budget line, exactly as the start gate promised', () => {
+  const before = tick({ usedBytes: 34e9, now: DAYTIME });
+  assert.equal(before.kind, 'continue');
+  if (before.kind !== 'continue') return;
+  assert.equal(before.brake?.stopAtBytes, 35e9);
+  assert.equal(before.brake?.mode, 'normal');
+  assert.equal(before.rolled, false);
+  const stopped = tick({ usedBytes: 35e9, now: DAYTIME });
+  assert.equal(stopped.kind === 'stop' && stopped.cause === 'budget-line' ? stopped.mode : undefined, 'normal');
+});
+
+void test('what a machine spent earlier in the window still comes off a run in flight', () => {
+  // Second run of the day: 30 GB of the 35 GB budget already charged, 50 GB left at its start.
+  const window: BrakeWindow = { resetAt: RESET_AT, startRemainingBytes: 50e9, spentBeforeBytes: 30e9 };
+  const going = tick({ usedBytes: 24e9, now: DAYTIME, window });
+  assert.equal(going.kind === 'continue' ? going.brake?.stopAtBytes : -1, 45e9);
+  const stopped = tick({ usedBytes: 25e9, now: DAYTIME, window });
+  assert.deepEqual(stopped, { kind: 'stop', cause: 'budget-line', mode: 'normal', window, rolled: false });
+});
+
+void test('the burst window opening lowers the line under a run that is already past its budget', () => {
+  // Regression: the brake had no clock, so the line fixed at the start gate stood for the whole run.
+  // 20 GB left is past this machine's 35 GB line — by day that is a stop; inside the window it is
+  // 18 GB that would otherwise expire at the reset.
+  assert.equal(tick({ usedBytes: 50e9, now: DAYTIME }).kind, 'stop');
+  const inWindow = tick({ usedBytes: 50e9, now: IN_BURST });
+  assert.equal(inWindow.kind, 'continue');
+  if (inWindow.kind !== 'continue') return;
+  assert.equal(inWindow.brake?.mode, 'burst');
+  assert.equal(inWindow.brake?.stopAtBytes, 2 * GB);
+  // …and it runs below the daytime reserve, down to the floor and no further.
+  assert.equal(tick({ usedBytes: 67e9, now: IN_BURST }).kind, 'continue');
+  const atFloor = tick({ usedBytes: 68e9, now: IN_BURST });
+  assert.equal(atFloor.kind === 'stop' && atFloor.cause === 'budget-line' ? atFloor.mode : undefined, 'burst');
+});
+
+void test('a machine without a burst window keeps its daytime line to the end of the day', () => {
+  const plain = { ...BURST, burstWindowMinutes: 0 };
+  const verdict = tick({ usedBytes: 50e9, now: IN_BURST, machine: plain });
+  assert.equal(verdict.kind === 'stop' && verdict.cause === 'budget-line' ? verdict.mode : undefined, 'normal');
+});
+
+void test('a reset time that is only a local guess opens no burst window and re-bases nothing', () => {
+  // `nextResetAt` falls back to the upload ledger's rolling estimate when `info` prints no parseable
+  // `Reset in:` line, and that estimate can be hours off. Believed, it would open a burst window at
+  // noon, or look like a new day and hand the run a second budget.
+  // 20 GB left is past this machine's 35 GB line. With the server's word that the reset is 30 min
+  // away that is a burst; when the reset time is a guess it is a stop.
+  assert.equal(tick({ usedBytes: 50e9, now: IN_BURST }).kind, 'continue');
+  const guessed = tick({ usedBytes: 50e9, now: IN_BURST, resetKnown: false });
+  assert.deepEqual(guessed, { kind: 'stop', cause: 'budget-line', mode: 'normal', window: STARTED, rolled: false });
+  assert.equal(brakeLineFor({ machine: BURST, window: STARTED, now: IN_BURST }).mode, 'burst');
+  assert.equal(brakeLineFor({ machine: BURST, window: STARTED, now: IN_BURST, resetKnown: false }).mode, 'normal');
+
+  // …and a guess a day ahead is not a new window: the run keeps the budget it started with.
+  const farGuess = tick({
+    usedBytes: 20e9,
+    now: DAYTIME,
+    nextResetAt: RESET_AT + DAILY_INTERVAL_MS,
+    resetKnown: false,
+  });
+  assert.equal(farGuess.kind, 'continue');
+  if (farGuess.kind !== 'continue') return;
+  assert.equal(farGuess.rolled, false);
+  assert.equal(farGuess.window, STARTED);
+  assert.equal(farGuess.brake?.stopAtBytes, 35e9);
+
+  // The start gate reads the same flag: no burst start, and the wait is for the reset it was given.
+  const gate = decideQuotaBrake({
+    quota: quota({ ...REAL_CAP, usedBytes: 61e9 }),
+    machine: BURST,
+    now: IN_BURST,
+    resetKnown: false,
+  });
+  assert.deepEqual(gate, {
+    kind: 'refuse',
+    hold: { kind: 'waiting-for-quota', until: RESET_AT, cause: 'reserve-reached' },
+  });
+});
+
+void test('a tick that finds the allowance reset AND the new line reached says which window it stopped in', () => {
+  // A machine with a 1 GB budget, on a day another device has already used most of: the first
+  // reading after the reset is past the new window's line. The settle path charges and pauses by
+  // the window on the verdict — yesterday's would park the machine against a reset that has passed.
+  const tiny = { ...BURST, dailyBudgetBytes: 1e9 };
+  const yesterday: BrakeWindow = { resetAt: RESET_AT, startRemainingBytes: 9e9, spentBeforeBytes: 1e9 };
+  const tomorrow = RESET_AT + DAILY_INTERVAL_MS;
+  const verdict = tick({ usedBytes: 62e9, now: RESET_AT + 90_000, nextResetAt: tomorrow, window: yesterday, machine: tiny });
+  assert.deepEqual(verdict, {
+    kind: 'stop',
+    cause: 'budget-line',
+    mode: 'normal',
+    rolled: true,
+    window: { resetAt: tomorrow, startRemainingBytes: 8e9, spentBeforeBytes: 0 },
+  });
+});
+
+void test('a reset time that jumps BACK is not a new window', () => {
+  const back = advanceBrakeWindow(STARTED, { resetAt: RESET_AT - 5 * 60 * MIN, remainingBytes: 60e9 });
+  assert.equal(back.rolled, false);
+  assert.equal(back.window, STARTED);
+});
+
+void test('the last minute before the reset does not stop a bursting run', () => {
+  // `Reset in: 00:00`: the reset time the server reports is now, the allowance has not refilled yet.
+  const now = RESET_AT + 10_000;
+  const verdict = tick({ usedBytes: 67e9, now, nextResetAt: now });
+  assert.equal(verdict.kind, 'continue');
+  if (verdict.kind !== 'continue') return;
+  assert.equal(verdict.brake?.mode, 'burst');
+  // …and it is still the SAME window: the allowance has not refilled, so nothing is re-based onto
+  // the 3 GB that are left as if they were a fresh day.
+  assert.equal(verdict.rolled, false);
+  assert.equal(verdict.window, STARTED);
+});
+
+void test("a run that lives through the reset carries on as the new day's run, on the new budget", () => {
+  // Started inside yesterday's burst window with 9 GB left; the allowance has now refilled.
+  const yesterday: BrakeWindow = { resetAt: RESET_AT, startRemainingBytes: 9e9, spentBeforeBytes: 35e9 };
+  const tomorrow = RESET_AT + DAILY_INTERVAL_MS;
+  const verdict = tick({ usedBytes: 0, now: RESET_AT + 90_000, nextResetAt: tomorrow - 30_000, window: yesterday });
+  assert.equal(verdict.kind, 'continue');
+  if (verdict.kind !== 'continue') return;
+  assert.equal(verdict.rolled, true);
+  // Re-based: measured from what the account has now, with nothing charged in the new window.
+  assert.deepEqual(verdict.window, { resetAt: tomorrow - 30_000, startRemainingBytes: 70e9, spentBeforeBytes: 0 });
+  assert.equal(verdict.brake?.mode, 'normal');
+  assert.equal(verdict.brake?.stopAtBytes, 35e9);
+  assert.equal(verdict.brake?.startedWithBytes, 70e9);
+  if (verdict.window === undefined) return;
+
+  // The next tick is inside the same (new) window: nothing re-bases again.
+  const next = tick({ usedBytes: 5e9, now: RESET_AT + 150_000, nextResetAt: tomorrow + 20_000, window: verdict.window });
+  assert.equal(next.kind === 'continue' ? next.rolled : undefined, false);
+  assert.equal(next.kind === 'continue' ? next.window : undefined, verdict.window);
+});
+
+void test('a blind tick moves nothing: no new line, no new window, just the count', () => {
+  const verdict = decideBrakeTick({
+    quota: quota({ ...REAL_CAP, usedBytes: 68e9 }),
+    brake: STARTED_BRAKE,
+    unreadableTicks: 1,
+    observedAt: 1_000,
+    lastObservedAt: 1_000,
+    policy: { machine: BURST, window: STARTED, now: IN_BURST },
+  });
+  // Even though the (stale) figure is past every line there is — a figure nobody re-read decides nothing.
+  assert.deepEqual(verdict, { kind: 'continue', unreadableTicks: 2 });
+});
+
+void test('advanceBrakeWindow tolerates the reset time drifting inside one window', () => {
+  // `nextResetAt` is "Reset in HH:MM" against our clock: it moves by up to a minute between reads.
+  const same = advanceBrakeWindow(STARTED, { resetAt: RESET_AT + 40_000, remainingBytes: 60e9 });
+  assert.equal(same.rolled, false);
+  assert.equal(same.window, STARTED);
+  // A day later it is a different window, measured from what the account has then.
+  const next = advanceBrakeWindow(STARTED, { resetAt: RESET_AT + DAILY_INTERVAL_MS, remainingBytes: 70e9 });
+  assert.deepEqual(next, {
+    rolled: true,
+    window: { resetAt: RESET_AT + DAILY_INTERVAL_MS, startRemainingBytes: 70e9, spentBeforeBytes: 0 },
+  });
+});
+
+void test('brakeLineFor never puts the daytime line below the reserve', () => {
+  // A budget larger than what is left would otherwise ask for a negative stop line.
+  const line = brakeLineFor({
+    machine: { ...BURST, dailyBudgetBytes: 68 * GB },
+    window: { resetAt: RESET_AT, startRemainingBytes: 30e9, spentBeforeBytes: 0 },
+    now: DAYTIME,
+  });
+  assert.deepEqual(line, { stopAtBytes: 10e9, mode: 'normal' });
 });
 
 // ── the budget is per WINDOW, not per run ────────────────────────────────────

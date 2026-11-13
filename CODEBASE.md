@@ -344,6 +344,11 @@ apps/
   daemon polls `#uploadStatus()` (source `'account'`) every 60 s and stops restic at
   `cap - used - reserved <= reserveBytes`; when the source degrades to `device-estimate` the run is
   **refused** (`hold: quota-unreadable`) rather than run unbraked into the non-retryable 403. The
+  stop line is **recomputed every fresh tick** (`brakeLineFor` via `decideBrakeTick`'s `policy`),
+  because two things move it under a run in flight: the machine's **burst window**
+  (`burstWindowMinutes` before the reset — measured 00:00 UTC — the line drops from
+  reserve/budget to `burstReserveBytes`, and a waiting machine is due again when it opens:
+  `quotaResumeAt`), and the reset itself (the run carries on as the new window's run). The
   budget works off the **cap**, never `remainingBytes` — that field is the 80 % planning ceiling, and
   this feature was deliberately set at ~97 % (vault spec §0).
 - **That figure carries its own age, and every excuse built on it is bounded.** Three rules that only
@@ -351,9 +356,13 @@ apps/
   `AccountInfo.observedAt`, so `#uploadStatus()` degrades `source` to `device-estimate` past
   `ACCOUNT_FIGURE_MAX_AGE_MS` instead of quoting an hours-old number as the account's own; (2)
   mid-run, `decideBrakeTick` counts a tick as readable only when `observedAt` actually **moved**, and
-  stops the run after `MAX_UNREADABLE_QUOTA_TICKS` (3) — the same shape as `BridgeSupervisor`'s
-  `maxConsecutiveSaturatedProbes`, tighter because stopping restic is free while uploading blind
-  costs the account its day. A tick that **throws** is counted as unreadable too (`#pollQuotaBrake`
+  stops the run after `unreadableTickLimit(lastRemaining)` such ticks — 10 with room to spare, 3
+  close to the 2 GiB hard floor (sized so blind uploading at the bridge's peak cannot reach the
+  floor). It was a flat 3 until 2026-11-13: `scramble-cli info` stalls now and then (`Error:
+  TIMEOUT_ERROR` after the CLI's own 120 s, next call fine), three in a row happen in every
+  multi-hour walk, and stopping is NOT free for a seed — no parent snapshot, so each restart
+  re-reads everything already stored (NAS root: a week without a restore point). A tick that
+  **throws** is counted as unreadable too (`#pollQuotaBrake`
   wraps `#brakeTick`): `setInterval` keeps firing, so an uncounted exception would poll for ever,
   stop nothing, and never reach the ceiling that exists to stop it; (3) `dailyBudgetBytes` is per
   quota **window**, so the counter carries what a machine already spent into the next run's

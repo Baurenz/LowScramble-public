@@ -20,6 +20,7 @@ import {
   DEFAULT_RETENTION,
   MIN_DAILY_BUDGET_BYTES,
   MIN_RESERVE_BYTES,
+  MAX_BURST_WINDOW_MINUTES,
   MachineBackupError,
   defaultRepoPathFor,
   normaliseRepoPath,
@@ -56,6 +57,8 @@ export interface MachineBackupCreateOptions {
   enabled?: boolean;
   dailyBudgetBytes?: number;
   reserveBytes?: number;
+  burstWindowMinutes?: number;
+  burstReserveBytes?: number;
   retention?: BackupRetention;
   /** Default `{ kind: 'self' }` — every daemon backs up itself. */
   executor?: MachineBackupExecutor;
@@ -69,6 +72,8 @@ export interface MachineBackupUpdatePatch {
   enabled?: boolean;
   dailyBudgetBytes?: number;
   reserveBytes?: number;
+  burstWindowMinutes?: number;
+  burstReserveBytes?: number;
   retention?: BackupRetention;
   executor?: MachineBackupExecutor;
 }
@@ -161,6 +166,14 @@ export class MachineBackupManager {
       'reserveBytes',
       MIN_RESERVE_BYTES,
     );
+    const burstWindowMinutes =
+      input.burstWindowMinutes !== undefined
+        ? assertBurstMinutes(input.burstWindowMinutes, 'burstWindowMinutes')
+        : undefined;
+    const burstReserveBytes =
+      input.burstReserveBytes !== undefined
+        ? assertBytes(input.burstReserveBytes, 'burstReserveBytes', MIN_RESERVE_BYTES)
+        : undefined;
 
     const existing = this.#settings.device().machineBackups;
     if (existing.some((m) => m.displayName.toLowerCase() === displayName.toLowerCase())) {
@@ -214,6 +227,8 @@ export class MachineBackupManager {
       enabled: input.enabled ?? true,
       dailyBudgetBytes,
       reserveBytes,
+      ...(burstWindowMinutes !== undefined ? { burstWindowMinutes } : {}),
+      ...(burstReserveBytes !== undefined ? { burstReserveBytes } : {}),
       retention,
       executor,
       createdAt: now,
@@ -266,6 +281,14 @@ export class MachineBackupManager {
       patch.reserveBytes !== undefined
         ? assertBytes(patch.reserveBytes, 'reserveBytes', MIN_RESERVE_BYTES)
         : undefined;
+    const burstWindowMinutes =
+      patch.burstWindowMinutes !== undefined
+        ? assertBurstMinutes(patch.burstWindowMinutes, 'burstWindowMinutes')
+        : undefined;
+    const burstReserveBytes =
+      patch.burstReserveBytes !== undefined
+        ? assertBytes(patch.burstReserveBytes, 'burstReserveBytes', MIN_RESERVE_BYTES)
+        : undefined;
 
     await this.#settings.updateDevice((draft) => {
       const machine = draft.machineBackups.find((m) => m.id === id);
@@ -276,6 +299,10 @@ export class MachineBackupManager {
       if (patch.enabled !== undefined) machine.enabled = patch.enabled;
       if (dailyBudgetBytes !== undefined) machine.dailyBudgetBytes = dailyBudgetBytes;
       if (reserveBytes !== undefined) machine.reserveBytes = reserveBytes;
+      // `!== undefined`, not truthiness: 0 is the stored off-switch, and a client switching the
+      // burst off by writing 0 must not leave the old window behind.
+      if (burstWindowMinutes !== undefined) machine.burstWindowMinutes = burstWindowMinutes;
+      if (burstReserveBytes !== undefined) machine.burstReserveBytes = burstReserveBytes;
       if (retention !== undefined) machine.retention = retention;
       if (executor !== undefined) machine.executor = executor;
       machine.updatedAt = this.#now().toISOString();
@@ -461,6 +488,27 @@ function assertBytes(value: unknown, field: string, min: number): number {
     throw new MachineBackupError(
       field,
       `${field} must be a whole number of bytes between ${String(min)} and 1 TB.`,
+    );
+  }
+  return value;
+}
+
+/**
+ * The burst window in whole minutes between 0 and {@link MAX_BURST_WINDOW_MINUTES}. Rejected, never
+ * clamped — same discipline as {@link assertBytes}: a silently narrowed window would leave the
+ * caller believing the burst covered more of the run-up to the reset than it does, and a silently
+ * widened one invites exactly the quota 403 the burst reserve exists to prevent.
+ */
+function assertBurstMinutes(value: unknown, field: string): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > MAX_BURST_WINDOW_MINUTES
+  ) {
+    throw new MachineBackupError(
+      field,
+      `${field} must be a whole number of minutes between 0 and ${String(MAX_BURST_WINDOW_MINUTES)}.`,
     );
   }
   return value;

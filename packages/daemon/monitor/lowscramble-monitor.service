@@ -7,7 +7,7 @@
 
 [Unit]
 Description=LowScramble central monitor (heartbeats -> alerts)
-Documentation=https://github.com/Baurenz/LowScramble
+Documentation=https://github.com/Baurenz/LowScramble-public
 # `tailscale ip -4` must already answer when this starts; if it does not yet, the process exits and
 # Restart= tries again, which is exactly the right behaviour at boot.
 After=network-online.target tailscaled.service

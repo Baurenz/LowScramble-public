@@ -100,6 +100,7 @@ import {
   DEFAULT_RETENTION,
   MIN_DAILY_BUDGET_BYTES,
   MIN_RESERVE_BYTES,
+  MAX_BURST_WINDOW_MINUTES,
   UNREADABLE_SAMPLE_LIMIT,
   normaliseRepoPath,
   normaliseSourcePath,
@@ -177,6 +178,18 @@ function isoOr(value: unknown, fallback: string): string {
 
 function positiveInt(value: unknown, max = Number.MAX_SAFE_INTEGER): number | undefined {
   if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0 || value > max) {
+    return undefined;
+  }
+  return value;
+}
+
+/**
+ * Like {@link positiveInt}, but 0 is a legitimate stored value. Only for fields whose 0 means a
+ * real client-written state rather than "nothing there" — today that is `burstWindowMinutes`,
+ * where 0 IS the off switch.
+ */
+function nonNegativeInt(value: unknown, max = Number.MAX_SAFE_INTEGER): number | undefined {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > max) {
     return undefined;
   }
   return value;
@@ -1331,6 +1344,26 @@ function migrateMachineBackup(
     repairs.push(`Machine ${id}: reserveBytes was below the enforceable minimum; raised it.`);
   }
 
+  // Both burst settings are optional and read as written; a dropped one means "feature off", not a
+  // default. The window uses the non-negative check because a stored 0 is the client's off switch
+  // and positiveInt would have dropped it for being zero.
+  const burstWindowMinutes = nonNegativeInt(entry['burstWindowMinutes'], MAX_BURST_WINDOW_MINUTES);
+  if (entry['burstWindowMinutes'] !== undefined && burstWindowMinutes === undefined) {
+    repairs.push(`Machine ${id}: invalid burstWindowMinutes; dropped it.`);
+  }
+  const burstReserveBytes = positiveInt(entry['burstReserveBytes'], 1024 ** 4);
+  if (entry['burstReserveBytes'] !== undefined && burstReserveBytes === undefined) {
+    repairs.push(`Machine ${id}: invalid burstReserveBytes; dropped it.`);
+  }
+  // Raised, never lowered — the same enforceability argument as reserveBytes above: the burst
+  // reserve is the floor that keeps the burst out of the non-retryable quota 403, and a brake that
+  // samples once a minute cannot enforce one smaller than the settled minimum.
+  const burstReserve =
+    burstReserveBytes !== undefined ? Math.max(burstReserveBytes, MIN_RESERVE_BYTES) : undefined;
+  if (burstReserveBytes !== undefined && burstReserve !== burstReserveBytes) {
+    repairs.push(`Machine ${id}: burstReserveBytes was below the enforceable minimum; raised it.`);
+  }
+
   const firstSnapshotAt = isoOrUndefined(entry['firstSnapshotAt']);
   // Silently dropped rather than repaired: it is a progress figure for a capture that has not
   // finished, so the worst an unreadable one costs is a seed bar that restarts from the next run's
@@ -1349,6 +1382,8 @@ function migrateMachineBackup(
     enabled: typeof entry['enabled'] === 'boolean' ? entry['enabled'] : true,
     dailyBudgetBytes: budget,
     reserveBytes: reserve,
+    ...(burstWindowMinutes !== undefined ? { burstWindowMinutes } : {}),
+    ...(burstReserve !== undefined ? { burstReserveBytes: burstReserve } : {}),
     retention,
     executor,
     ...(firstSnapshotAt !== undefined ? { firstSnapshotAt } : {}),

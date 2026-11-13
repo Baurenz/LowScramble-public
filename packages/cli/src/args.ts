@@ -103,7 +103,7 @@ export interface VerifyPlan {
 
 export interface RestorePlan {
   kind: 'restore';
-  /** `lowcontabo` → repository `machine-backups/lowcontabo-linux`, unless {@link repo} is given. */
+  /** `cloudserver` → repository `machine-backups/cloudserver-linux`, unless {@link repo} is given. */
   machine: string;
   repo: string;
   /** `local`, or `[user@]host` reached over ssh while it runs a rescue system. */

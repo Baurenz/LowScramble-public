@@ -417,6 +417,10 @@ export interface MachineBackupInfo {
   dailyBudgetBytes: number;
   /** Stop when the ACCOUNT reports this little of the daily allowance left. */
   reserveBytes: number;
+  /** Whole minutes before the quota reset during which spending down to `burstReserveBytes` is allowed; absent/0 = off. */
+  burstWindowMinutes?: number;
+  /** Floor that still holds inside the burst window; absent = core's settled minimum reserve. */
+  burstReserveBytes?: number;
   retention: BackupRetention;
   executor: MachineBackupExecutor;
   createdAt: string; // ISO 8601
@@ -681,6 +685,8 @@ export interface MachineBackupCreateInput {
   enabled?: boolean;
   dailyBudgetBytes?: number;
   reserveBytes?: number;
+  burstWindowMinutes?: number;
+  burstReserveBytes?: number;
   retention?: BackupRetention;
   /** Omit for `{ kind: 'self' }` — every daemon backs up itself. */
   executor?: MachineBackupExecutor;
@@ -700,6 +706,8 @@ export interface MachineBackupPatch {
   enabled?: boolean;
   dailyBudgetBytes?: number;
   reserveBytes?: number;
+  burstWindowMinutes?: number;
+  burstReserveBytes?: number;
   retention?: BackupRetention;
   executor?: MachineBackupExecutor;
 }

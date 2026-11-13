@@ -355,9 +355,9 @@ describe('RunLogAccumulator', () => {
     // lived in the separate `object` field, which the tail used to drop on the floor entirely.
     const acc = new RunLogAccumulator();
     acc.push(
-      '{"time":"2026-09-09T03:28:07Z","level":"error","msg":"object not found","object":"dj_lowlowry_losless/RIOS.mp3","source":"operations/operations.go:1"}',
+      '{"time":"2026-09-09T03:28:07Z","level":"error","msg":"object not found","object":"dj_library_lossless/RIOS.mp3","source":"operations/operations.go:1"}',
     );
-    assert.equal(acc.observations().logTail.at(-1), 'dj_lowlowry_losless/RIOS.mp3: object not found');
+    assert.equal(acc.observations().logTail.at(-1), 'dj_library_lossless/RIOS.mp3: object not found');
   });
 
   it('an info-level object line (a successful transfer) is NOT prefixed — only errors are', () => {

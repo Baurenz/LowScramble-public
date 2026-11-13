@@ -19,7 +19,7 @@ import {
 } from './remoteRestore.js';
 
 const base: RemoteRestoreInput = {
-  repoPath: 'machine-backups/lowcontabo-linux',
+  repoPath: 'machine-backups/cloudserver-linux',
   snapshot: 'latest',
   targetDisk: '/dev/sda',
   tunnelPort: 19000,
@@ -81,7 +81,7 @@ test('the finish step recreates the mount points the backup leaves out', () => {
 test('env file: loopback bridge, obscured password, the machine repo, quoted values only', () => {
   const env = targetEnvFile(base);
   assert.match(env, /RCLONE_CONFIG_SCRAMBLE_URL='http:\/\/127\.0\.0\.1:19000\/'/);
-  assert.match(env, /RESTIC_REPOSITORY='rclone:scramble:machine-backups\/lowcontabo-linux'/);
+  assert.match(env, /RESTIC_REPOSITORY='rclone:scramble:machine-backups\/cloudserver-linux'/);
   assert.match(env, new RegExp(`RESTIC_PASSWORD_FILE='${RESTORE_WORK_DIR}/pass'`));
   assert.ok(!env.includes(base.passphrase));
   for (const line of env.trim().split('\n')) assert.match(line, /^[A-Z][A-Z0-9_]*='[^'"$`\\]*'$/);

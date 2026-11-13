@@ -1,5 +1,5 @@
 /**
- * Restore a whole machine onto a disk on ANOTHER machine — "restore lowcontabo from my laptop".
+ * Restore a whole machine onto a disk on ANOTHER machine — "restore cloudserver from my laptop".
  *
  * This module is the PLAN: pure functions that turn a validated request into an ordered list of
  * shell steps to run, as root, on the machine being restored (the *target*, normally booted into a
