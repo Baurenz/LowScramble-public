@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { AlertMail } from './alerts.js';
 import { HeartbeatReporter, type Heartbeat } from './heartbeat.js';
-import { MONITOR_STATE_FILE, MonitorHub, parseMonitorConfig, type MonitorConfig } from './hub.js';
+import { MONITOR_STATE_FILE, MonitorHub, NOTIFY_LOG_FILE, parseMonitorConfig, type MonitorConfig } from './hub.js';
 
 const H = 3_600_000;
 const MIN = 60_000;
 const T_ESP = 'e'.repeat(64);
 const T_LAU = '1'.repeat(64);
+const T_NOTIFY = 'a'.repeat(64);
 
 const configJson = (over: Record<string, unknown> = {}): string =>
   JSON.stringify({
@@ -407,6 +408,161 @@ void test('end to end: HeartbeatReporter -> MonitorHub over loopback', async () 
     assert.ok(typeof saved.lastSeen['workstation'] === 'number');
     assert.equal(saved.lastSeen['whatever'], undefined);
     await reporter.stop();
+  } finally {
+    await r.hub.stop();
+  }
+});
+
+// ── an attached notification hub ────────────────────────────────────────────
+
+const withNotify = (): string => configJson({ notify: { token: T_NOTIFY } });
+
+void test('config: notify.token is optional, but when present must be a real token that no machine uses', () => {
+  assert.equal(parseMonitorConfig(configJson()).notify, undefined);
+  assert.deepEqual(parseMonitorConfig(withNotify()).notify, { token: T_NOTIFY });
+  assert.throws(() => parseMonitorConfig(configJson({ notify: { token: 'short' } })), /notify.token/);
+  assert.throws(() => parseMonitorConfig(configJson({ notify: {} })), /notify.token/);
+  assert.throws(() => parseMonitorConfig(configJson({ notify: [] })), /notify/);
+  assert.throws(() => parseMonitorConfig(configJson({ notify: { token: T_ESP } })), /differ/);
+});
+
+async function pull(r: Rig, token: string | undefined, query = '', method = 'GET'): Promise<{ status: number; lines: string[] }> {
+  const res = await fetch(`http://127.0.0.1:${String(r.hub.port)}/v1/alerts${query}`, {
+    method,
+    headers: token !== undefined ? { authorization: `Bearer ${token}` } : {},
+  });
+  const text = await res.text();
+  return { status: res.status, lines: text.split('\n').filter((l) => l !== '') };
+}
+
+void test('hub export: without notify there is no endpoint at all', async () => {
+  const r = await rig();
+  try {
+    assert.equal((await pull(r, T_NOTIFY)).status, 404);
+  } finally {
+    await r.hub.stop();
+  }
+});
+
+void test('hub export: its own token only, GET only, offset must be a plain number', async () => {
+  const r = await rig({ config: withNotify() });
+  try {
+    assert.equal((await pull(r, undefined)).status, 401);
+    assert.equal((await pull(r, 'b'.repeat(64))).status, 401);
+    assert.equal((await pull(r, T_ESP)).status, 401, 'a machine token does not read alerts');
+    assert.equal((await pull(r, T_NOTIFY, '', 'POST')).status, 405);
+    assert.equal((await pull(r, T_NOTIFY, '?offset=-1')).status, 400);
+    assert.equal((await pull(r, T_NOTIFY, '?offset=abc')).status, 400);
+    assert.equal((await pull(r, T_NOTIFY, '?offset=1e9')).status, 400);
+    const ok = await pull(r, T_NOTIFY);
+    assert.equal(ok.status, 200);
+    assert.deepEqual(ok.lines, ['{"_next_offset":0}'], 'an empty log answers with just the offset');
+    // and the heartbeat endpoint does not take the alert token
+    assert.equal(await r.post(T_NOTIFY, beat()), 401);
+  } finally {
+    await r.hub.stop();
+  }
+});
+
+void test('hub export: non-urgent alerts are logged not mailed; urgent ones are mailed AND logged; resolved pairs by key', async () => {
+  const r = await rig({ config: withNotify() });
+  try {
+    await r.hub.tick(); // welcome mail (the monitor's own)
+    // workstation: bridge dead (warn) + logged out (urgent), both past their grace
+    for (let i = 0; i < 6; i++) {
+      assert.equal((await pull(r, T_NOTIFY)).status, 200, 'the hub is pulling');
+      assert.equal(await r.post(T_LAU, beat({ platform: 'win32', loggedIn: false, bridgeCondition: 'unreachable' })), 204);
+      await r.hub.tick();
+      r.advance(6_000 + 5 * MIN);
+    }
+    assert.ok(r.sent.some((m) => /workstation is logged out of Scramble/.test(m.subject)), 'urgent keeps its direct mail');
+    assert.ok(!r.sent.some((m) => /bridge is unreachable/.test(m.subject)), 'the warn is not mailed');
+
+    const got = await pull(r, T_NOTIFY);
+    assert.equal(got.status, 200);
+    const next = (JSON.parse(got.lines.at(-1)!) as { _next_offset: number })._next_offset;
+    const events = got.lines.slice(0, -1).map((l) => JSON.parse(l) as Record<string, unknown>);
+    const byKey = new Map(events.map((e) => [e['key'], e]));
+    const bridge = byKey.get('lowscramble|workstation|bridge-dead');
+    const out = byKey.get('lowscramble|workstation|logged-out');
+    assert.ok(bridge && out, 'both were logged');
+    assert.deepEqual([bridge['severity'], bridge['state'], bridge['source'], bridge['host']], ['warn', 'fail', 'lowscramble', 'workstation']);
+    assert.deepEqual([out['severity'], out['state'], out['urgent_mailed']], ['urgent', 'fail', true]);
+    assert.doesNotMatch(String(bridge['subject']), /^\[LowScramble\]/);
+
+    // it all clears
+    r.advance(6_000);
+    await pull(r, T_NOTIFY);
+    assert.equal(await r.post(T_LAU, beat()), 204);
+    await r.hub.tick();
+    const after = await pull(r, T_NOTIFY, `?offset=${String(next)}`);
+    const resolved = after.lines.slice(0, -1).map((l) => JSON.parse(l) as Record<string, unknown>);
+    assert.deepEqual(resolved.map((e) => [e['key'], e['state']]).sort(), [
+      ['lowscramble|workstation|bridge-dead', 'ok'],
+      ['lowscramble|workstation|logged-out', 'ok'],
+    ]);
+    assert.ok(!r.sent.some((m) => /resolved/.test(m.subject)), 'no resolved mail either');
+    // nothing new: the offset does not move and nothing repeats
+    const last = (JSON.parse(after.lines.at(-1)!) as { _next_offset: number })._next_offset;
+    assert.deepEqual((await pull(r, T_NOTIFY, `?offset=${String(last)}`)).lines, [`{"_next_offset":${String(last)}}`]);
+  } finally {
+    await r.hub.stop();
+  }
+});
+
+void test('hub export: when the log cannot be written the alert is mailed the old way', async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'hub-'));
+  // a DIRECTORY where the log file should be: every append fails
+  await mkdir(join(stateDir, NOTIFY_LOG_FILE));
+  const r = await rig({ config: withNotify(), stateDir });
+  try {
+    await r.hub.tick();
+    for (let i = 0; i < 6; i++) {
+      await pull(r, T_NOTIFY);
+      await r.post(T_LAU, beat({ bridgeCondition: 'unreachable' }));
+      await r.hub.tick();
+      r.advance(6_000 + 5 * MIN);
+    }
+    assert.ok(r.sent.some((m) => /bridge is unreachable/.test(m.subject)), 'fell back to the direct mail');
+  } finally {
+    await r.hub.stop();
+  }
+});
+
+void test('hub export: when nobody pulls the log, alerts are mailed the old way instead of piling up unread', async () => {
+  const r = await rig({ config: withNotify() });
+  try {
+    await r.hub.tick();
+    // an unauthorised caller does not count as the hub
+    for (let i = 0; i < 12; i++) {
+      await pull(r, 'b'.repeat(64));
+      await r.post(T_LAU, beat({ bridgeCondition: 'unreachable' }));
+      await r.hub.tick();
+      r.advance(6_000 + 5 * MIN);
+    }
+    assert.ok(r.sent.some((m) => /bridge is unreachable/.test(m.subject)), 'mailed because the log is unread');
+    assert.deepEqual((await pull(r, T_NOTIFY)).lines.length, 1, 'and nothing was written into the void (just the offset line)');
+  } finally {
+    await r.hub.stop();
+  }
+});
+
+void test('hub export: a hub that comes back after a gap gets the alerts logged from then on', async () => {
+  const r = await rig({ config: withNotify() });
+  try {
+    await r.hub.tick();
+    r.advance(40 * MIN); // no pull for 40 minutes: stale
+    await r.post(T_LAU, beat({ bridgeCondition: 'unreachable' }));
+    await pull(r, T_NOTIFY); // the hub is back
+    for (let i = 0; i < 6; i++) {
+      await pull(r, T_NOTIFY);
+      r.advance(6_000 + 5 * MIN);
+      await r.post(T_LAU, beat({ bridgeCondition: 'unreachable' }));
+      await r.hub.tick();
+    }
+    const got = await pull(r, T_NOTIFY);
+    assert.ok(got.lines.some((l) => /bridge-dead/.test(l)), 'logged again');
+    assert.ok(!r.sent.some((m) => /bridge is unreachable/.test(m.subject)), 'not mailed');
   } finally {
     await r.hub.stop();
   }

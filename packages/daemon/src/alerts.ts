@@ -94,9 +94,17 @@ export interface AlertCondition {
   graceMs: number;
   subject: string;
   body: string;
+  /**
+   * `urgent` = a machine that cannot make restore points at all (silent, logged out): these keep their
+   * own direct mail even when a notification hub is attached, because they must still arrive when the
+   * hub's host is the thing that is down. Default `warn`.
+   */
+  severity?: 'urgent' | 'warn';
 }
 
 const MIN = 60_000;
+const SUBJECT_PREFIX = '[LowScramble] ';
+const stripPrefix = (subject: string): string => subject.replace(/^\[LowScramble\]\s*/, '');
 
 /** How to sign in again, for the machine that is actually asking. */
 export function loginSteps(host: string, platform: NodeJS.Platform): string {
@@ -119,6 +127,7 @@ export function evaluateConditions(snap: AlertSnapshot, staleMs: number): AlertC
     out.push({
       key: 'offline',
       graceMs: 0, // the silence threshold IS the grace period
+      severity: 'urgent',
       subject: `[LowScramble] ${host} has stopped reporting — no restore points while it is silent`,
       body:
         `${host} has sent no heartbeat for ${ageText(snap.silentForMs)} (allowed: ${ageText(snap.silentAfterMs)}). ` +
@@ -133,6 +142,7 @@ export function evaluateConditions(snap: AlertSnapshot, staleMs: number): AlertC
     out.push({
       key: 'logged-out',
       graceMs: 10 * MIN,
+      severity: 'urgent',
       subject: `[LowScramble] ${host} is logged out of Scramble — no restore points`,
       body:
         `${host} has no Scramble session, so it cannot upload and cannot make restore points until it signs in again.\n\n` +
@@ -225,6 +235,23 @@ export interface AlertMail {
 
 export type SendMail = (mail: AlertMail) => Promise<void>;
 
+/**
+ * One alert (or its "resolved"), in the shape an attached notification hub wants: `subject` WITHOUT the
+ * `[LowScramble] ` mail prefix, a stable `key` per condition (a resolved pairs with its failure), and
+ * how loud it is. `mailed` is only set on an urgent failure: whether its direct mail went out.
+ */
+export interface AlertNotice {
+  key: string;
+  subject: string;
+  body: string;
+  severity: 'urgent' | 'warn' | 'info';
+  state: 'fail' | 'ok';
+  mailed?: boolean;
+}
+
+/** Hands a notice to the attached hub. `true` = accepted (it is now the hub's to deliver). Never throws. */
+export type NotifyHandoff = (notice: AlertNotice) => Promise<boolean>;
+
 /** Resend over HTTPS. Throws on any non-2xx so the monitor does not record a failed send as sent. */
 export function resendSender(apiKey: string, fetchImpl: typeof fetch = fetch, timeoutMs = 15_000): SendMail {
   return async (mail) => {
@@ -245,8 +272,14 @@ interface ConditionState {
   firstSeen: number;
   /** What the resolved mail calls it (the key alone carries an opaque machine id). */
   title?: string;
-  /** Last successful mail about it, if any. */
+  /** Last time the owner was told about it (by mail, or by the hub taking it over), if ever. */
   lastSent?: number;
+  /**
+   * The notification hub holds an OPEN failure for this condition (it accepted our hand-over). Whatever
+   * the hub opened, the hub is told when it clears — and retried until it accepts, never silently
+   * dropped — so its list of open problems cannot go stale. Persisted: a restart must not forget it.
+   */
+  hub?: boolean;
 }
 
 interface PersistedState {
@@ -275,6 +308,13 @@ export interface AlertMonitorOptions {
    * primary is alive.
    */
   canSend?: () => boolean;
+  /**
+   * Optional notification hub. Without it every alert is a direct mail, exactly as before. With it,
+   * `warn` alerts and every "resolved" are handed over INSTEAD of mailed (the hub digests them), an
+   * `urgent` alert is still mailed at once and ALSO handed over (so the hub's Telegram and daily
+   * summary know about it), and a hand-over that is refused falls back to the direct mail.
+   */
+  notify?: NotifyHandoff;
 }
 
 export class AlertMonitor {
@@ -287,7 +327,6 @@ export class AlertMonitor {
   #loaded = false;
   #running = false;
   #resetPending = false;
-
   constructor(options: AlertMonitorOptions) {
     this.#o = options;
     this.#log = options.logger ?? nullLogger;
@@ -337,6 +376,43 @@ export class AlertMonitor {
       });
       return false;
     }
+  }
+
+  /** Hand a notice to the attached hub. `false` = no hub, not allowed to speak, or the hub said no (or threw). */
+  async #handoff(notice: AlertNotice): Promise<boolean> {
+    const notify = this.#o.notify;
+    if (notify === undefined) return false;
+    if (this.#o.canSend !== undefined && !this.#o.canSend()) return false;
+    try {
+      return await notify(notice);
+    } catch (err) {
+      this.#log.warn('could not hand an alert to the notification hub', {
+        subject: notice.subject,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  #mailNotice(notice: AlertNotice): Promise<boolean> {
+    return this.#mail(`${SUBJECT_PREFIX}${notice.subject}`, notice.body);
+  }
+
+  /**
+   * Tell the owner a condition is (still) open. Returns whether they now know — the caller records
+   * that, and a failure is retried on the next tick. The direct mail is the floor under everything:
+   * no hub, a refused hand-over, and every `urgent` failure go through it. A hand-over the hub
+   * accepted marks the condition `hub` (see {@link ConditionState.hub}); an urgent one is mailed here
+   * and mirrored to the hub by the caller.
+   */
+  async #announceFailure(notice: AlertNotice, s: ConditionState): Promise<boolean> {
+    if (this.#o.canSend !== undefined && !this.#o.canSend()) return false;
+    if (this.#o.notify === undefined || notice.severity === 'urgent') return this.#mailNotice(notice);
+    if (await this.#handoff(notice)) {
+      s.hub = true;
+      return true;
+    }
+    return this.#mailNotice(notice);
   }
 
   /**
@@ -442,31 +518,46 @@ export class AlertMonitor {
 
       for (const c of conditions) {
         const s = (this.#state.active[c.key] ??= { firstSeen: now });
-        s.title = c.subject.replace(/^\[LowScramble\]\s*/, '');
+        s.title = stripPrefix(c.subject);
         if (now - s.firstSeen < c.graceMs) continue;
-        if (s.lastSent !== undefined && now - s.lastSent < RENAG_MS) continue;
-        if (await this.#mail(c.subject, c.body)) s.lastSent = now;
+        const severity = c.severity ?? 'warn';
+        const notice: AlertNotice = { key: c.key, subject: s.title, body: c.body, severity, state: 'fail' };
+        if (s.lastSent === undefined || now - s.lastSent >= RENAG_MS) {
+          if (await this.#announceFailure(notice, s)) s.lastSent = now;
+        }
+        // An urgent alert is mailed on its own, and ALSO shown to the hub (its Telegram, its daily
+        // summary) - tried on every tick until the hub takes it, so a hub that is briefly away or over
+        // budget gets it late rather than never, and a failing mail is not what decides it.
+        if (severity === 'urgent' && s.hub !== true && (await this.#handoff({ ...notice, mailed: s.lastSent !== undefined }))) {
+          s.hub = true;
+        }
       }
 
       for (const [key, s] of Object.entries(this.#state.active)) {
         if (present.has(key)) continue;
         // A machine that was disabled or removed is not "resolved", it is gone: say nothing.
         const machineId = key.includes(':') ? key.slice(key.indexOf(':') + 1) : undefined;
+        const cleared = (subject: string, body: string): AlertNotice => ({ key, subject, body, severity: 'info', state: 'ok' });
         if (machineId !== undefined && base.blind !== true && !liveMachines.has(machineId)) {
+          // Gone, not resolved: no mail. But a hub that holds it open is told, once, so it does not list it for a week.
+          if (s.hub === true) await this.#handoff(cleared(`${base.host}: no longer monitored — ${s.title ?? key}`, `${base.host} is no longer reported on.`));
           delete this.#state.active[key];
           continue;
         }
-        // Only say "resolved" about something we actually told them about - and if that mail fails,
-        // keep the entry so the next tick tries again (the owner would otherwise think it is open).
+        const resolved = cleared(`${base.host}: resolved — ${s.title ?? key}`, `This has cleared on ${base.host}: ${s.title ?? key}`);
+        // Only say "resolved" about something we actually told them about - and if that fails, keep
+        // the entry so the next tick tries again (the owner would otherwise think it is open).
         if (s.lastSent === undefined) {
+          // Never told by mail (e.g. the mail kept failing) - but a hub that was shown it must hear it cleared.
+          if (s.hub === true) await this.#handoff(resolved);
           delete this.#state.active[key];
-        } else if (
-          await this.#mail(
-            `[LowScramble] ${base.host}: resolved — ${s.title ?? key}`,
-            `This has cleared on ${base.host}: ${s.title ?? key}`,
-          )
-        ) {
-          delete this.#state.active[key];
+        } else {
+          // The hub closes what the hub opened (retried until it accepts); everything else is closed by
+          // mail when the hub will not take it.
+          const hubOwns = s.hub === true && this.#o.notify !== undefined;
+          let told = await this.#handoff(resolved);
+          if (!told && !hubOwns) told = await this.#mailNotice(resolved);
+          if (told) delete this.#state.active[key];
         }
       }
       this.#state.savedAt = now;

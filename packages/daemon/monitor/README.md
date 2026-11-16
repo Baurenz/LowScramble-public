@@ -47,6 +47,36 @@ monitor knows for this machine.
 
 `offlineAfterHours` is per machine: homeserver/servers 2, a laptop that is often off 72.
 
+## Optional: hand non-urgent alerts to a notification hub
+
+By default every alert is its own mail. If you run a notification hub that digests alerts (Telegram at
+once, one summary mail every few hours), add one block to `monitor.json`:
+
+```json
+"notify": { "token": "<64 hex chars: openssl rand -hex 32 — not a machine's token>" }
+```
+
+Then the monitor keeps an append-only alert log (`notify-events.jsonl` in its state directory) and serves it
+on its existing port: `GET /v1/alerts?offset=N` with `Authorization: Bearer <notify.token>`. The answer is the
+events after byte `N` as NDJSON (`id, ts, host, source, subject, body, severity, state, key, …`) and a final
+`{"_next_offset": M}` line; the hub remembers `M` and asks again. Only that token opens it — a machine's
+heartbeat token does not, and the notify token is not accepted for heartbeats.
+
+What changes: **warn alerts** (failed backup, old restore point, dead bridge, stalled seed) and **every
+"resolved"** are logged *instead of* mailed. **Urgent alerts** — a machine that stopped reporting, or is logged
+out — are still mailed at once by the monitor itself (they must arrive even when the hub's host is down) and are
+*also* logged, so the hub's Telegram and daily summary know about them. Nothing else changes; without the block
+the monitor behaves exactly as before.
+
+The log only counts as a delivery channel while somebody reads it. If the log cannot be written, or **no
+authorised pull has come in the last 30 minutes (or none since the monitor started)** — hub host down, wrong
+token — alerts are mailed the old way instead of piling up unread. What the hub opened, the hub closes: a
+"resolved" for an alert the hub accepted goes to the hub (retried until it takes it), not by mail. Remove the
+`notify` block and everything is mailed again.
+
+On a standby, give it its own `notify.token` and let the hub pull both monitors: the standby logs only while it
+is alerting.
+
 ## Standby on a reference Linux install
 
 Same unit, `monitor-standby.json.example` as `monitor.json` (`primaryUrl` = the primary's tailnet URL). It

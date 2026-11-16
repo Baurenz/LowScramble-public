@@ -9,6 +9,9 @@
     "staleHours": 36
   },
 
+  "_notify": "OPTIONAL — rename to \"notify\" to log non-urgent alerts for a notification hub to pull instead of mailing them (see README)",
+  "_notify_example": { "token": "<64 hex chars: openssl rand -hex 32, different from every machine token>" },
+
   "machines": [
     { "name": "homeserver",     "token": "<64 hex chars: openssl rand -hex 32>", "offlineAfterHours": 2 },
     { "name": "workstation",      "token": "<64 hex chars: openssl rand -hex 32>", "offlineAfterHours": 72 },

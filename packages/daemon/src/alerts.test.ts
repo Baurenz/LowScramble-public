@@ -10,9 +10,11 @@ import {
   resendSender,
   type AlertConfig,
   type AlertMail,
+  type AlertNotice,
   type AlertSnapshot,
   type BaseSnapshot,
   type MachineAlertInput,
+  type NotifyHandoff,
 } from './alerts.js';
 
 const H = 3_600_000;
@@ -96,7 +98,7 @@ void test('conditions: a failed run alerts, a quota/user stop does not', () => {
   }
 });
 
-async function harness(initial: BaseSnapshot) {
+async function harness(initial: BaseSnapshot, notify?: NotifyHandoff) {
   const dir = await mkdtemp(join(tmpdir(), 'alerts-'));
   const statePath = join(dir, 'alerts-state.json');
   const sent: AlertMail[] = [];
@@ -113,6 +115,7 @@ async function harness(initial: BaseSnapshot) {
       },
       snapshot: async () => current,
       now: () => now,
+      ...(notify !== undefined ? { notify } : {}),
     });
   return {
     monitor,
@@ -388,4 +391,239 @@ void test('monitor: a bridge we cannot see keeps an open bridge-dead open instea
   h.set({ ...dead, loggedIn: 'unknown', bridgeCondition: 'unknown', machines: [] });
   await soak(h, m, 30 * 60_000);
   assert.equal(h.sent.length, before, 'silence is not recovery');
+});
+
+// ── an attached notification hub ────────────────────────────────────────────
+
+const failing = (ok: boolean): BaseSnapshot => ({
+  ...base(true),
+  machines: [
+    machine({
+      firstSnapshotAt: iso(1 * H),
+      lastRun: ok
+        ? { ok: true, message: 'fine', snapshotId: 's1', finishedAt: new Date(NOW + 3 * H).toISOString() }
+        : { ok: false, message: 'restic exited 1' },
+    }),
+  ],
+});
+
+function hubRig(answer: (n: AlertNotice) => boolean | Promise<boolean> = () => true): { notices: AlertNotice[]; notify: NotifyHandoff } {
+  const notices: AlertNotice[] = [];
+  return {
+    notices,
+    notify: async (n) => {
+      const ok = await answer(n);
+      if (ok) notices.push(n);
+      return ok;
+    },
+  };
+}
+
+void test('hub attached: a warn alert and its resolved go to the hub INSTEAD of mail, paired by key', async () => {
+  const hub = hubRig();
+  const h = await harness(failing(false), hub.notify);
+  const m = h.monitor();
+  await m.tick(); // welcome mail is the monitor's own and stays a mail
+  const mails = h.sent.length;
+  await soak(h, m, 35 * 60_000);
+  assert.equal(h.sent.length, mails, 'no mail for a backup failure');
+  assert.equal(hub.notices.length, 1);
+  const n = hub.notices[0]!;
+  assert.deepEqual([n.key, n.severity, n.state], ['backup-failed:m1', 'warn', 'fail']);
+  assert.doesNotMatch(n.subject, /^\[LowScramble\]/, 'the mail prefix is not part of the event');
+  assert.match(n.subject, /the last backup failed/);
+  assert.match(n.body, /restic exited 1/);
+
+  h.set(failing(true));
+  h.advance(4 * H);
+  await m.tick();
+  assert.equal(hub.notices.length, 2);
+  const r = hub.notices[1]!;
+  assert.deepEqual([r.key, r.severity, r.state], ['backup-failed:m1', 'info', 'ok']);
+  assert.match(r.subject, /^workstation: resolved — /);
+  assert.equal(h.sent.length, mails, 'still no mail');
+});
+
+void test('hub attached: an urgent alert is still mailed at once, and handed over once with the mail result', async () => {
+  const hub = hubRig();
+  const h = await harness(base(false), hub.notify);
+  const m = h.monitor();
+  await m.tick();
+  h.advance(11 * 60_000);
+  await m.tick();
+  assert.ok(h.sent.some((x) => /logged out of Scramble/.test(x.subject)), 'direct mail went out');
+  assert.equal(hub.notices.length, 1);
+  assert.deepEqual([hub.notices[0]!.severity, hub.notices[0]!.state, hub.notices[0]!.mailed], ['urgent', 'fail', true]);
+  await soak(h, m, 60 * 60_000);
+  assert.equal(hub.notices.length, 1, 'no second hub copy while it stays open');
+
+  h.set(base(true));
+  await m.tick();
+  assert.equal(hub.notices.length, 2);
+  assert.deepEqual([hub.notices[1]!.severity, hub.notices[1]!.state], ['info', 'ok']);
+  assert.ok(!h.sent.some((x) => /resolved/.test(x.subject)), 'the resolved goes to the hub, not by mail');
+});
+
+void test('hub attached: a failing urgent mail is retried, but the hub hears of it once', async () => {
+  const hub = hubRig();
+  const h = await harness(base(false), hub.notify);
+  const m = h.monitor();
+  await m.tick();
+  h.failSends(true);
+  h.advance(11 * 60_000);
+  await m.tick();
+  await soak(h, m, 30 * 60_000);
+  assert.equal(hub.notices.length, 1, 'one urgent event although the mail was retried every tick');
+  assert.equal(hub.notices[0]!.mailed, false);
+  h.failSends(false);
+  h.advance(5 * 60_000);
+  await m.tick();
+  assert.ok(h.sent.some((x) => /logged out of Scramble/.test(x.subject)), 'the mail finally went out');
+  assert.equal(hub.notices.length, 1);
+});
+
+void test('hub attached: a hub that refuses or throws falls back to the direct mail', async () => {
+  for (const answer of [() => false, () => Promise.reject(new Error('disk full'))]) {
+    const hub = hubRig(answer);
+    const h = await harness(failing(false), hub.notify);
+    const m = h.monitor();
+    await m.tick();
+    await soak(h, m, 35 * 60_000);
+    assert.ok(h.sent.some((x) => /the last backup failed/.test(x.subject)), 'mailed as before');
+    assert.equal(hub.notices.length, 0);
+  }
+});
+
+void test('hub attached: a standby that must stay quiet hands over nothing either', async () => {
+  const hub = hubRig();
+  const dir = await mkdtemp(join(tmpdir(), 'alerts-'));
+  const m = new AlertMonitor({
+    config: CONFIG,
+    statePath: join(dir, 's.json'),
+    send: async () => undefined,
+    snapshot: async () => failing(false),
+    now: () => NOW + 2 * H,
+    welcome: false,
+    canSend: () => false,
+    notify: hub.notify,
+  });
+  await m.tick();
+  assert.equal(hub.notices.length, 0);
+});
+
+void test('hub attached: an urgent hand-over the hub refuses is retried every tick until accepted, then never repeated', async () => {
+  let open = false;
+  const hub = hubRig(() => open);
+  const h = await harness(base(false), hub.notify);
+  const m = h.monitor();
+  await m.tick();
+  h.advance(11 * 60_000);
+  await m.tick();
+  assert.ok(h.sent.some((x) => /logged out of Scramble/.test(x.subject)), 'the mail does not wait for the hub');
+  await soak(h, m, 20 * 60_000);
+  assert.equal(hub.notices.length, 0, 'hub refused so far');
+  open = true;
+  h.advance(5 * 60_000);
+  await m.tick();
+  assert.equal(hub.notices.length, 1);
+  assert.deepEqual([hub.notices[0]!.severity, hub.notices[0]!.mailed], ['urgent', true]);
+  await soak(h, m, 60 * 60_000);
+  assert.equal(hub.notices.length, 1, 'accepted once, not repeated');
+});
+
+void test('hub attached: whatever the hub opened, the hub closes - retried while it is away, not mailed instead', async () => {
+  let open = true;
+  const hub = hubRig(() => open);
+  const h = await harness(failing(false), hub.notify);
+  const m = h.monitor();
+  await m.tick();
+  const mails = h.sent.length;
+  await soak(h, m, 35 * 60_000);
+  assert.equal(hub.notices.length, 1, 'the hub holds it open');
+
+  open = false; // the hub goes away before the problem clears
+  h.set(failing(true));
+  h.advance(4 * H);
+  await m.tick();
+  await m.tick();
+  assert.equal(hub.notices.length, 1);
+  assert.equal(h.sent.length, mails, 'no resolved MAIL for something the hub owns');
+
+  // the state survives a monitor restart: the new instance still knows the hub owes a close
+  open = true;
+  const restarted = h.monitor();
+  h.advance(60_000);
+  await restarted.tick();
+  assert.equal(hub.notices.length, 2);
+  assert.deepEqual([hub.notices[1]!.key, hub.notices[1]!.state], ['backup-failed:m1', 'ok']);
+  await restarted.tick();
+  assert.equal(hub.notices.length, 2, 'closed once');
+});
+
+void test('hub attached: an urgent alert whose mail kept failing still gets its close at the hub', async () => {
+  const hub = hubRig();
+  const h = await harness(base(false), hub.notify);
+  const m = h.monitor();
+  await m.tick();
+  h.failSends(true);
+  h.advance(11 * 60_000);
+  await m.tick();
+  assert.equal(hub.notices.length, 1);
+  assert.equal(hub.notices[0]!.mailed, false);
+  // fixed before the mail ever went out: nothing was mailed, so no mail "resolved" - but the hub is told
+  h.set(base(true));
+  await m.tick();
+  assert.equal(hub.notices.length, 2);
+  assert.deepEqual([hub.notices[1]!.key, hub.notices[1]!.state], ['logged-out', 'ok']);
+  assert.ok(!h.sent.some((x) => /resolved/.test(x.subject)));
+  // and a SECOND episode is handed over again (nothing remembers the first)
+  h.failSends(false);
+  h.set(base(false));
+  await m.tick();
+  h.advance(11 * 60_000);
+  await m.tick();
+  assert.equal(hub.notices.length, 3);
+  assert.equal(hub.notices[2]!.state, 'fail');
+});
+
+void test('hub attached: reset() forgets what the hub was told too (the standby hands over to the primary)', async () => {
+  const hub = hubRig();
+  const h = await harness(base(false), hub.notify);
+  const m = h.monitor();
+  await m.tick();
+  h.advance(11 * 60_000);
+  await m.tick();
+  assert.equal(hub.notices.length, 1);
+  m.reset();
+  h.set(base(true));
+  await m.tick();
+  assert.equal(hub.notices.length, 1, 'the entry is gone: no late, spurious close from the standby');
+  h.set(base(false));
+  await m.tick();
+  h.advance(11 * 60_000);
+  await m.tick();
+  assert.equal(hub.notices.length, 2, 'a new episode is handed over again');
+});
+
+void test('hub attached: without a hub configured any more, an old hub-owned entry is closed by mail', async () => {
+  const hub = hubRig();
+  const h = await harness(failing(false), hub.notify);
+  const first = h.monitor();
+  await first.tick();
+  await soak(h, first, 35 * 60_000);
+  assert.equal(hub.notices.length, 1);
+  // the owner removes the notify block from monitor.json
+  const plain = await (async () => {
+    const dir = h.statePath;
+    return new AlertMonitor({
+      config: CONFIG,
+      statePath: dir,
+      send: async (mail) => void h.sent.push(mail),
+      snapshot: async () => failing(true),
+      now: () => NOW + 5 * H,
+      welcome: false,
+    });
+  })();
+  await plain.tick();
+  assert.ok(h.sent.some((x) => /resolved/.test(x.subject)), 'closed the old way, not stuck forever');
 });

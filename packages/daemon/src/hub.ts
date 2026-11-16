@@ -9,6 +9,7 @@ import {
   DEFAULT_STALE_HOURS,
   type AlertConfig,
   type AlertMail,
+  type AlertNotice,
   type BaseSnapshot,
   type SendMail,
 } from './alerts.js';
@@ -24,6 +25,7 @@ import {
 } from './heartbeat.js';
 import type { LoggerLike } from './logging.js';
 import { nullLogger } from './logging.js';
+import { NOTIFY_EXPORT_PATH, NotifyLog, buildNotifyEvent } from './notifyLog.js';
 
 /**
  * The CENTRAL monitor: one always-on host (ByHoster; homeserver as standby) that watches every machine.
@@ -51,6 +53,8 @@ import { nullLogger } from './logging.js';
 
 export const MONITOR_CONFIG_FILE = 'monitor.json';
 export const MONITOR_STATE_FILE = 'monitor-state.json';
+/** The alert log a notification hub pulls (see `notifyLog.ts`); lives in the state directory. */
+export const NOTIFY_LOG_FILE = 'notify-events.jsonl';
 
 /** A heartbeat younger than this still describes the machine; older, the machine is "silent". */
 export const FRESH_MS = 10 * 60_000;
@@ -62,6 +66,13 @@ const MAIL_BUDGET_PER_HOUR = 12;
 /** `/healthz` reports unhealthy when no round has completed for this long. */
 const HEALTHZ_STALE_MS = 5 * TICK_MS;
 const FIRST_TICK_MS = 30_000;
+/**
+ * The alert log is only a delivery channel while somebody reads it: when no authorised pull has come for
+ * this long - or none since the monitor started (hub down, wrong token, hub stopped pulling) - alerts are
+ * mailed the old way instead of piling up unread. The hub pulls every few minutes, so this rides out a
+ * reboot but not a lost hub.
+ */
+export const NOTIFY_PULL_STALE_MS = 30 * 60_000;
 
 export interface MonitorMachine {
   /** Lower-case id used in mail subjects and state file names. */
@@ -83,6 +94,12 @@ export interface MonitorConfig {
   from: string;
   staleMs: number;
   machines: MonitorMachine[];
+  /**
+   * Optional. When present, non-urgent alerts are logged for a notification hub to pull from
+   * `GET /v1/alerts` (bearer `token`) instead of being mailed one by one. Absent = every alert is a
+   * direct mail, as before.
+   */
+  notify?: { token: string };
 }
 
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/;
@@ -143,6 +160,17 @@ export function parseMonitorConfig(text: string): MonitorConfig {
     machines.push({ name, token, offlineAfterMs: hours * 3_600_000 });
   }
 
+  let notify: { token: string } | undefined;
+  const rawNotify = r['notify'];
+  if (rawNotify !== undefined) {
+    if (typeof rawNotify !== 'object' || rawNotify === null || Array.isArray(rawNotify)) throw new Error('"notify" must be an object {token}');
+    const token = (rawNotify as Record<string, unknown>)['token'];
+    if (typeof token !== 'string' || !TOKEN_RE.test(token)) throw new Error(`"notify.token" must be ${TOKEN_HELP}`);
+    // One secret per purpose: a machine's heartbeat token must not read alerts, nor the reverse.
+    if (tokens.has(token)) throw new Error('"notify.token" must differ from every machine token');
+    notify = { token };
+  }
+
   return {
     listen,
     port,
@@ -153,6 +181,7 @@ export function parseMonitorConfig(text: string): MonitorConfig {
     from: a['from'].trim(),
     staleMs: staleHours * 3_600_000,
     machines,
+    ...(notify !== undefined ? { notify } : {}),
   };
 }
 
@@ -204,6 +233,9 @@ export class MonitorHub {
   readonly #fetch: typeof fetch;
   readonly #startedAt: number;
   readonly #tokenHashes: { name: string; hash: Buffer }[];
+  /** Present only when `notify` is configured. */
+  readonly #notifyLog: NotifyLog | undefined;
+  readonly #notifyTokenHash: Buffer | undefined;
   readonly #monitors = new Map<string, AlertMonitor>();
   readonly #lastAccepted = new Map<string, number>();
   #state: HubState = { version: 1, lastSeen: {}, beats: {} };
@@ -219,6 +251,9 @@ export class MonitorHub {
   #stormMailedAt = 0;
   #sendFailures = 0;
   #lastAuthWarnAt = 0;
+  #lastExportAuthWarnAt = 0;
+  /** Last authorised pull of the alert log. None since this process started = nobody is reading it (yet). */
+  #lastPullAt: number | undefined;
 
   constructor(options: MonitorHubOptions) {
     this.#o = options;
@@ -232,6 +267,11 @@ export class MonitorHub {
       this.#log.addSecret(m.token);
       return { name: m.name, hash: sha(m.token) };
     });
+    if (options.config.notify !== undefined) {
+      this.#log.addSecret(options.config.notify.token);
+      this.#notifyTokenHash = sha(options.config.notify.token);
+      this.#notifyLog = new NotifyLog(join(options.stateDir, NOTIFY_LOG_FILE));
+    }
     const alertConfig: AlertConfig = {
       to: options.config.to,
       from: options.config.from,
@@ -249,6 +289,7 @@ export class MonitorHub {
           now: this.#now,
           welcome: false,
           canSend: () => this.#maySend(),
+          ...(this.#notifyLog !== undefined ? { notify: (notice: AlertNotice) => this.#notify(m.name, notice) } : {}),
           snapshot: async () => this.#snapshotFor(m),
         }),
       );
@@ -349,6 +390,7 @@ export class MonitorHub {
         const healthy = this.#now() - lastRound < HEALTHZ_STALE_MS && this.#sendFailures < 3;
         return reply(healthy ? 200 : 503, healthy ? '{"ok":true}' : '{"ok":false}');
       }
+      if (path === NOTIFY_EXPORT_PATH && this.#notifyLog !== undefined) return await this.#handleExport(req, res, reply);
       if (path !== HEARTBEAT_PATH) return reply(404, '{"error":"not found"}');
       if (req.method !== 'POST') return reply(405, '{"error":"method not allowed"}');
 
@@ -397,6 +439,75 @@ export class MonitorHub {
     } catch (err) {
       this.#log.warn('heartbeat handling failed', { error: err instanceof Error ? err.message : String(err) });
       reply(500, '{"error":"internal"}');
+    }
+  }
+
+  /**
+   * `GET /v1/alerts?offset=N` — the alert log from byte N, for a notification hub. Own bearer token
+   * (never a machine's), checked BEFORE anything else, constant time, no early exit. Read-only, and
+   * one answer is size-capped; the hub asks again from the `_next_offset` it was given.
+   */
+  async #handleExport(req: IncomingMessage, res: ServerResponse, reply: (status: number, body?: string) => void): Promise<void> {
+    const log = this.#notifyLog;
+    const expected = this.#notifyTokenHash;
+    if (log === undefined || expected === undefined) return reply(404, '{"error":"not found"}');
+    const given = /^Bearer ([^\s]+)$/.exec(req.headers.authorization ?? '')?.[1];
+    // Always hash and compare, even with no token presented, so the time says nothing.
+    const authorized = timingSafeEqual(sha(given ?? ''), expected) && given !== undefined;
+    if (!authorized) {
+      const t = this.#now();
+      if (t - this.#lastExportAuthWarnAt > 60_000) {
+        this.#lastExportAuthWarnAt = t;
+        this.#log.warn('alert export refused: wrong or missing token (logged at most once a minute)', { from: req.socket.remoteAddress });
+      }
+      return reply(401, '{"error":"unauthorized"}');
+    }
+    if (req.method !== 'GET') return reply(405, '{"error":"method not allowed"}');
+    const raw = new URL(req.url ?? '/', 'http://monitor.invalid').searchParams.get('offset') ?? '0';
+    if (!/^\d{1,15}$/.test(raw)) return reply(400, '{"error":"offset must be a number"}');
+    this.#lastPullAt = this.#now();
+    const { lines, next } = await log.read(Number(raw));
+    if (res.headersSent) return;
+    res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(`${lines.map((l) => `${l}\n`).join('')}${JSON.stringify({ _next_offset: next })}\n`);
+  }
+
+  /**
+   * Hand one alert to the log a notification hub pulls - but only while the hub is actually pulling it
+   * (see {@link NOTIFY_PULL_STALE_MS}). Counts against the same hourly budget as mail
+   * (a flapping machine must not flood the hub's Telegram either); over budget, or on a write error,
+   * it says "no" and the alert falls back to the direct mail path, which has the storm handling.
+   */
+  async #notify(machine: string, notice: AlertNotice): Promise<boolean> {
+    const log = this.#notifyLog;
+    if (log === undefined) return false;
+    const now = this.#now();
+    // Nobody is reading the log: do not write into the void, let the mail path carry it.
+    if (this.#lastPullAt === undefined || now - this.#lastPullAt > NOTIFY_PULL_STALE_MS) return false;
+    const times = (this.#mailTimes.get(machine) ?? []).filter((t) => now - t < H);
+    if (times.length >= MAIL_BUDGET_PER_HOUR) {
+      this.#mailTimes.set(machine, times);
+      return false;
+    }
+    try {
+      await log.append(
+        buildNotifyEvent({
+          now,
+          host: machine,
+          subject: notice.subject,
+          body: notice.body,
+          severity: notice.severity,
+          state: notice.state,
+          key: `lowscramble|${machine}|${notice.key}`,
+          ...(notice.mailed !== undefined ? { mailed: notice.mailed } : {}),
+        }),
+      );
+      times.push(now);
+      this.#mailTimes.set(machine, times);
+      return true;
+    } catch (err) {
+      this.#log.warn('could not write the alert log', { error: err instanceof Error ? err.message : String(err) });
+      return false;
     }
   }
 
