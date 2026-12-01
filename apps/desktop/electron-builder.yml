@@ -77,6 +77,8 @@ publish:
   provider: github
   owner: Baurenz
   repo: LowScramble-public
+  # Without this every job publishes a DRAFT, and a draft is invisible to the update feed.
+  releaseType: release
 
 linux:
   target:
@@ -98,6 +100,9 @@ linux:
       StartupWMClass: LowScramble
 
 deb:
+  # The default name carries the package scope (`@lowscramble/desktop_...deb`); fpm then fails with
+  # "Parent directory does not exist" because `@lowscramble/` is not a directory.
+  artifactName: ${productName}-${version}-${arch}.${ext}
   depends:
     - libgtk-3-0
     - libnotify4
