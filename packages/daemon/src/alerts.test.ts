@@ -7,7 +7,10 @@ import {
   AlertMonitor,
   evaluateConditions,
   loginSteps,
+  PARTIAL_BIG_ERRORS,
+  PARTIAL_REPEAT_RUNS,
   resendSender,
+  runVerdictText,
   type AlertConfig,
   type AlertMail,
   type AlertNotice,
@@ -269,6 +272,83 @@ void test('monitor: a failure stays open through a merely-stopped run and clears
   h.advance(5 * 60_000);
   await m.tick();
   assert.match(h.sent.at(-1)!.subject, /resolved .*last backup failed/);
+});
+
+void test('conditions: a partial restore point alerts when it repeats or is big, never on one small run', () => {
+  const p = (streak: number, errors: number) => snap({ partialRuns: new Map([['m1', { finishedAt: iso(H), streak, errors }]]) });
+  assert.ok(!evaluateConditions(p(1, 1), 36 * H).some((c) => c.key === 'partial:m1'), 'one churned file once is not an incident');
+  assert.ok(!evaluateConditions(p(1, PARTIAL_BIG_ERRORS - 1), 36 * H).some((c) => c.key === 'partial:m1'));
+  const repeated = evaluateConditions(p(PARTIAL_REPEAT_RUNS, 1), 36 * H).find((c) => c.key === 'partial:m1');
+  assert.ok(repeated);
+  assert.match(repeated.subject, /missing 1 unreadable files/);
+  assert.match(repeated.body, /The last 2 restore points/);
+  assert.equal(repeated.severity ?? 'warn', 'warn', 'a restore point exists: not urgent');
+  const big = evaluateConditions(p(1, 3095), 36 * H).find((c) => c.key === 'partial:m1');
+  assert.match(big!.body, /^The last restore point .*3095 files/);
+  // Not hidden behind a bigger cause: the restore point with its holes is what a restore would get.
+  assert.ok(evaluateConditions({ ...p(2, 5), loggedIn: false }, 36 * H).some((c) => c.key === 'partial:m1'));
+});
+
+void test('runVerdictText: never a bare "ok" for a restore point with holes', () => {
+  assert.equal(runVerdictText({ ok: true, message: 'm' }), 'ok');
+  assert.equal(runVerdictText({ ok: true, incomplete: true, errors: 7, message: 'm' }), 'ok, partial (7 files unreadable)');
+  assert.equal(runVerdictText({ ok: true, incomplete: true, message: 'm' }), 'ok, partial (some files unreadable)');
+  assert.equal(runVerdictText({ ok: false, message: 'm' }), 'FAILED');
+});
+
+void test('monitor: partial runs are counted once each, mailed on the repeat, resolved by a complete run', async () => {
+  const run = (finishedAgo: number, incomplete: boolean, extra: Partial<NonNullable<MachineAlertInput['lastRun']>> = {}) =>
+    machine({
+      lastRun: {
+        ok: true,
+        snapshotId: `s${String(finishedAgo)}`,
+        finishedAt: iso(finishedAgo),
+        message: 'Restore point created, but some files could not be read.',
+        ...(incomplete ? { incomplete: true, errors: 1 } : {}),
+        ...extra,
+      },
+    });
+  const h = await harness({ ...base(true), machines: [run(2 * H, true)] });
+  const m = h.monitor();
+  await m.tick(); // welcome; first partial run counted (streak 1)
+  await soak(h, m, 60 * 60_000); // the SAME run reported for an hour must not count again
+  assert.ok(!h.sent.some((x) => /unreadable files/.test(x.subject)), 'one partial run is not mailed');
+
+  // A failed run and a stopped run commit nothing: they neither count nor reset.
+  h.set({ ...base(true), machines: [machine({ lastRun: { ok: false, stopped: 'quota', message: 'braked' } })] });
+  await soak(h, m, 10 * 60_000);
+  assert.ok(!h.sent.some((x) => /unreadable files/.test(x.subject)));
+
+  h.set({ ...base(true), machines: [run(0, true)] }); // the next committed run is partial again
+  await soak(h, m, 10 * 60_000);
+  const mail = h.sent.find((x) => /unreadable files/.test(x.subject));
+  assert.ok(mail, 'the repeat is mailed');
+  assert.match(mail.text, /Last run: ok, partial \(1 files unreadable\)/);
+  assert.match(await readFile(h.statePath, 'utf8'), /"partialRuns"/);
+
+  // A restart keeps the streak (no second mail, no forgotten count).
+  const restarted = h.monitor();
+  const before = h.sent.length;
+  await soak(h, restarted, 10 * 60_000);
+  assert.equal(h.sent.length, before);
+
+  h.advance(H);
+  h.set({ ...base(true), machines: [run(0, false)] }); // a run that read everything
+  await restarted.tick();
+  assert.match(h.sent.at(-1)!.subject, /resolved .*unreadable files/);
+});
+
+void test('monitor: a machine disabled mid-streak starts from zero when it comes back', async () => {
+  const partialAt = (ago: number, enabled = true) =>
+    machine({ enabled, lastRun: { ok: true, snapshotId: `s${String(ago)}`, finishedAt: iso(ago), message: 'm', incomplete: true, errors: 1 } });
+  const h = await harness({ ...base(true), machines: [partialAt(2 * H)] });
+  const m = h.monitor();
+  await m.tick(); // streak 1
+  h.set({ ...base(true), machines: [partialAt(2 * H, false)] });
+  await soak(h, m, 10 * 60_000); // disabled: forgotten
+  h.set({ ...base(true), machines: [partialAt(0)] }); // back, one partial run
+  await soak(h, m, 10 * 60_000);
+  assert.ok(!h.sent.some((x) => /unreadable files/.test(x.subject)), 'one partial run after re-enabling is not a repeat');
 });
 
 void test('monitor: a session the CLI could not answer neither raises nor clears logged-out', async () => {

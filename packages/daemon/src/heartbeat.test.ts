@@ -74,6 +74,24 @@ void test('parseHeartbeat: a good beat round-trips, anything malformed is refuse
   for (const b of bad) assert.equal(parseHeartbeat(b), undefined, JSON.stringify(b)?.slice(0, 60));
 });
 
+void test('parseHeartbeat: a partial run carries incomplete + errors; malformed ones are dropped, not the beat; absent stays absent', () => {
+  const partialRun = { ok: true, message: 'm', finishedAt: '2026-11-06T11:00:00.000Z', snapshotId: 'abc', incomplete: true, errors: 3095 };
+  const withPartial = { ...good(), machines: [{ ...good().machines[0]!, lastRun: partialRun }] };
+  assert.deepEqual(parseHeartbeat(JSON.parse(JSON.stringify(withPartial)))?.machines[0]?.lastRun, partialRun);
+  // An older daemon sends neither field: nothing is invented.
+  const plain = parseHeartbeat(JSON.parse(JSON.stringify(good())))?.machines[0]?.lastRun;
+  assert.equal(plain?.incomplete, undefined);
+  assert.equal(plain?.errors, undefined);
+  const parsedRun = (lastRun: object) => parseHeartbeat({ ...good(), machines: [{ ...good().machines[0]!, lastRun }] })?.machines[0]?.lastRun;
+  assert.equal(parsedRun({ ...partialRun, incomplete: 'yes' })?.incomplete, undefined);
+  for (const errors of [-1, 1.5, '3', 2 ** 60]) {
+    const run = parsedRun({ ...partialRun, errors });
+    assert.ok(run, `the beat survives errors=${String(errors)}`);
+    assert.equal(run.errors, undefined);
+    assert.equal(run.incomplete, true);
+  }
+});
+
 void test('parseHeartbeat: unknown fields are not carried across, and machine text is stripped of control characters', () => {
   const raw = JSON.stringify({
     ...good(),

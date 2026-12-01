@@ -31,6 +31,16 @@ export const DEFAULT_STALE_HOURS = 36;
 /** A machine that has never completed its FIRST restore point after this long is stuck, not seeding. */
 export const SEED_STALLED_DAYS = 10;
 const RENAG_MS = 24 * 60 * 60_000;
+/**
+ * A restore point that left files out (restic exit 3) is still a restore point — `ok` stays true and
+ * nothing goes stale — but it is not the whole machine. One such run can be a file that changed
+ * under the walk (seen live: one `rate-limits/budget-*.json` of the Scramble client itself);
+ * the SAME outcome on consecutive runs is a hole nobody sees (seen live: a NAS source left
+ * thousands of files out for two weeks while every run read "ok"). So: mail when it repeats, or at
+ * once when it is big.
+ */
+export const PARTIAL_REPEAT_RUNS = 2;
+export const PARTIAL_BIG_ERRORS = 100;
 
 export interface AlertConfig {
   to: string[];
@@ -50,7 +60,34 @@ export interface MachineAlertInput {
   /** Set once a snapshot exists; a machine without it is still seeding. */
   firstSnapshotAt?: string;
   /** Newest run the daemon remembers (it only keeps one). */
-  lastRun?: { ok: boolean; stopped?: string; finishedAt?: string; snapshotId?: string; message: string };
+  lastRun?: {
+    ok: boolean;
+    stopped?: string;
+    finishedAt?: string;
+    snapshotId?: string;
+    message: string;
+    /** restic exit 3: the snapshot was committed, but some source files could not be read. */
+    incomplete?: boolean;
+    /** How many source files could not be read (restic's true count, not the sample). */
+    errors?: number;
+  };
+}
+
+/** What the monitor has learned about restore points that left files out, per machine. */
+export interface PartialRunState {
+  /** `finishedAt` of the newest partial run counted, so one run is never counted twice. */
+  finishedAt: string;
+  /** Consecutive committed runs that ended partial. A complete run resets it. */
+  streak: number;
+  /** Unreadable files in the newest partial run. */
+  errors: number;
+}
+
+/** "ok", or "ok, partial (N files unreadable)" — never a bare "ok" for a restore point with holes. */
+export function runVerdictText(run: NonNullable<MachineAlertInput['lastRun']>): string {
+  if (!run.ok) return 'FAILED';
+  if (run.incomplete !== true) return 'ok';
+  return run.errors !== undefined ? `ok, partial (${String(run.errors)} files unreadable)` : 'ok, partial (some files unreadable)';
 }
 
 export interface AlertSnapshot {
@@ -69,6 +106,8 @@ export interface AlertSnapshot {
   lastSuccessAt: ReadonlyMap<string, number>;
   /** Machine id -> message of a failed run that no later run has succeeded after. */
   openFailures: ReadonlyMap<string, string>;
+  /** Machine id -> partial restore points in a row (see {@link PARTIAL_REPEAT_RUNS}). Absent = none. */
+  partialRuns?: ReadonlyMap<string, PartialRunState>;
   /**
    * Central monitor only: how long since this machine last reported, and how long silence is
    * tolerated before it is an incident. A laptop is allowed to be off for days; homeserver is not.
@@ -85,7 +124,7 @@ export interface AlertSnapshot {
 }
 
 /** What the daemon supplies; the monitor adds the time and what it has learned. */
-export type BaseSnapshot = Omit<AlertSnapshot, 'now' | 'lastSuccessAt' | 'openFailures'>;
+export type BaseSnapshot = Omit<AlertSnapshot, 'now' | 'lastSuccessAt' | 'openFailures' | 'partialRuns'>;
 
 export interface AlertCondition {
   /** Stable identity: the dedupe key. */
@@ -198,7 +237,7 @@ export function evaluateConditions(snap: AlertSnapshot, staleMs: number): AlertC
           `The last successful restore point of ${label} is ${ageText(sinceOk)} old ` +
           `(alert threshold ${ageText(staleMs)}). If this machine had to be restored today, you would lose that much.\n\n` +
           (m.lastRun !== undefined
-            ? `Last run: ${m.lastRun.ok ? 'ok' : 'FAILED'} — ${m.lastRun.message.slice(0, 500)}\n\n`
+            ? `Last run: ${runVerdictText(m.lastRun)} — ${m.lastRun.message.slice(0, 500)}\n\n`
             : '') +
           `Common causes: the machine was off, it is logged out of Scramble (you would get a separate mail), ` +
           `or today's upload allowance is spent.`,
@@ -218,6 +257,25 @@ export function evaluateConditions(snap: AlertSnapshot, staleMs: number): AlertC
         graceMs: 30 * MIN,
         subject: `[LowScramble] ${label}: the last backup failed`,
         body: `The last backup run of ${label} failed:\n\n${failure}\n\nIt retries by itself; you get a "resolved" mail when a run succeeds.`,
+      });
+    }
+
+    // Not suppressed by a bigger cause: the restore point exists and is what a restore would get.
+    const partial = snap.partialRuns?.get(m.id);
+    if (partial !== undefined && (partial.streak >= PARTIAL_REPEAT_RUNS || partial.errors >= PARTIAL_BIG_ERRORS)) {
+      const runs = partial.streak > 1 ? `The last ${String(partial.streak)} restore points` : 'The last restore point';
+      out.push({
+        key: `partial:${m.id}`,
+        graceMs: 0, // the repeat (or the size) IS the grace
+        subject: `[LowScramble] ${label}: restore points are missing ${String(partial.errors)} unreadable files`,
+        body:
+          `${runs} of ${label} could not read every file ` +
+          `(restic exit 3; newest: ${String(partial.errors)} files). They ARE restore points, ` +
+          `but those files are not in them, so a restore would come back without them.\n\n` +
+          (m.lastRun !== undefined ? `Last run: ${runVerdictText(m.lastRun)} — ${m.lastRun.message.slice(0, 500)}\n\n` : '') +
+          `The unreadable paths are listed on the machine card. Usual causes: files the backup user may not ` +
+          `open, a mount that cannot answer, or a file that changes during every run (exclude it). ` +
+          `You get a "resolved" mail when a run reads everything.`,
       });
     }
   }
@@ -288,6 +346,8 @@ interface PersistedState {
   /** Newest successful restore point per machine id (epoch ms). */
   lastSuccessAt: Record<string, number>;
   openFailures: Record<string, string>;
+  /** Optional so a state file written before 2026-12-01 still loads. */
+  partialRuns?: Record<string, PartialRunState>;
   active: Record<string, ConditionState>;
   /** When the monitor last completed a tick - a long gap means the daemon (or machine) was down. */
   savedAt?: number;
@@ -344,6 +404,7 @@ export class AlertMonitor {
           ...(parsed.welcomed === true ? { welcomed: true } : {}),
           lastSuccessAt: parsed.lastSuccessAt ?? {},
           openFailures: parsed.openFailures ?? {},
+          ...(parsed.partialRuns !== undefined ? { partialRuns: parsed.partialRuns } : {}),
           active: parsed.active ?? {},
           ...(parsed.savedAt !== undefined ? { savedAt: parsed.savedAt } : {}),
         };
@@ -478,6 +539,23 @@ export class AlertMonitor {
         if (run !== undefined && !run.ok && run.stopped === undefined) {
           this.#state.openFailures[m.id] = run.message.slice(0, 500);
         }
+        // Only a COMMITTED run says anything about holes: a failed or stopped run committed nothing,
+        // and an "unchanged" run (ok, no snapshot) left the newest restore point as it was.
+        // Only the newest run is ever seen: a complete run that came and went while no beat arrived
+        // is missed, so the streak can over-count after a long gap. That errs towards one mail too
+        // many, never one too few. A disabled machine starts from zero when it comes back.
+        if (!m.enabled) delete this.#state.partialRuns?.[m.id];
+        else if (run?.ok === true && run.snapshotId !== undefined && run.finishedAt !== undefined) {
+          const partials = (this.#state.partialRuns ??= {});
+          const seen = partials[m.id];
+          if (run.incomplete === true) {
+            if (seen?.finishedAt !== run.finishedAt) {
+              partials[m.id] = { finishedAt: run.finishedAt, streak: (seen?.streak ?? 0) + 1, errors: run.errors ?? 0 };
+            }
+          } else {
+            delete partials[m.id];
+          }
+        }
       }
 
       // What is learned is keyed by ids the SENDER chose: forget the ones it no longer reports, or a
@@ -487,6 +565,7 @@ export class AlertMonitor {
         const ids = new Set(base.machines.map((m) => m.id));
         for (const id of Object.keys(this.#state.lastSuccessAt)) if (!ids.has(id)) delete this.#state.lastSuccessAt[id];
         for (const id of Object.keys(this.#state.openFailures)) if (!ids.has(id)) delete this.#state.openFailures[id];
+        for (const id of Object.keys(this.#state.partialRuns ?? {})) if (!ids.has(id)) delete this.#state.partialRuns![id];
       }
 
       const conditions = evaluateConditions(
@@ -495,6 +574,7 @@ export class AlertMonitor {
           now,
           lastSuccessAt: new Map(Object.entries(this.#state.lastSuccessAt)),
           openFailures: new Map(Object.entries(this.#state.openFailures)),
+          partialRuns: new Map(Object.entries(this.#state.partialRuns ?? {})),
         },
         this.#o.config.staleMs,
       );

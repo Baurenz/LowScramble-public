@@ -153,6 +153,11 @@ function parseMachine(v: unknown): MachineAlertInput | undefined {
         lastRun[k] = s;
       }
     }
+    // Optional diagnostics (daemons before 2026-12-01 do not send them). Malformed ones are DROPPED,
+    // not refused: refusing the beat would let a bad count silence the whole host into "offline".
+    if (typeof r['incomplete'] === 'boolean') lastRun.incomplete = r['incomplete'];
+    const e = r['errors'];
+    if (typeof e === 'number' && Number.isSafeInteger(e) && e >= 0) lastRun.errors = e;
     out.lastRun = lastRun;
   }
   return out;

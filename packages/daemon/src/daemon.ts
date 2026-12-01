@@ -3620,6 +3620,8 @@ export class Daemon implements DaemonPorts {
                     ...(machine.lastRun.stopped !== undefined ? { stopped: machine.lastRun.stopped } : {}),
                     ...(machine.lastRun.finishedAt !== undefined ? { finishedAt: machine.lastRun.finishedAt } : {}),
                     ...(machine.lastRun.snapshotId !== undefined ? { snapshotId: machine.lastRun.snapshotId } : {}),
+                    // Without these an exit-3 restore point read as a plain "ok" to the central monitor.
+                    ...(machine.lastRun.incomplete === true ? { incomplete: true, errors: machine.lastRun.errors } : {}),
                   },
                 }
               : {}),
