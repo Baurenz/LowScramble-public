@@ -6,6 +6,6 @@
   "compilerOptions": {
     "types": ["vite/client", "node"]
   },
-  "include": ["src/**/*.test.ts", "src/**/*.test.tsx", "src/env.d.ts", "electron/bridge-api.ts", "electron/updateGate.ts", "electron/updateGate.test.ts", "electron/updateRelaunch.ts", "electron/updateRelaunch.test.ts"],
+  "include": ["src/**/*.test.ts", "src/**/*.test.tsx", "src/env.d.ts", "electron/bridge-api.ts", "electron/updateGate.ts", "electron/updateGate.test.ts", "electron/updateRelaunch.ts", "electron/updateRelaunch.test.ts", "electron/updateFeed.ts", "electron/updateFeed.test.ts"],
   "exclude": []
 }

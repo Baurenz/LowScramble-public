@@ -1,6 +1,6 @@
 {
   "name": "lowscramble",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "private": true,
   "description": "Cross-platform, end-to-end-encrypted sync & backup client for Scramble Cloud. Orchestrates rclone + scramble-cli; per-vault client-side keys; headless-first with an Electron desktop shell.",
   "license": "MIT",
@@ -24,7 +24,8 @@
     "desktop:build": "npm run build --workspace @lowscramble/desktop",
     "desktop:package": "npm run package --workspace @lowscramble/desktop",
     "//release": "Cut a release: bump every workspace to <version>, commit, and stage the sanitised copy in the public mirror, which is what actually publishes. See scripts/release.sh and apps/desktop/electron-builder.yml's publish block for why the mirror and not this repo.",
-    "release": "bash scripts/release.sh"
+    "release": "bash scripts/release.sh",
+    "publish-feed": "bash scripts/publish-feed.sh"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

@@ -108,6 +108,7 @@ import type { UpdateState, UpdateStatus } from './bridge-api.js';
 import type { DaemonBridge } from './daemon.js';
 import { openExternalSafely, RELEASES_URL } from './security.js';
 import { userDataPath } from './paths.js';
+import { parseFeedUrl } from './updateFeed.js';
 import { WIN_TASK_NAME, windowsTaskExists } from './autostart.js';
 import { judgeGoodMoment, type DaemonLook, type GoodMomentVerdict } from './updateGate.js';
 import { startRelaunchHelper } from './updateRelaunch.js';
@@ -204,6 +205,8 @@ interface UpdatePrefs {
   /** Download by itself and install at a quiet moment. Absent in files written before it existed. */
   autoInstall: boolean;
   unattendedAttempt?: UnattendedAttempt;
+  /** A self-hosted feed (tailnet) used instead of the GitHub feed — see `updateFeed.ts`. */
+  feedUrl?: string;
 }
 
 /**
@@ -219,6 +222,8 @@ function loadPrefs(): UpdatePrefs {
       const p = parsed as Partial<Record<keyof UpdatePrefs, unknown>>;
       if (typeof p.autoCheck === 'boolean') prefs.autoCheck = p.autoCheck;
       if (typeof p.autoInstall === 'boolean') prefs.autoInstall = p.autoInstall;
+      const feedUrl = parseFeedUrl(p.feedUrl);
+      if (feedUrl !== undefined) prefs.feedUrl = feedUrl;
       const a = p.unattendedAttempt as Partial<UnattendedAttempt> | null | undefined;
       if (typeof a?.version === 'string' && typeof a.at === 'number' && Number.isFinite(a.at)) {
         prefs.unattendedAttempt = { version: a.version, at: a.at };
@@ -247,6 +252,9 @@ type InstallResult = { ok: boolean; error?: string };
 export class AutoUpdateController {
   #autoCheck: boolean;
   #autoInstall: boolean;
+  #feedUrl: string | undefined;
+  /** What the preference file held, kept apart from the env override so persisting never writes the override. */
+  #savedFeedUrl: string | undefined;
   #state: UpdateState;
   #recheckTimer: NodeJS.Timeout | undefined;
   /** Polls for a quiet moment while a downloaded update is waiting â€” see {@link #autoInstallTick}. */
@@ -294,6 +302,9 @@ export class AutoUpdateController {
     this.#autoCheck = prefs.autoCheck;
     this.#autoInstall = prefs.autoInstall;
     this.#unattendedAttempt = prefs.unattendedAttempt;
+    // The environment variable wins over the saved preference so a one-off override needs no file edit.
+    this.#savedFeedUrl = prefs.feedUrl;
+    this.#feedUrl = parseFeedUrl(process.env['LOWSCRAMBLE_UPDATE_FEED']) ?? prefs.feedUrl;
     this.#state = {
       status: 'idle',
       installCapability: installCapability(),
@@ -309,6 +320,8 @@ export class AutoUpdateController {
     // drain has to run first, and it can only run while the app is still alive to drive it.
     autoUpdater.autoInstallOnAppQuit = false;
     autoUpdater.logger = console;
+    // Without a self-hosted feed the library keeps the GitHub feed baked in by electron-builder.
+    if (this.#feedUrl !== undefined) autoUpdater.setFeedURL({ provider: 'generic', url: this.#feedUrl });
 
     autoUpdater.on('checking-for-update', () => this.#setState({ status: 'checking' }));
     autoUpdater.on('update-available', (info) => {
@@ -393,6 +406,8 @@ export class AutoUpdateController {
       autoCheck: this.#autoCheck,
       autoInstall: this.#autoInstall,
       ...(this.#unattendedAttempt !== undefined ? { unattendedAttempt: this.#unattendedAttempt } : {}),
+      // Saved as given so a preference the user wrote is never lost by an unrelated toggle.
+      ...(this.#savedFeedUrl !== undefined ? { feedUrl: this.#savedFeedUrl } : {}),
     });
   }
 

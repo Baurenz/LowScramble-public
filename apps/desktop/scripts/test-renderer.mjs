@@ -17,7 +17,7 @@ const src = join(root, 'src');
 // and the decisions in it — "may an unattended update restart the app now?" — are exactly the ones
 // worth a test. An ALLOWLIST, not a glob: the other electron/*.test.ts files import `electron` (or
 // modules that do), cannot be bundled for Node, and are deliberately not run here.
-const PURE_ELECTRON_TESTS = ['updateGate.test.ts', 'updateRelaunch.test.ts'].map((f) =>
+const PURE_ELECTRON_TESTS = ['updateGate.test.ts', 'updateRelaunch.test.ts', 'updateFeed.test.ts'].map((f) =>
   join(root, 'electron', f),
 );
 
