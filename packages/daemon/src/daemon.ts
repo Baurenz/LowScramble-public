@@ -251,6 +251,8 @@ interface ActiveMachineRun {
   env: Record<string, string>;
   /** The quota-brake poll. Cleared the moment the run settles. */
   poll: NodeJS.Timeout;
+  /** Declared mounts absent at the start and left out of this run (`MachineBackupRun.skippedMounts`). */
+  skippedMounts?: string[];
   /**
    * Set by the poll when it decides to stop, so the settle path can say which brake it was.
    *
@@ -3013,6 +3015,7 @@ export class Daemon implements DaemonPorts {
                 ...(lastRun.uploadedBytes !== undefined ? { uploadedBytes: lastRun.uploadedBytes } : {}),
                 ...(lastRun.incomplete === true ? { incomplete: true } : {}),
                 ...(lastRun.unreadable !== undefined ? { unreadable: lastRun.unreadable } : {}),
+                ...(lastRun.skippedMounts !== undefined ? { skippedMounts: lastRun.skippedMounts } : {}),
               },
             }
           : {}),
@@ -3783,18 +3786,17 @@ export class Daemon implements DaemonPorts {
     // The same refusal for a machine backing up its own tree: a declared mount (fstab, a systemd
     // mount unit) under a source path that is not mounted now is an unplugged disk, and walking its
     // empty mount point would record everything on it as deleted.
+    // An unplugged disk is NOT a reason to back up nothing: everything else is still backed up, the
+    // missing mount is excluded for this run, and the result carries a warning (`skippedMounts`).
+    let skippedMounts: string[] | undefined;
     if (executor.kind !== 'mounted') {
       const missing = await declaredMountsMissing(machine);
       if (missing.length > 0) {
-        throw this.#refuseMachine(
-          machine,
-          {
-            kind: 'error',
-            since: new Date().toISOString(),
-            message: missingMountsMessage(machine.displayName, missing, false),
-          },
-          'bad_request',
-        );
+        skippedMounts = missing;
+        this.#log.warn('machine backup runs without a declared mount that is not mounted', {
+          machineId: machine.id,
+          missing,
+        });
       }
     }
 
@@ -3850,7 +3852,7 @@ export class Daemon implements DaemonPorts {
       args: {
         sourcePaths,
         os: machine.os,
-        excludes: machine.excludes,
+        excludes: skippedMounts !== undefined ? [...machine.excludes, ...skippedMounts] : machine.excludes,
         // Backing up restic's cache of this very repository would be circular, and it grows every
         // run. Omitted rather than guessed when the environment gives no home to anchor it to.
         ...(cacheDir !== undefined ? { resticCacheDir: cacheDir } : {}),
@@ -3889,6 +3891,7 @@ export class Daemon implements DaemonPorts {
         spentBeforeBytes: spentBefore,
       },
       lastRemainingBytes: brake.startedWithBytes,
+      ...(skippedMounts !== undefined ? { skippedMounts } : {}),
       ...(startObservedAt !== undefined ? { lastObservedAt: startObservedAt } : {}),
     };
     this.#machineRuns.set(machine.id, active);
@@ -4408,6 +4411,7 @@ export class Daemon implements DaemonPorts {
       ...(processedFiles !== undefined ? { processedFiles } : {}),
       ...(outcome.incomplete ? { incomplete: true } : {}),
       ...(unreadable !== undefined ? { unreadable } : {}),
+      ...(active.skippedMounts !== undefined ? { skippedMounts: active.skippedMounts } : {}),
     };
 
     this.#settleProgress(machineId, active.runId, phase, {
@@ -4549,7 +4553,9 @@ export class Daemon implements DaemonPorts {
     }
     // Retention is a SEPARATE job, never inline in the backup argv: a run of failed nights must
     // never be able to prune the last good snapshot. Only after one that actually committed.
-    if (committed) await this.#runRetention(machineId, active.env);
+    // Never after a run that left a missing disk out: only the OLDER snapshots still hold that disk's
+    // files, and pruning them while it is away would delete its backup.
+    if (committed && active.skippedMounts === undefined) await this.#runRetention(machineId, active.env);
   }
 
   /** Stop every run in flight and wait for restic to release its repository lock. */

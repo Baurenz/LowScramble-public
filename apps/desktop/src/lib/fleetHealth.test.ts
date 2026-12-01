@@ -57,6 +57,20 @@ describe('healthOf', () => {
   });
 });
 
+describe('healthOf, unplugged disk', () => {
+  it('is an amber warning naming the missing mount, never red', () => {
+    const h = healthOf(machine({ newestHoursAgo: 3, lastRun: { ok: true, skippedMounts: ['/mnt/usb'] } as never }), NOW);
+    assert.equal(h.tone, 'warn');
+    assert.equal(h.headline, 'Partly backed up');
+    assert.match(h.detail, /\/mnt\/usb/);
+    assert.match(h.detail, /NOT in the newest restore point/);
+  });
+
+  it('stays green when no mount was skipped', () => {
+    assert.equal(healthOf(machine({ newestHoursAgo: 3, lastRun: { ok: true } as never }), NOW).tone, 'ok');
+  });
+});
+
 describe('weakestMachine', () => {
   it('picks the worse tone', () => {
     const fine = machine({ id: 'a', displayName: 'A', newestHoursAgo: 2 });

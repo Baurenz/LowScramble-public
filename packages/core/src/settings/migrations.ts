@@ -1541,6 +1541,15 @@ function migrateMachineRun(
             .slice(0, UNREADABLE_SAMPLE_LIMIT),
         }
       : {}),
+    // Mount points left out of the snapshot (see `MachineBackupRun.skippedMounts`); re-bounded on load.
+    ...(Array.isArray(raw['skippedMounts']) &&
+    (raw['skippedMounts'] as unknown[]).some((p) => typeof p === 'string' && p.startsWith('/'))
+      ? {
+          skippedMounts: (raw['skippedMounts'] as unknown[])
+            .filter((p): p is string => typeof p === 'string' && p.startsWith('/') && p.length <= 300)
+            .slice(0, 16),
+        }
+      : {}),
     errors: positiveInt(raw['errors']) ?? 0,
     message: nonEmptyString(raw['message'], 512) ?? '',
   };

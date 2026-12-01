@@ -529,6 +529,8 @@ export interface MachineBackupRunInfo {
   message: string;
   /** Sample of paths that could not be read this run, most recent last. `errors` is the true count. */
   unreadable?: string[];
+  /** Mount points (an unplugged disk) that were not mounted and are NOT in this restore point. A warning, not a failure. */
+  skippedMounts?: string[];
 }
 
 /** One dated restore point — a row in the "which days can I go back to" list. */

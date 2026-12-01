@@ -700,6 +700,12 @@ function LastRun({ machine }: { machine: MachineBackupStatus }): React.JSX.Eleme
         run.uploadedBytes !== undefined ? `${formatBytes(run.uploadedBytes)} uploaded` : undefined,
         run.ok ? undefined : run.message,
       )}
+      {run.skippedMounts !== undefined && run.skippedMounts.length > 0 ? (
+        <span className="text-state-warn">
+          {' · '}
+          {`${run.skippedMounts.join(', ')} not mounted: not in this restore point`}
+        </span>
+      ) : null}
       {run.incomplete === true ? (
         <>
           {' · '}

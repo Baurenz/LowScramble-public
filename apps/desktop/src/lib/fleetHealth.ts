@@ -117,6 +117,19 @@ export function healthOf(machine: MachineBackupStatus, now: number): MachineHeal
   if (machine.hold !== undefined) {
     return { tone: 'warn', headline: 'Waiting', detail: describeHold(machine.hold) };
   }
+  // An unplugged disk: everything else IS backed up and restorable, so this is a warning naming what
+  // is missing from the restore point — never the red "nothing works" of a failed run.
+  const skipped = machine.lastRun?.skippedMounts;
+  if (skipped !== undefined && skipped.length > 0) {
+    return {
+      tone: 'warn',
+      headline: 'Partly backed up',
+      detail:
+        `${skipped.join(', ')} ${skipped.length === 1 ? 'was' : 'were'} not mounted, so ` +
+        `${skipped.length === 1 ? 'it is' : 'they are'} NOT in the newest restore point and cannot be restored from it. ` +
+        'Everything else is backed up. Plug it in or mount it and the next run picks it up.',
+    };
+  }
   return {
     tone: 'ok',
     headline: 'Protected',

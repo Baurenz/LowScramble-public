@@ -559,6 +559,13 @@ export interface MachineBackupRun {
   message: string;
   /** Sample of paths that could not be read this run, most recent last. `errors` is the true count. */
   unreadable?: string[];
+  /**
+   * Declared mount points (a USB disk, a NAS) that were NOT mounted when this run started and so
+   * were left out of the snapshot. The restore point is real for everything else but does NOT
+   * contain these: a warning, never a failure. Retention is skipped after such a run so the older
+   * snapshots that still hold the disk's files are not pruned meanwhile.
+   */
+  skippedMounts?: string[];
 }
 
 /** A live progress frame. Transient — never persisted; see `MachineBackupRun` for what survives. */
