@@ -487,6 +487,66 @@ describe('SyncEngine', () => {
       assert.equal(fake.calls[0]?.args.includes('--dry-run'), true);
     });
 
+    it('tells the quota gate when a run clears the pre-flight, so a stale refusal can be dropped', async () => {
+      await establishBaseline('pair-1');
+      const passes: Array<[string, boolean]> = [];
+      const eng = new SyncEngine({
+        configRoot: root,
+        resolveTarget: () => target,
+        conflicts,
+        runner: fake.runner,
+        newJobId: () => `job-${String(++jobCounter)}`,
+        quota: {
+          headroom: (): QuotaHeadroom => ({
+            kind: 'available',
+            budget: {
+              capBytes: 70_000_000_000,
+              ceilingFraction: 0.8,
+              budgetBytes: 56_000_000_000,
+              usedBytes: 0,
+              reservedBytes: 0,
+              remainingBytes: 56_000_000_000,
+            },
+          }),
+          passed: (pairId, staged) => passes.push([pairId, staged]),
+        },
+      });
+      fake.script = [{ lines: [dryRunStats(1993, 1)], code: 0 }];
+      await eng.run({ vaultId: VAULT, pair: pair() });
+      assert.deepEqual(passes, [['pair-1', false]]);
+    });
+
+    it('does NOT report a pass for a run the gate refused', async () => {
+      await establishBaseline('pair-1');
+      const passes: string[] = [];
+      const eng = new SyncEngine({
+        configRoot: root,
+        resolveTarget: () => target,
+        conflicts,
+        runner: fake.runner,
+        newJobId: () => `job-${String(++jobCounter)}`,
+        quota: {
+          headroom: (): QuotaHeadroom => ({
+            kind: 'wait',
+            until: 1_800_000_000_000,
+            budget: {
+              capBytes: 70_000_000_000,
+              ceilingFraction: 0.8,
+              budgetBytes: 56_000_000_000,
+              usedBytes: 56_000_000_000,
+              reservedBytes: 0,
+              remainingBytes: 0,
+            },
+          }),
+          passed: (pairId) => passes.push(pairId),
+        },
+      });
+      fake.script = [{ lines: [dryRunStats(5_000_000_000, 3)], code: 0 }];
+      const result = await eng.run({ vaultId: VAULT, pair: pair() });
+      assert.equal(result.failure, 'quota-plan-required');
+      assert.deepEqual(passes, []);
+    });
+
     it('offers a retry time when waiting for the window WOULD be enough', async () => {
       await establishBaseline('pair-1');
       const engineWithGate = gated(1_000_000_000);

@@ -186,6 +186,10 @@ export function registerIpcHandlers(ctx: HandlerContext): void {
   ipcMain.handle(CHANNELS.updateAutoCheckSet, async (_e, enabled: unknown) =>
     ctx.updates.setAutoCheck(v.bool(enabled, 'enabled')),
   );
+  ipcMain.handle(CHANNELS.updateAutoInstallGet, async () => ctx.updates.getAutoInstall());
+  ipcMain.handle(CHANNELS.updateAutoInstallSet, async (_e, enabled: unknown) =>
+    ctx.updates.setAutoInstall(v.bool(enabled, 'enabled')),
+  );
 
   // ── local pause latch ──────────────────────────────────────────────────────
   ipcMain.handle(CHANNELS.pauseGet, async () => ctx.isPaused());

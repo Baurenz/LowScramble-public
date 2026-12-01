@@ -159,6 +159,48 @@ export class LocalDaemonSupervisor {
     return true;
   }
 
+  /**
+   * Whether this app owns a daemon child that is alive, starting, or waiting out a restart backoff —
+   * i.e. whether "nothing answers on the socket" means "it is on its way" rather than "there is none".
+   * The updater's quiet-moment check reads it (`updateGate.ts`); a crash-looped or stopped child is
+   * deliberately NOT counted, since waiting on one would hold back the very update that may repair it.
+   */
+  get supervising(): boolean {
+    const state = this.#proc?.state;
+    return this.#owns && (state === 'running' || state === 'starting' || state === 'backoff');
+  }
+
+  /**
+   * Whether this app started the daemon behind the local socket. `false` for one it merely ADOPTED
+   * (a systemd unit, a manual run) — `start()` leaves those alone, and so must the updater: swapping
+   * this app's binary does not touch another install's daemon, and draining one would stop a service
+   * nothing here can bring back (the unit restarts on failure only, and a drain exits 0).
+   */
+  get owns(): boolean {
+    return this.#owns && this.#proc !== undefined;
+  }
+
+  /**
+   * Start watching the owned child for its exit, BEFORE whatever will make it exit is sent; call the
+   * returned function to wait for it. Resolves `true` once the process has actually ended, `false` on
+   * timeout, and `true` at once when there is no live owned child to wait for.
+   *
+   * Exists because "the control socket stopped answering" is not "the process is gone": the daemon
+   * closes its control server in the MIDDLE of its teardown, then still stops its engines, rclone and
+   * the bridge and flushes settings. The updater terminates a still-running child (forcefully, on
+   * Windows) when it latches the supervisor, so it has to wait for the real exit first.
+   */
+  watchExit(): (timeoutMs: number) => Promise<boolean> {
+    const proc = this.#proc;
+    if (!this.#owns || proc === undefined || proc.pid === null) return () => Promise.resolve(true);
+    const exited = new Promise<boolean>((resolve) => proc.once('exit', () => resolve(true)));
+    return (timeoutMs) =>
+      Promise.race([
+        exited,
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs).unref()),
+      ]);
+  }
+
   /** No-op unless *this instance* actually owns the running child. Safe to call unconditionally on quit. */
   async stop(): Promise<void> {
     if (!this.#owns || !this.#proc) return;

@@ -3,6 +3,7 @@ import { machineIsRecoverable } from '@/lib/ipcGuards';
 import { Led } from '@/components/primitives/Led';
 import { Panel } from '@/components/primitives/Panel';
 import { formatBytes, formatRelative } from '@/lib/format';
+import { proofLine } from '@/lib/proofLine';
 import { isActiveBackupPhase, machineTone, useAppStore } from '@/store/useAppStore';
 
 /**
@@ -61,6 +62,7 @@ function MachineBackupSummaryRow({
         <p className={'truncate text-2xs ' + (recoverable ? 'text-ink-3' : 'text-state-error')}>
           {machineSummaryLine(machine, live)}
         </p>
+        {recoverable ? <ProofText machine={machine} /> : null}
       </div>
     </button>
   );
@@ -83,4 +85,20 @@ function machineSummaryLine(
     return `Last restore point ${formatRelative(machine.latestRestorePoint.at)}`;
   }
   return 'Protected';
+}
+
+const PROOF_TEXT_TONE = {
+  ok: 'text-state-ok',
+  warn: 'text-state-warn',
+  error: 'text-state-error',
+  idle: 'text-ink-3',
+} as const;
+
+function ProofText({ machine }: { machine: MachineBackupStatus }): React.JSX.Element {
+  const line = proofLine(machine);
+  return (
+    <p className={'truncate text-2xs ' + PROOF_TEXT_TONE[line.tone]} title={line.detail}>
+      {line.text}
+    </p>
+  );
 }

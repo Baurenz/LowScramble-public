@@ -54,16 +54,23 @@ export default function App(): React.JSX.Element {
     prevUpdateStatus.current = updateState?.status;
     if (updateState === undefined || prev === updateState.status) return;
     const version = updateState.version !== undefined ? `v${updateState.version}` : 'A new version';
+    const unattended = updateState.installCapability === 'auto' && updateState.autoInstall;
     if (updateState.status === 'available') {
+      // With automatic installs on, the updater is already fetching it — "see Settings" would send
+      // the user to a screen with nothing for them to do.
+      if (unattended) return;
       toast.info(
         updateState.installCapability === 'auto'
           ? `${version} is available — see Settings to install.`
           : `${version} is available — see Settings to download.`,
       );
     } else if (updateState.status === 'downloaded') {
-      toast.success(`${version} is ready to install.`, {
-        action: { label: 'Restart now', onClick: () => void api.update.install() },
-      });
+      toast.success(
+        unattended
+          ? `${version} is downloaded and will install by itself when nothing is running.`
+          : `${version} is ready to install.`,
+        { action: { label: 'Restart now', onClick: () => void api.update.install() } },
+      );
     }
   }, [updateState]);
 

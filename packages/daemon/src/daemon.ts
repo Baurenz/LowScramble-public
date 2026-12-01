@@ -47,6 +47,7 @@ import {
   MIN_RESERVE_BYTES,
   SEED_TAG,
   machineTagFor,
+  summariseProofs,
   createSecretStore,
   defaultBackend,
   defaultResticCacheDir,
@@ -111,6 +112,8 @@ import {
   type PairHold,
   type ControlResultMap,
   type RestorePointInfo,
+  type RestoreProofReport,
+  type RestoreProofSummary,
   type RestoreProgressInfo,
   type RestoreRunInfo,
   type QuotaChoice,
@@ -123,6 +126,7 @@ import {
   type VaultUiState,
 } from '@lowscramble/ipc';
 import { ActivityLog } from './activity.js';
+import { BridgeLogForwarder } from './bridgeLog.js';
 import type { DaemonConfig } from './config.js';
 import { ControlError, controlCodeForResticFailure } from './errors.js';
 import { Coalescer, ProgressThrottle } from './events.js';
@@ -131,11 +135,13 @@ import { freeLoopbackPort } from './freePort.js';
 import { createControlHandler } from './handler.js';
 import { assertScannableHost, forgetHostKeys, pinHostKeys } from './knownHosts.js';
 import type { Logger } from './logging.js';
+import { bridgeRetryBlocked, CrashLoopRetry, CRASH_LOOP_RETRY_INTERVAL_MS } from './crashLoopRetry.js';
 import {
   BROWSE_TIMEOUT_MS,
   MACHINE_STOP_WAIT_MS,
   type ResticCapture,
   MACHINE_TICK_MS,
+  MAX_SUSPEND_MS,
   QUOTA_POLL_MS,
   QUOTA_UNREADABLE_STOPPED_TEXT,
   RESTIC_PASSWORD_FILE,
@@ -147,20 +153,28 @@ import {
   currentWindowSpend,
   decideBrakeTick,
   decideQuotaBrake,
+  decideResume,
   killResticTreeSync,
   machineHold,
+  declaredMountsMissing,
+  missingMountsMessage,
   mountLooksMounted,
   nextMachineRunAt,
+  observedWindowSpend,
   passwordFileProblem,
   quotaResumeAt,
   resolveResticBinary,
   resticPasswordFile,
   runMessageFor,
+  failedRunLogTail,
   seedProgressFor,
   stopCauseFor,
+  suspendPlan,
   unreadableTickLimit,
+  windowAfterCharge,
   windowSpentBytes,
   windowsRunsElevated,
+  type BrakeCause,
   type BrakeWindow,
   type MachineRunState,
   type QuotaBrake,
@@ -243,7 +257,28 @@ interface ActiveMachineRun {
    * `quota-unreadable` is a third kind and reads differently on the card: the other two mean the
    * allowance ran out, this one means nobody could see it any more.
    */
-  brakeCause?: 'reserve-reached' | 'budget-spent' | 'quota-unreadable';
+  brakeCause?: BrakeCause;
+  /**
+   * Set while restic is FROZEN at the brake instead of stopped (ADR-0019, 2026-11-15).
+   *
+   * A suspended run still owns its entry in `#machineRuns` — it is the same restic, with its place
+   * in the walk intact — but it uploads nothing, so for every question of the form "is a backup
+   * using the bridge" it counts as absent ({@link Daemon.#machineBackupActive}). `until` is when the
+   * poll next asks whether it may be woken; before that it costs no `scramble-cli info` at all.
+   */
+  suspended?: { since: number; until: number; cause: BrakeCause };
+  /**
+   * The last progress frame before a suspension. The live map is cleared then (a client must be
+   * told the run is not moving), and this is what still knows how far the walk got — for the seed
+   * reading while it sleeps, and for the run record if it is stopped without ever being woken.
+   */
+  suspendedFrame?: MachineBackupProgressInfo;
+  /**
+   * True once this run has been suspended: what it spent up to then is already on the window
+   * counter, so its final settling may only charge what came after — never restic's whole-run
+   * total a second time.
+   */
+  chargedInParts?: boolean;
   /** Polls in a row that produced no new account figure. Bounded — see `decideBrakeTick`. */
   unreadableTicks: number;
   /**
@@ -318,6 +353,13 @@ export class Daemon implements DaemonPorts {
   readonly #machineProgress = new Map<string, MachineBackupProgressInfo>();
   /** At most one restore per machine — see `restoreFromBackup`. */
   readonly #restoreRuns = new Map<string, resticRestore.ResticRestoreRun>();
+  /**
+   * Restores that have passed their start checks but are not in `#restoreRuns` yet — the same claim
+   * `#machineStarting` is for backups, and needed for the same reason: the entry only appears a few
+   * awaits later, and in that gap a suspended backup could be woken (or a new one started) on top of
+   * a restore that is already committed to running. Read through {@link Daemon.#restoreActive}.
+   */
+  #restoreStarting = 0;
   readonly #restoreProgress = new Map<string, RestoreProgressInfo>();
   /**
    * How each machine's most recent restore ended.
@@ -389,6 +431,14 @@ export class Daemon implements DaemonPorts {
    * target has no interval field of its own today, so there is nothing more specific to read.
    */
   readonly #directScheduler: coreSync.Scheduler;
+  /**
+   * The one slow retry a crash-looping bridge gets — armed by the bridge's `crash-loop` condition,
+   * disarmed by every other one and by shutdown, firing {@link Daemon.#retryBridgeAfterCrashLoop}.
+   * See `crashLoopRetry.ts` for why this cannot become a tight loop.
+   */
+  readonly #bridgeCrashLoopRetry: CrashLoopRetry;
+  /** rclone's counterpart — fires {@link Daemon.#retryRcloneAfterCrashLoop}. */
+  readonly #rcloneCrashLoopRetry: CrashLoopRetry;
   /**
    * Rolling-24 h record of what this device has uploaded, so the daily cap can be *planned* against
    * rather than discovered partway through a large folder. Device-local; never synced.
@@ -490,6 +540,17 @@ export class Daemon implements DaemonPorts {
         release: (pairId) => {
           this.#uploads.release(pairId);
         },
+        // A run cleared the gate, so a stored refusal/pause for it is stale. A staged slice keeps its
+        // hold: that one is the user's own arrangement, rewritten when the slice finishes.
+        passed: (pairId, staged) => {
+          if (staged || this.#holds.get(pairId) === undefined) return;
+          void this.#holds
+            .clearHold(pairId)
+            .then(() => this.#statusDirty())
+            .catch((err: unknown) =>
+              this.#log.warn('could not clear a stale quota hold', { error: describe(err) }),
+            );
+        },
       },
     });
     this.#restic = new coreRestic.ResticRunner({
@@ -518,6 +579,10 @@ export class Daemon implements DaemonPorts {
       // A Scramble outage is a clock too: launch nothing while the bridge says Scramble itself is
       // down, and never count a run that fails anyway towards parking the pair.
       upstreamDown: () => this.#bridge.condition === 'upstream-down',
+      // And so is a missing Scramble session: while the bridge reports `logged-out` the bridge is
+      // down by design, so launch nothing and count nothing. Deliberately `logged-out` ONLY —
+      // `auth-failed` is a real fault and keeps the ordinary failure path.
+      signedOut: () => this.#bridge.condition === 'logged-out',
       onError: (err) => this.#log.warn('scheduled sync failed to start', { error: describe(err) }),
     });
     this.#directScheduler = new coreSync.Scheduler({
@@ -525,6 +590,18 @@ export class Daemon implements DaemonPorts {
       plan: () => this.#directPlan(),
       onError: (err) =>
         this.#log.warn('scheduled direct sync failed to start', { error: describe(err) }),
+    });
+    this.#bridgeCrashLoopRetry = new CrashLoopRetry({
+      intervalMs: CRASH_LOOP_RETRY_INTERVAL_MS,
+      onFire: (attempt) => {
+        void this.#retryBridgeAfterCrashLoop(attempt);
+      },
+    });
+    this.#rcloneCrashLoopRetry = new CrashLoopRetry({
+      intervalMs: CRASH_LOOP_RETRY_INTERVAL_MS,
+      onFire: (attempt) => {
+        void this.#retryRcloneAfterCrashLoop(attempt);
+      },
     });
     this.#progress = new ProgressThrottle({
       emit: (progress) => this.#emit({ type: 'sync.progress', progress }),
@@ -575,6 +652,9 @@ export class Daemon implements DaemonPorts {
 
     const bridgePassword = await ensureBridgePassword(secrets, log);
     log.addSecret(bridgePassword);
+    // The bridge's stderr is logged at warn (bridgeLog.ts); a line echoing its Basic auth header
+    // carries the password base64-encoded, which the literal scrub above would not match.
+    log.addSecret(Buffer.from(`${coreTransport.DEFAULT_BRIDGE_USER}:${bridgePassword}`).toString('base64'));
 
     const device = settings.device();
 
@@ -873,6 +953,8 @@ export class Daemon implements DaemonPorts {
       this.#scheduler.stop();
       this.#directScheduler.stop();
       this.#stopMachineScheduler();
+      this.#bridgeCrashLoopRetry.disarm();
+      this.#rcloneCrashLoopRetry.disarm();
       await guard(this.#log, 'stop the heartbeat reporter', () => this.#stopHeartbeat());
       // Before the bridge goes: restic uploads through it, and a child left to discover that on its
       // own would spend its 30 s grace failing rather than releasing the repository lock.
@@ -940,6 +1022,8 @@ export class Daemon implements DaemonPorts {
     this.#scheduler.stop();
     this.#directScheduler.stop();
     this.#stopMachineScheduler();
+    this.#bridgeCrashLoopRetry.disarm();
+    this.#rcloneCrashLoopRetry.disarm();
     // Stopped rather than drained, unlike a sync job: a whole-machine capture runs for hours, so
     // waiting for one would turn every shutdown into a timeout — and stopping it costs nothing,
     // because restic keeps every pack it has uploaded and the next run continues from there.
@@ -1013,12 +1097,40 @@ export class Daemon implements DaemonPorts {
    * is the whole reason it is a second engine.
    */
   #loadsTheBridge(): boolean {
-    return (
-      this.#engine.hasRunningJob() ||
-      this.#machineRuns.size > 0 ||
-      this.#machineStarting !== undefined ||
-      this.#restoreRuns.size > 0
-    );
+    return this.#engine.hasRunningJob() || this.#machineBackupActive() || this.#restoreActive();
+  }
+
+  /** Whether a restore holds the one bridge — running, or past its checks and about to. */
+  #restoreActive(): boolean {
+    return this.#restoreRuns.size > 0 || this.#restoreStarting > 0;
+  }
+
+  /**
+   * Whether this run is frozen at the brake and meant to stay so.
+   *
+   * NOT merely `suspended !== undefined`: stopping a suspended run wakes restic first (it has to, to
+   * let it remove its repository lock), and from that moment until it settles the process is awake
+   * and may be finishing a pack. A run on its way out is a running run for every "is the bridge
+   * free" question.
+   */
+  #isAsleep(active: ActiveMachineRun): boolean {
+    return active.suspended !== undefined && active.run.stopRequested() === undefined;
+  }
+
+  /**
+   * Whether a machine backup is using the one bridge right now — starting, or running and awake.
+   *
+   * A SUSPENDED run is not: its restic is frozen and sends nothing. That is what lets another
+   * machine's daily backup (or a restore) take its turn while a multi-week seed waits for tomorrow's
+   * allowance, instead of the seed holding the slot for as long as it exists. The reverse is
+   * enforced where a suspended run is woken: never while this says the bridge is taken.
+   */
+  #machineBackupActive(): boolean {
+    if (this.#machineStarting !== undefined) return true;
+    for (const active of this.#machineRuns.values()) {
+      if (!this.#isAsleep(active)) return true;
+    }
+    return false;
   }
 
   // ── event fan-out ──────────────────────────────────────────────────────────
@@ -1181,6 +1293,12 @@ export class Daemon implements DaemonPorts {
     });
 
     this.#bridge.on('state', (condition) => {
+      // One slow second chance for a crash-looping bridge (see #retryBridgeAfterCrashLoop): arm on
+      // the `crash-loop` trip, disarm on ANY other condition — a healthy bridge, the `starting` of
+      // a manual restart or a login, `logged-out`/`auth-failed`/`upstream-down` (none of which a
+      // restart can fix), and `stopped` during shutdown.
+      if (condition === 'crash-loop') this.#bridgeCrashLoopRetry.arm();
+      else this.#bridgeCrashLoopRetry.disarm();
       this.#emit({ type: 'bridge.status', bridge: mapBridge(this.#bridge.status()) });
       this.#activity.add({
         // `saturated` is a working state, not a warning — see BridgeSupervisor's BridgeProbe docs.
@@ -1204,9 +1322,12 @@ export class Daemon implements DaemonPorts {
       this.#activity.add({ level: 'error', message: `Not logged in to Scramble Cloud (${detail})` });
       this.#statusDirty();
     });
-    this.#bridge.on('log', (entry) => this.#log.debug('bridge', { line: entry.line }));
+    // stderr at warn (rate-capped), stdout at debug — see bridgeLog.ts for why.
+    const bridgeLog = new BridgeLogForwarder(this.#log);
+    this.#bridge.on('log', (entry) => bridgeLog.forward(entry));
 
     this.#rclone.on('ready', () => {
+      this.#rcloneCrashLoopRetry.disarm();
       void this.#refreshRcloneVersion();
       this.#statusDirty();
     });
@@ -1218,9 +1339,64 @@ export class Daemon implements DaemonPorts {
     });
     this.#rclone.on('crash-loop', () => {
       this.#activity.add({ level: 'error', message: 'rclone is crash-looping; restarts disabled' });
+      this.#rcloneCrashLoopRetry.arm();
       this.#statusDirty();
     });
     this.#rclone.on('log', (entry) => this.#log.debug('rclone', { line: entry.line }));
+  }
+
+  // ── crash-loop second chances ──────────────────────────────────────────────
+
+  /**
+   * The one slow retry a crash-looping bridge gets, one {@link CRASH_LOOP_RETRY_INTERVAL_MS} slot
+   * after the breaker tripped — the hands-free version of pressing "Restart bridge": clear the
+   * breaker, then start (the supervisor replaces a crash-looped child rather than no-op'ing on it).
+   *
+   * A retry whose bridge starts and dies again re-trips the breaker, and THAT fresh `crash-loop`
+   * event is what re-arms the next slot — so two attempts are always a full interval apart and this
+   * can never become a tight loop. A retry whose start throws without spawning (e.g. the bridge
+   * password is gone) is not re-armed: that needs a human.
+   */
+  async #retryBridgeAfterCrashLoop(attempt: number): Promise<void> {
+    const condition = this.#bridge.condition;
+    if (bridgeRetryBlocked(condition)) {
+      // None of these is a crash loop and a restart cannot fix any of them. Normally the state
+      // event that set the condition already disarmed this timer; reaching here means it changed
+      // without one, so skip the slot (no attempt is counted or announced) and look again later —
+      // login and upstream recovery disarm us via their own state events.
+      this.#bridgeCrashLoopRetry.arm();
+      return;
+    }
+    this.#activity.add({
+      level: 'info',
+      message: `retrying the bridge after a crash loop (attempt ${String(attempt)})`,
+    });
+    this.#log.info('retrying the bridge after a crash loop', { attempt });
+    try {
+      this.#bridge.process?.resetCrashLoop();
+      await this.#bridge.start();
+    } catch (err) {
+      this.#log.warn('bridge crash-loop retry failed to start', { error: describe(err) });
+    }
+  }
+
+  /**
+   * rclone's half of the crash-loop second chance: one forced `applyRemotes(true)` per slot, which
+   * is the documented restart path — it stops the crash-looped rcd and spawns a fresh one (via
+   * `RcloneDaemon.restartWithEnv`). Same loop-safety as {@link Daemon.#retryBridgeAfterCrashLoop}:
+   * only a fresh `crash-loop` event re-arms the next slot.
+   */
+  async #retryRcloneAfterCrashLoop(attempt: number): Promise<void> {
+    this.#activity.add({
+      level: 'info',
+      message: `retrying rclone after a crash loop (attempt ${String(attempt)})`,
+    });
+    this.#log.info('retrying rclone after a crash loop', { attempt });
+    try {
+      await this.applyRemotes(true);
+    } catch (err) {
+      this.#log.warn('rclone crash-loop retry failed', { error: describe(err) });
+    }
   }
 
   // ── rclone remotes ─────────────────────────────────────────────────────────
@@ -1820,6 +1996,19 @@ export class Daemon implements DaemonPorts {
   }
 
   /**
+   * True for a "needs a decision" refusal that no longer holds: its recheck time has passed, the
+   * user never answered or declined it, it is not a standing `daily` arrangement, and the plan it
+   * measured fits today's headroom. Anything else (a waiting hold, an acknowledged one, a plan that
+   * still does not fit, or no plan to judge) is left alone.
+   */
+  #isStaleRefusal(pairId: string, held: coreSync.StoredHold): boolean {
+    if (held.until !== undefined || held.acknowledgedAt !== undefined) return false;
+    if (held.recheckAt === undefined || Date.now() < held.recheckAt) return false;
+    if (this.#holds.isStaged(pairId) || held.plan === undefined) return false;
+    return this.#uploads.headroom(held.plan.bytes, this.#ceilingFraction()).kind === 'available';
+  }
+
+  /**
    * Why this pair will not make progress unaided — or `undefined`, the normal case.
    *
    * **The precedence is load-bearing.** A pair can carry a stale `parked` flag from an older,
@@ -1828,7 +2017,23 @@ export class Daemon implements DaemonPorts {
    * specific fact, so it wins.
    */
   #holdFor(vault: Vault, pair: FolderPair, needsResync: boolean): PairHold | undefined {
-    const held = this.#holds.get(pair.id);
+    let held = this.#holds.get(pair.id);
+    if (held !== undefined && this.#isStaleRefusal(pair.id, held)) {
+      // A refusal ("this does not fit today") whose window has since reopened and whose measured
+      // plan now fits is a question nobody needs to answer. Found live 2026-12-01: a manual-only
+      // pair held since 11-21 over 1,993 bytes showed "Waiting on you" for nine days, because the
+      // only thing that re-estimates it is the scheduler and a manual-only pair is never ticked.
+      void this.#holds
+        .clearHold(pair.id)
+        .then(() => {
+          this.#scheduler.clearAwaitingDecision(pair.id);
+          this.#statusDirty();
+        })
+        .catch((err: unknown) =>
+          this.#log.warn('could not clear a stale quota hold', { error: describe(err) }),
+        );
+      held = undefined;
+    }
     if (held !== undefined) {
       if (held.until !== undefined) {
         return {
@@ -1966,6 +2171,11 @@ export class Daemon implements DaemonPorts {
       await this.#bridge.restart();
       await this.#bridge.waitUntilHealthy(BRIDGE_READY_MS);
       await this.applyRemotes(true);
+      // The login also ends any signed-out stretch: pairs whose last failure happened while the
+      // bridge reported `logged-out` go back to their ordinary schedule by themselves, instead of
+      // sitting on a backoff — or a park — earned by a missing session. Pairs parked for a reason
+      // of their own are untouched (see Scheduler.resumeAfterSignedOut).
+      this.#scheduler.resumeAfterSignedOut();
     } catch (err) {
       this.#log.warn('bridge did not come up after login', { error: describe(err) });
     }
@@ -2741,10 +2951,16 @@ export class Daemon implements DaemonPorts {
       const executedBy = hostname();
       const lastRun = machine.lastRun;
       const state = this.#machineState.get(machine.id);
-      const running = this.#machineRuns.has(machine.id);
+      const activeRun = this.#machineRuns.get(machine.id);
+      // A suspended run is reported as what it is to the person looking: not moving, waiting for
+      // allowance, continuing by itself at `until`. The hold and the clock are the ones a stopped
+      // run would show, so no client has to learn a new state.
+      const running = activeRun !== undefined && !this.#isAsleep(activeRun);
       const hold = machineHold({ machine, state, running, quotaResetAt });
       const nextRunAt = nextMachineRunAt({ machine, state, running, now });
       const progress = this.#machineProgress.get(machine.id);
+      // How far the walk got — live, or where a suspended run is standing.
+      const walked = progress ?? activeRun?.suspendedFrame;
       const scanTotal = this.#machineScanTotals.get(machine.id);
       const listed = this.#machineSnapshots.get(machine.id);
       // The repository is the authority on whether anything can be restored; `firstSnapshotAt` is
@@ -2759,7 +2975,7 @@ export class Daemon implements DaemonPorts {
             ...(scanTotal !== undefined ? { estimatedTotalBytes: scanTotal } : {}),
             // The live walk, so the seed figure moves while a run is on rather than only when one
             // finishes — which, on a nightly-braked seed, is never. See `seedProgressFor`.
-            ...(progress !== undefined ? { walkedBytes: progress.bytesDone } : {}),
+            ...(walked !== undefined ? { walkedBytes: walked.bytesDone } : {}),
           });
       const status: MachineBackupStatus = {
         id: machine.id,
@@ -2812,6 +3028,12 @@ export class Daemon implements DaemonPorts {
         // identical on a card otherwise, and the pause switch is meant to be left off for days.
         ...(hold !== undefined ? { hold } : {}),
         ...(machine.lastRetention !== undefined ? { lastRetention: machine.lastRetention } : {}),
+        // Always present from this daemon on: "untested" is a reading, and an absent field is how a
+        // client recognises an OLDER daemon (unknown, not untested).
+        proof: summariseProofs(machine.proofs ?? [], {
+          now: new Date(now),
+          ...(listed !== undefined ? { restorePointIds: listed.points.map((p) => p.id) } : {}),
+        }),
         ...(nextRunAt !== undefined ? { nextRunAt } : {}),
         // In `status` as well as on the event stream: the renderer's live map is wiped on
         // reconnect, and reopening the window during a long restore must not make it look idle.
@@ -2851,6 +3073,24 @@ export class Daemon implements DaemonPorts {
     return this.#machineInfo(machine);
   }
 
+  async recordMachineProof(machineId: string, report: RestoreProofReport): Promise<RestoreProofSummary> {
+    const proof = await this.#machines.recordProof(machineId, report);
+    this.#log.info('restore proof recorded', {
+      machineId,
+      tier: proof.tier,
+      ok: proof.ok,
+      ...(proof.snapshotId !== undefined ? { snapshotId: proof.snapshotId } : {}),
+      ...(proof.reporter !== undefined ? { reporter: proof.reporter } : {}),
+    });
+    this.#statusDirty();
+    const machine = this.#machines.require(machineId);
+    const listed = this.#machineSnapshots.get(machineId);
+    return summariseProofs(machine.proofs ?? [], {
+      now: new Date(),
+      ...(listed !== undefined ? { restorePointIds: listed.points.map((p) => p.id) } : {}),
+    });
+  }
+
   async updateMachineBackup(machineId: string, patch: MachineBackupPatch): Promise<MachineBackupInfo> {
     const before = this.#machines.require(machineId);
     const machine = await this.#machines.update(machineId, patch);
@@ -2873,7 +3113,12 @@ export class Daemon implements DaemonPorts {
       // that wait lets the next tick ask the start gate afresh — which either starts it or sets the
       // right time. A run in flight needs nothing: its poll reads the machine anew every minute.
       const state = this.#machineState.get(machineId);
-      if (state?.hold?.kind === 'waiting-for-quota') {
+      const suspended = this.#machineRuns.get(machineId)?.suspended;
+      if (suspended !== undefined) {
+        // A suspended run keeps its hold — it IS still waiting — and is simply asked again on the
+        // next poll, under the new numbers.
+        suspended.until = 0;
+      } else if (state?.hold?.kind === 'waiting-for-quota') {
         delete state.pausedUntil;
         delete state.hold;
       }
@@ -3095,7 +3340,7 @@ export class Daemon implements DaemonPorts {
     // The mirror of `#startMachineRun`'s refusal, and for the same ADR-0011 reason: one bridge, one
     // core. Without this the exclusion was one-directional — a backup blocked a backup, but a
     // restore could start on top of a running backup and quietly halve both.
-    if (this.#machineRuns.size > 0 || this.#machineStarting !== undefined) {
+    if (this.#machineBackupActive()) {
       throw new ControlError(
         'busy',
         'a machine backup is running — a backup and a restore share the one bridge, so they take turns',
@@ -3116,9 +3361,25 @@ export class Daemon implements DaemonPorts {
       );
     }
     const target = resolve(input.target.trim());
-    if (!dryRun) await this.#assertRestoreTargetUsable(target, input.allowNonEmpty === true);
-
-    const env = await this.#resticEnv(machine);
+    // Claimed across the awaits below and released the moment they are over — everything from there
+    // to `#restoreRuns.set` is synchronous, so there is no instant at which a restore that will run
+    // is invisible to a backup deciding whether the bridge is free.
+    let env: Record<string, string>;
+    this.#restoreStarting += 1;
+    try {
+      if (!dryRun) await this.#assertRestoreTargetUsable(target, input.allowNonEmpty === true);
+      env = await this.#resticEnv(machine);
+      // Re-checked: a backup may have been allowed to start, or a suspended one woken, in the same
+      // tick this restore passed its check — before the claim existed for it to see.
+      if (this.#machineBackupActive()) {
+        throw new ControlError(
+          'busy',
+          'a machine backup is running — a backup and a restore share the one bridge, so they take turns',
+        );
+      }
+    } finally {
+      this.#restoreStarting -= 1;
+    }
     const restoreId = randomUUID();
     const startedAt = new Date().toISOString();
     const restorer = new resticRestore.ResticRestorer({ binary: this.#resticBinary() });
@@ -3404,10 +3665,15 @@ export class Daemon implements DaemonPorts {
     // One restic at a time, across every machine: two runs would compete for the one bridge
     // (ADR-0011) and, worse, brake against the same account figure without seeing each other's
     // spending — the double-spend `UploadLedger`'s reservations exist to prevent, one layer up.
-    if (this.#machineRuns.size > 0) return;
+    //
+    // A suspended run does not count (`#machineBackupActive`): it uploads nothing, and the machines
+    // that would otherwise queue behind a multi-week seed get their turn while it sleeps.
+    if (this.#machineBackupActive()) return;
 
     const now = Date.now();
     for (const machine of this.#machines.list()) {
+      // This machine's run exists and is asleep; its own poll wakes it (`#resumeTick`).
+      if (this.#machineRuns.has(machine.id)) continue;
       const state = this.#machineState.get(machine.id);
       const due = nextMachineRunAt({ machine, state, running: false, now });
       if (due === undefined || due > now) continue;
@@ -3438,10 +3704,27 @@ export class Daemon implements DaemonPorts {
     if (this.#shutdownRequested) {
       throw new ControlError('busy', 'the daemon is shutting down');
     }
-    if (this.#machineRuns.has(machine.id) || this.#machineStarting === machine.id) {
+    const existing = this.#machineRuns.get(machine.id);
+    if (existing !== undefined && this.#isAsleep(existing)) {
+      // "Back up now" on a machine whose run is asleep means "carry on now", not "start a second
+      // one". The same gate decides as on any poll; all the request changes is that it is asked at
+      // once instead of at `until`.
+      await this.#resumeTick(machine.id, existing, machine, true);
+      if (this.#machineRuns.get(machine.id) === existing && existing.suspended === undefined) {
+        return existing.runId;
+      }
+      const hold = this.#machineState.get(machine.id)?.hold;
+      throw new ControlError(
+        'busy',
+        this.#machineBackupActive() || this.#restoreActive()
+          ? `"${machine.displayName}" is paused and continues as soon as the backup or restore now running is done`
+          : `"${machine.displayName}" is paused. ${hold !== undefined ? holdMessage(hold) : 'It continues by itself.'}`,
+      );
+    }
+    if (existing !== undefined || this.#machineStarting === machine.id) {
       throw new ControlError('busy', `"${machine.displayName}" is already backing up`);
     }
-    if (this.#machineRuns.size > 0 || this.#machineStarting !== undefined) {
+    if (this.#machineBackupActive()) {
       throw new ControlError(
         'busy',
         'another machine backup is running — they share one bridge and one daily allowance',
@@ -3450,7 +3733,7 @@ export class Daemon implements DaemonPorts {
     // A RESTORE counts too. It is exactly as bridge-bound as a backup (ADR-0011: one saturating
     // core), so letting the two run together makes both slower and pushes the bridge towards the
     // `saturated` probe path during the one window where a human is watching a recovery.
-    if (this.#restoreRuns.size > 0) {
+    if (this.#restoreActive()) {
       throw new ControlError(
         'busy',
         'a restore is running — a backup and a restore share the one bridge, so they take turns',
@@ -3496,6 +3779,23 @@ export class Daemon implements DaemonPorts {
         },
         'bad_request',
       );
+    }
+    // The same refusal for a machine backing up its own tree: a declared mount (fstab, a systemd
+    // mount unit) under a source path that is not mounted now is an unplugged disk, and walking its
+    // empty mount point would record everything on it as deleted.
+    if (executor.kind !== 'mounted') {
+      const missing = await declaredMountsMissing(machine);
+      if (missing.length > 0) {
+        throw this.#refuseMachine(
+          machine,
+          {
+            kind: 'error',
+            since: new Date().toISOString(),
+            message: missingMountsMessage(machine.displayName, missing, false),
+          },
+          'bad_request',
+        );
+      }
     }
 
     // THE BRAKE. Read live rather than from the cached snapshot: `status()`'s copy may be five
@@ -3646,8 +3946,26 @@ export class Daemon implements DaemonPorts {
   async #pollQuotaBrake(machineId: string): Promise<void> {
     const active = this.#machineRuns.get(machineId);
     if (active === undefined || active.brakeCause !== undefined) return;
+    // Stopped by the user, the pause switch or a shutdown: it is on its way out and no longer the
+    // brake's to freeze or to wake.
+    if (active.run.stopRequested() !== undefined) return;
     const machine = this.#machines.get(machineId);
     if (machine === undefined) return;
+    if (active.suspended !== undefined) {
+      // Asleep: the question is no longer "must it stop" but "may it carry on".
+      try {
+        await this.#resumeTick(machineId, active, machine);
+      } catch (err) {
+        // Nothing is uploading, so a failed look costs nothing and the next poll looks again. The
+        // one bound that matters — how long a run may stay frozen — is checked before anything in
+        // there can throw.
+        this.#log.warn('could not decide whether a suspended machine backup may continue', {
+          machineId,
+          error: describe(err),
+        });
+      }
+      return;
+    }
     try {
       await this.#brakeTick(machineId, active, machine);
     } catch (err) {
@@ -3658,6 +3976,10 @@ export class Daemon implements DaemonPorts {
       // would have stopped it. The ceiling and the outcome are deliberately identical to
       // `decideBrakeTick`'s — the two cases differ only in how the reading failed.
       if (this.#machineRuns.get(machineId) !== active || active.brakeCause !== undefined) return;
+      // Already frozen by the tick that then threw: nothing is uploading, so nothing is blind.
+      // Or stopped by someone while the tick was awaiting: it is on its way out, and labelling that
+      // a quota brake would put the wrong reason in the log and on the run.
+      if (active.suspended !== undefined || active.run.stopRequested() !== undefined) return;
       const ticks = active.unreadableTicks + 1;
       active.unreadableTicks = ticks;
       this.#log.warn('a machine backup quota-brake poll failed', {
@@ -3666,8 +3988,7 @@ export class Daemon implements DaemonPorts {
         unreadableTicks: ticks,
       });
       if (ticks < unreadableTickLimit(active.lastRemainingBytes, MIN_RESERVE_BYTES)) return;
-      active.brakeCause = 'quota-unreadable';
-      active.run.stop('quota-brake');
+      this.#brakeRun(machineId, active, machine, 'quota-unreadable');
     }
   }
 
@@ -3685,6 +4006,7 @@ export class Daemon implements DaemonPorts {
     }
     // Re-read: `refreshAccount` awaited, and the run may have settled in the meantime.
     if (this.#machineRuns.get(machineId) !== active || active.brakeCause !== undefined) return;
+    if (active.suspended !== undefined || active.run.stopRequested() !== undefined) return;
     const quota = this.#uploadStatus();
     const observedAt = this.#session.account()?.observedAt;
     // How long this run may go blind depends on how much room it had the last time anyone could
@@ -3747,10 +4069,11 @@ export class Daemon implements DaemonPorts {
       return;
     }
 
+    let cause: BrakeCause;
     if (verdict.cause === 'quota-unreadable') {
-      active.brakeCause = 'quota-unreadable';
+      cause = 'quota-unreadable';
       const refreshError = this.#session.lastAccountError();
-      this.#log.warn('machine backup stopped: the upload allowance has been unreadable too long', {
+      this.#log.warn('machine backup braked: the upload allowance has been unreadable too long', {
         machineId,
         unreadableTicks: verdict.unreadableTicks,
         maxUnreadableTicks,
@@ -3764,14 +4087,272 @@ export class Daemon implements DaemonPorts {
         delete active.lowestRemainingBytes;
       }
       if (verdict.window !== undefined) active.window = verdict.window;
-      active.brakeCause = stopCauseFor(quota, machine);
+      // The reading that reached the line is part of what this run spent. It used to be left out —
+      // only `continue` ticks moved the mark — so the charge fell one poll short of the budget, the
+      // very next gate found a sliver of it "unspent", and a run that had just been braked was
+      // allowed to start again.
+      const remaining = accountRemainingBytes(quota);
+      active.lowestRemainingBytes = Math.min(active.lowestRemainingBytes ?? remaining, remaining);
+      cause = stopCauseFor(quota, machine);
       this.#log.info('machine backup hit the upload-allowance brake', {
         machineId,
-        cause: active.brakeCause,
+        cause,
         brakeMode: verdict.mode,
-        remainingBytes: accountRemainingBytes(quota),
+        remainingBytes: remaining,
       });
     }
+    this.#brakeRun(machineId, active, machine, cause);
+  }
+
+  /**
+   * Act on a brake verdict: freeze the run where it stands, or — where a process cannot be frozen
+   * (Windows) — stop it, as every braked run was stopped before 2026-11-15.
+   *
+   * Freezing is the point of ADR-0019. A stopped run commits no snapshot, so the next one has no
+   * parent and re-reads everything already stored before it reaches new data; on a 1.69 TB machine
+   * that re-read outlasts the day and the seed never finishes. A frozen one carries on tomorrow from
+   * the file it was on.
+   */
+  #brakeRun(machineId: string, active: ActiveMachineRun, machine: MachineBackup, cause: BrakeCause): void {
+    if (active.run.suspend()) {
+      this.#noteSuspended(machineId, active, machine, cause);
+      return;
+    }
+    active.brakeCause = cause;
+    active.run.stop('quota-brake');
+  }
+
+  /**
+   * Everything that has to be true the moment a run is frozen.
+   *
+   * It is settled like a run that ended — charged, held, and reported as not moving — without
+   * ending: the three things a client and the next start gate rely on must not wait for a process
+   * that may sleep for a day.
+   */
+  #noteSuspended(machineId: string, active: ActiveMachineRun, machine: MachineBackup, cause: BrakeCause): void {
+    const now = Date.now();
+    const state = this.#machineStateFor(machineId);
+
+    // Charged NOW, not when the run eventually ends: the budget is per window, and the gate that
+    // decides whether this run may be woken — or whether "Back up now" may wake it — must already
+    // see what it spent. Persisted for the same reason `recordRun` persists it: a restart is the
+    // other way a braked machine could be handed its budget twice.
+    const windowSpend = this.#chargeMachineWindow(machineId, state, active, undefined);
+    if (windowSpend !== undefined) {
+      void this.#machines.recordWindowSpend(machineId, windowSpend).catch((err: unknown) => {
+        this.#log.warn('could not persist a suspended machine backup\'s spending', { error: describe(err) });
+      });
+    }
+    // …and exactly once. From here the run's own window starts where it stands, so settling a run
+    // that is stopped while asleep finds nothing further to charge, and one that is woken gets a
+    // window of its own from the resume gate.
+    active.window = windowAfterCharge(active.window, active.lowestRemainingBytes);
+    delete active.lowestRemainingBytes;
+    active.chargedInParts = true;
+
+    const plan = suspendPlan({
+      cause,
+      machine,
+      resetAt: active.window.resetAt,
+      now,
+      resetKnown: this.#resetTimeIsAccounts(),
+    });
+    active.suspended = { since: now, until: plan.until, cause };
+    active.unreadableTicks = 0;
+    state.failures = 0;
+    state.pausedUntil = plan.until;
+    state.hold = plan.hold;
+
+    // A client's progress map knows only frames, and the last one says "uploading". It must be told
+    // the run is not moving, on the same path a settled run tells it — the durable half (the hold,
+    // the clock) is in `status`.
+    const lastFrame = this.#machineProgress.get(machineId);
+    if (lastFrame !== undefined) active.suspendedFrame = lastFrame;
+    this.#settleProgress(machineId, active.runId, 'stopped');
+
+    this.#log.info('machine backup suspended at the upload-allowance brake', {
+      machineId,
+      runId: active.runId,
+      cause,
+      until: new Date(plan.until).toISOString(),
+      pid: active.run.pid,
+    });
+    this.#activity.add({
+      level: 'info',
+      vaultId: machineId,
+      message: `Machine backup "${machine.displayName}" is paused where it stands. ${holdMessage(plan.hold)}`,
+    });
+    this.#statusDirty();
+  }
+
+  /**
+   * One poll of a suspended run: may it carry on?
+   *
+   * Cheap until it matters. Before `until` nothing is read at all; while another backup or a restore
+   * holds the bridge nothing is read either, because the answer could not be acted on. Only then is
+   * the account asked, and `decideResume` — the start gate, by another name — decides.
+   *
+   * @param immediately `true` for an explicit "Back up now": ask at once instead of at `until`.
+   */
+  async #resumeTick(
+    machineId: string,
+    active: ActiveMachineRun,
+    machine: MachineBackup,
+    immediately = false,
+  ): Promise<void> {
+    const suspended = active.suspended;
+    if (suspended === undefined || this.#shutdownRequested) return;
+    // The pause switch stops a run (and that stop is already on its way); it never wakes one.
+    if (!machine.enabled || active.run.stopRequested() !== undefined) return;
+    const at = Date.now();
+    // Bounded first, and without reading anything: a run frozen this long is stopped whatever the
+    // account says and whether or not it can be read at all — see `MAX_SUSPEND_MS`.
+    if (at - suspended.since >= MAX_SUSPEND_MS) {
+      this.#stopSuspended(machineId, active, 'it has been paused for longer than a day and a half');
+      return;
+    }
+    if (!immediately && at < suspended.until) return;
+    if (this.#machineBackupActive() || this.#restoreActive()) return;
+    try {
+      this.#assertBackupRunnable();
+    } catch {
+      // Bridge down or signed out: waking restic now would only have it fail every upload. It keeps
+      // its place; the bound above is what ends this if it never comes back.
+      return;
+    }
+    // The start gate's other refusal, and it matters MORE here: a run frozen for a day on a mounted
+    // executor may wake to a mount that dropped meanwhile. restic would walk an empty directory,
+    // report the files as gone, and commit a restore point saying the machine holds nothing.
+    const executor = machine.executor;
+    if (executor.kind === 'mounted' && !(await mountLooksMounted(executor.mountPath))) {
+      if (this.#machineRuns.get(machineId) !== active || active.suspended !== suspended) return;
+      const state = this.#machineStateFor(machineId);
+      suspended.until = Date.now() + RESUME_AFTER_STOP_MS;
+      state.pausedUntil = suspended.until;
+      if (state.hold?.kind !== 'error') {
+        this.#log.warn('a suspended machine backup stays suspended: its source is not mounted', {
+          machineId,
+          mountPath: executor.mountPath,
+        });
+      }
+      this.#setMachineHold(machineId, {
+        kind: 'error',
+        since: state.hold?.kind === 'error' ? state.hold.since : new Date().toISOString(),
+        message:
+          `${executor.mountPath} is empty, so ${machine.displayName} does not look mounted. The backup ` +
+          `stays paused where it is and continues once the mount is back.`,
+      });
+      return;
+    }
+
+    if (executor.kind !== 'mounted') {
+      const missing = await declaredMountsMissing(machine);
+      if (missing.length > 0) {
+        if (this.#machineRuns.get(machineId) !== active || active.suspended !== suspended) return;
+        const state = this.#machineStateFor(machineId);
+        suspended.until = Date.now() + RESUME_AFTER_STOP_MS;
+        state.pausedUntil = suspended.until;
+        if (state.hold?.kind !== 'error') {
+          this.#log.warn('a suspended machine backup stays suspended: a declared mount is missing', {
+            machineId,
+            missing,
+          });
+        }
+        this.#setMachineHold(machineId, {
+          kind: 'error',
+          since: state.hold?.kind === 'error' ? state.hold.since : new Date().toISOString(),
+          message: missingMountsMessage(machine.displayName, missing, true),
+        });
+        return;
+      }
+    }
+
+    await this.#session.refreshAccount();
+    // Re-read after the await: the run may have been stopped, or another one may have been allowed
+    // to start (`#machineStarting` is claimed synchronously, exactly so this can see it).
+    if (this.#machineRuns.get(machineId) !== active || active.suspended !== suspended) return;
+    if (active.brakeCause !== undefined || this.#shutdownRequested) return;
+    if (active.run.stopRequested() !== undefined) return;
+    if (this.#machineBackupActive() || this.#restoreActive()) return;
+
+    const quota = this.#uploadStatus();
+    const state = this.#machineStateFor(machineId);
+    const verdictAt = Date.now();
+    const verdict = decideResume({
+      quota,
+      machine,
+      spentThisWindowBytes: windowSpentBytes(currentWindowSpend(state, machine), {
+        resetAt: quota.nextResetAt,
+        now: verdictAt,
+      }),
+      now: verdictAt,
+      resetKnown: this.#resetTimeIsAccounts(),
+      suspendedAt: suspended.since,
+    });
+
+    if (verdict.kind === 'give-up') {
+      this.#stopSuspended(machineId, active, 'it has been paused for longer than a day and a half');
+      return;
+    }
+    if (verdict.kind === 'wait') {
+      suspended.until = verdict.until;
+      state.pausedUntil = verdict.until;
+      state.hold = verdict.hold;
+      this.#statusDirty();
+      return;
+    }
+
+    if (!active.run.resume()) {
+      // The process is there (it has not settled) and will not wake. Stopping is the only thing left
+      // that cannot leave a frozen restic behind.
+      this.#stopSuspended(machineId, active, 'it could not be woken');
+      return;
+    }
+    delete active.suspended;
+    // `suspendedFrame` stays: until restic's next frame arrives it is still the newest word on how
+    // far the walk got, and a run braked again within the minute would otherwise record none.
+    active.brake = verdict.brake;
+    active.window = verdict.window;
+    active.unreadableTicks = 0;
+    active.lastRemainingBytes = verdict.brake.startedWithBytes;
+    delete active.lowestRemainingBytes;
+    // The gate just read a fresh figure, so the first poll after the wake must see a newer one —
+    // the same rule a start follows.
+    const observedAt = this.#session.account()?.observedAt;
+    if (observedAt !== undefined) active.lastObservedAt = observedAt;
+    delete state.pausedUntil;
+    delete state.hold;
+
+    this.#log.info('machine backup resumed from where it was suspended', {
+      machineId,
+      runId: active.runId,
+      suspendedForMs: verdictAt - suspended.since,
+      spendableBytes: verdict.brake.spendableBytes,
+      stopAtBytes: verdict.brake.stopAtBytes,
+      brakeMode: verdict.brake.mode ?? 'normal',
+    });
+    this.#activity.add({
+      level: 'info',
+      vaultId: machineId,
+      message:
+        `Machine backup "${machine.displayName}" continues where it paused — up to ` +
+        `${gib(verdict.brake.spendableBytes)} of the upload allowance`,
+    });
+    this.#statusDirty();
+  }
+
+  /** End a suspended run for real. It settles like any braked run that was stopped. */
+  #stopSuspended(machineId: string, active: ActiveMachineRun, why: string): void {
+    const suspended = active.suspended;
+    if (suspended === undefined || active.brakeCause !== undefined) return;
+    active.brakeCause = suspended.cause;
+    this.#log.warn('a suspended machine backup is being stopped', {
+      machineId,
+      runId: active.runId,
+      why,
+      suspendedForMs: Date.now() - suspended.since,
+    });
+    // `stop` wakes the process first, so restic gets to remove its repository lock.
     active.run.stop('quota-brake');
   }
 
@@ -3786,7 +4367,7 @@ export class Daemon implements DaemonPorts {
     // Read, not yet dropped (`#settleProgress` does that): it is the only record of how far a
     // STOPPED run got. restic prints its summary at the end of a completed run and nowhere else, so
     // an interrupted one — which is every night of a quota-braked seed — reports no processed bytes.
-    const lastFrame = this.#machineProgress.get(machineId);
+    const lastFrame = this.#machineProgress.get(machineId) ?? active.suspendedFrame;
 
     const finishedAt = new Date().toISOString();
     const committed = outcome.ok && outcome.snapshotId !== undefined;
@@ -3841,7 +4422,7 @@ export class Daemon implements DaemonPorts {
     // must start with this already deducted. It rides along on `recordRun`'s write so the counter
     // reaches disk in the same fsync as the run that produced it, and neither can land without the
     // other.
-    const windowSpend = this.#chargeMachineWindow(machineId, state, active, outcome);
+    const windowSpend = this.#chargeMachineWindow(machineId, state, active, outcome.uploadedBytes);
     try {
       await this.#machines.recordRun(
         machineId,
@@ -3941,6 +4522,18 @@ export class Daemon implements DaemonPorts {
       // A failed run's reason used to exist only in `lastRun`, which the next run overwrites.
       ...(!outcome.ok && outcome.stopped === undefined ? { message: record.message.slice(0, 500) } : {}),
     });
+    // The first error of a failure used to exist nowhere once the run was over (`logTail` was
+    // dropped here) — see `failedRunLogTail`.
+    const failedTail = failedRunLogTail(outcome);
+    if (failedTail !== undefined) {
+      this.#log.warn('machine backup failed — restic output', {
+        machineId,
+        runId: active.runId,
+        exitCode: outcome.exitCode,
+        ...(failedTail.signal !== undefined ? { signal: failedTail.signal } : {}),
+        lines: failedTail.lines,
+      });
+    }
     this.#statusDirty();
 
     // Neither follow-up is worth spawning into a daemon that is on its way out: the bridge they
@@ -3983,6 +4576,10 @@ export class Daemon implements DaemonPorts {
    * rate at one frame per second — a quarter of what a busy rclone emits.
    */
   #onMachineProgress(progress: MachineBackupProgress): void {
+    // A frame that was already in the pipe when restic was frozen. The client has been told the run
+    // is not moving; this would un-tell it, and nothing would correct that for a day.
+    const current = this.#machineRuns.get(progress.machineId);
+    if (current !== undefined && this.#isAsleep(current)) return;
     const info = mapMachineProgress(progress);
     this.#machineProgress.set(progress.machineId, info);
     if (progress.totalBytes !== undefined && progress.totalBytes > 0) {
@@ -4462,7 +5059,8 @@ export class Daemon implements DaemonPorts {
   }
 
   /**
-   * Add what a finished run spent to the machine's per-window counter.
+   * Add what a run spent — up to now, when it is being suspended; in all, when it has ended — to the
+   * machine's per-window counter.
    *
    * Two measures, whichever is larger. `data_added_packed` is the exact figure but exists **only**
    * for a run that completed — a braked or stopped one prints no summary, and those are precisely
@@ -4477,17 +5075,24 @@ export class Daemon implements DaemonPorts {
     machineId: string,
     state: MachineRunState,
     active: ActiveMachineRun,
-    outcome: coreRestic.ResticBackupOutcome,
+    /** restic's own total for a run that completed; `undefined` for one that did not, or not yet. */
+    uploadedBytes: number | undefined,
   ): MachineWindowSpend | undefined {
-    const startedWith = active.window.startRemainingBytes;
-    const lowest = active.lowestRemainingBytes ?? startedWith;
-    const observed = Math.max(0, startedWith - lowest);
+    const observed = observedWindowSpend(active.window, active.lowestRemainingBytes);
     // A run that lived through a reset is charged what it spent in the window it ended in, and that
     // is `observed` alone: restic's summary is the whole run's total, and charging yesterday's bytes
     // to today would take them out of today's budget.
     // (`observed` is sampled once a poll, so the bytes between the reset and the first reading after
     // it are not in it — at most one poll's worth, on the side of the machine.)
-    const spent = active.rolled === true ? observed : Math.max(observed, outcome.uploadedBytes ?? 0);
+    //
+    // The same holds for a run that was suspended along the way: everything up to its last
+    // suspension is already on the counter, and the summary would add it a second time.
+    // (Same imprecision, same side: a run that ends before the first poll after its wake has no
+    // reading of its own, so up to one poll's worth of upload goes uncharged.)
+    const spent =
+      active.rolled === true || active.chargedInParts === true
+        ? observed
+        : Math.max(observed, uploadedBytes ?? 0);
     if (spent <= 0) return undefined;
     // The run's OWN window, not whatever the clock says now: settling reads `#uploadStatus()` at a
     // moment the account figure may have gone stale, and a reset time guessed by the local ledger

@@ -11,11 +11,14 @@ import type {
   ControlRequest,
   ControlSocketTarget,
   ResultOf,
+  RestoreProofReport,
   SyncProgress,
 } from '@lowscramble/ipc';
 import type { CommandPlan, GlobalOptions } from './args.js';
 import { makeColors, type Colors } from './colors.js';
-import { toTransportError } from './connect.js';
+import { resolveTarget, toTransportError } from './connect.js';
+import { hostname } from 'node:os';
+import { ControlClient as RemoteControlClient } from '@lowscramble/ipc';
 import { CliError, EXIT_FAILED, EXIT_OK, UsageError, controlErrorHint, fromControlError } from './errors.js';
 import {
   formatActivityLine,
@@ -90,6 +93,31 @@ function emit(ctx: RunContext, data: unknown, human: () => string): void {
 
 function ok(ctx: RunContext, data: unknown, message: string): void {
   emit(ctx, data, () => `${ctx.io.colors.green('ok')}  ${message}`);
+}
+
+/**
+ * Deliver one verify result to the daemon that owns the machine. That is the local one unless
+ * `--record-to` names another (a test run on lowprime proves a restore point of lowstudio).
+ */
+async function recordProof(
+  ctx: RunContext,
+  record: { machineId: string; host?: string; port?: number },
+  report: RestoreProofReport,
+): Promise<void> {
+  let rctx = ctx;
+  if (record.host !== undefined) {
+    const global: GlobalOptions = { ...ctx.global, host: record.host, ...(record.port !== undefined ? { port: record.port } : {}) };
+    const target = resolveTarget(global);
+    const token = process.env['SCRAMBLESYNC_RECORD_TOKEN'];
+    if (token === undefined || token === '') {
+      throw new UsageError(
+        'recording to another machine needs its bearer token',
+        'export it as $SCRAMBLESYNC_RECORD_TOKEN — never pass a token as a command-line argument.',
+      );
+    }
+    rctx = { ...ctx, target, client: new RemoteControlClient({ target, token }) };
+  }
+  await call<'backup.proof'>(rctx, { op: 'backup.proof', machineId: record.machineId, proof: report });
 }
 
 export async function execute(plan: CommandPlan, ctx: RunContext): Promise<number> {
@@ -396,8 +424,36 @@ export async function execute(plan: CommandPlan, ctx: RunContext): Promise<numbe
     case 'activity':
       return runActivity(plan.limit, ctx);
 
-    case 'verify':
-      return runVerify(plan, { io: ctx.io, json: ctx.io.json, status: () => call<'status'>(ctx, { op: 'status' }) });
+    case 'verify': {
+      const rec = plan.record;
+      return runVerify(plan, {
+        io: ctx.io,
+        json: ctx.io.json,
+        status: () => call<'status'>(ctx, { op: 'status' }),
+        ...(rec !== undefined
+          ? {
+              record: (report) => recordProof(ctx, rec, report),
+              reporter: hostname(),
+            }
+          : {}),
+      });
+    }
+
+    case 'proof': {
+      const res = await call<'backup.proof'>(ctx, {
+        op: 'backup.proof',
+        machineId: plan.machineId,
+        proof: {
+          tier: plan.tier,
+          ok: plan.ok,
+          ...(plan.snapshotId !== undefined ? { snapshotId: plan.snapshotId } : {}),
+          message: plan.message,
+          ...(plan.reporter !== undefined ? { reporter: plan.reporter } : {}),
+        },
+      });
+      emit(ctx, res.proof, () => `${c.green('ok')}  recorded; the card now reads: ${res.proof.state}${res.proof.tier !== undefined ? ` (${res.proof.tier})` : ''}`);
+      return EXIT_OK;
+    }
 
     case 'restore':
       return runRestore(plan, { io: ctx.io, status: () => call<'status'>(ctx, { op: 'status' }) });

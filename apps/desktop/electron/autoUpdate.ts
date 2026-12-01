@@ -37,10 +37,10 @@
  *
  * ## An update never swaps the binary mid-sync (ADR-0013)
  *
- * On the auto platforms `install()` downloads, then — when this device owns a local daemon
- * (`connection mode === 'local'`) — drains it through the very same `daemon.shutdown` control op the
- * "Restart daemon (safe)" button uses, waits for it to actually be gone, stops the supervisor from
- * respawning it, and only then calls `quitAndInstall()`. Three parts, each load-bearing:
+ * On the auto platforms `install()` downloads, then drains THIS machine's own daemon through the very
+ * same `daemon.shutdown` control op the "Restart daemon (safe)" button uses, waits for it to actually
+ * be gone, stops the supervisor from respawning it, and only then calls `quitAndInstall()`. Four
+ * parts, each load-bearing:
  *
  *  - **An unconfirmed drain is an ERROR, not a reason to install anyway.** A daemon whose teardown
  *    is merely slow must not be torn out from under a live transfer.
@@ -51,10 +51,51 @@
  *    the drain is not an option either: that path terminates the child, which on Windows is
  *    unconditionally forceful (`taskkill /T /F`) — precisely the mid-transfer kill ADR-0013 exists
  *    to avoid.
- *  - **A remote (`tailscale`) connection skips all of it.** There is no local daemon of this app's
- *    to protect, and draining someone else's machine to update this window would be wrong.
+ *  - **It is the LOCAL daemon in EVERY connection mode.** `main.ts` starts a local daemon
+ *    unconditionally and force-stops it on quit, so an update restarts it even while the window is
+ *    pointed at another device. Both the drain and the quiet-moment check therefore talk to the local
+ *    socket directly (`DaemonBridge.requestLocal`), never to `bridge.request`, which follows the
+ *    window's connection. (An earlier version skipped the drain for a `tailscale` connection on the
+ *    reasoning that "there is no local daemon of this app's to protect" — it was wrong, and would have
+ *    force-killed a running local machine backup.) The remote daemon is never touched: updating this
+ *    window is no reason to drain someone else's machine.
+ *  - **A silent daemon is a live daemon.** `requestLocal` keeps "nothing is listening" (`absent`)
+ *    apart from "it did not answer" (`silent`); only the former counts as exited.
+ *
+ * If `quitAndInstall()` returns and the process is still here a minute later, the installer never
+ * started — and the daemon has already been drained and its supervisor latched. {@link
+ * AutoUpdateController.#recoverFromStalledInstall} starts the daemon again rather than leave the
+ * machine unprotected until someone notices.
+ *
+ * ## Automatic installs at a quiet moment (`autoInstall`, default on)
+ *
+ * Where installing is `auto`, the updater does not wait to be asked. `update-available` starts the
+ * download; once it is down the controller looks once a minute for a good moment
+ * (`updateGate.ts`: nothing transferring, nobody at the window) and, after two quiet looks in a row,
+ * calls the same `install()` — so the drain above is the ONLY way an unattended swap happens, never
+ * `autoInstallOnAppQuit` (which would skip it). Three details that only make sense together:
+ *
+ *  - **Silent.** The NSIS installer is assisted (`oneClick: false`); `quitAndInstall()` without
+ *    arguments opens its wizard. Every install here passes `isSilent`.
+ *  - **Coming back without a UAC click.** The exe is `requireAdministrator`, and NSIS relaunches
+ *    the app as the unelevated user, which prompts. Unattended there is nobody to click, so
+ *    `updateRelaunch.ts` brings the app back through the logon Scheduled Task instead.
+ *  - **Quiet on failure.** An unattended attempt that fails (a drain that will not finish) goes back
+ *    to `downloaded`, no error banner, and is retried after 30 minutes. A user's own click still
+ *    reports its error.
+ *  - **One try per version per day.** The attempt is recorded (`update-prefs.json`) before the
+ *    installer is handed over. An installer that "succeeds" without actually replacing the app would
+ *    otherwise be found again by the next check and run every few minutes for ever, restarting the
+ *    app and its daemon each time. After a recorded attempt the update waits for the user's own
+ *    "Restart to update" — or for the next day's one retry.
+ *
+ * Turning it off restores the old behaviour exactly: check, announce, wait for "Restart to update".
+ * It was not on before 2026-11-16, when the owner asked for it; the earlier "downloading is an
+ * explicit act" rule (a metered link should not fetch an installer unasked) now lives in this
+ * switch instead of being unconditional.
  */
-import { app } from 'electron';
+import type { DaemonStatus } from '@lowscramble/ipc';
+import { BrowserWindow, app, powerMonitor } from 'electron';
 // electron-updater ships as CommonJS with no statically-analysable named exports, so Node's ESM
 // loader cannot provide `autoUpdater` as a named import (this package is `"type": "module"`). The
 // named form type-checks fine — the .d.ts declares it — and then throws at runtime in the PACKAGED
@@ -64,10 +105,12 @@ import electronUpdater from 'electron-updater';
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { UpdateState, UpdateStatus } from './bridge-api.js';
-import type { ConnectionStore } from './connection.js';
 import type { DaemonBridge } from './daemon.js';
 import { openExternalSafely, RELEASES_URL } from './security.js';
 import { userDataPath } from './paths.js';
+import { WIN_TASK_NAME, windowsTaskExists } from './autostart.js';
+import { judgeGoodMoment, type DaemonLook, type GoodMomentVerdict } from './updateGate.js';
+import { startRelaunchHelper } from './updateRelaunch.js';
 
 const { autoUpdater } = electronUpdater;
 
@@ -89,6 +132,41 @@ const DRAIN_TIMEOUT_MS = 120_000;
 const DRAIN_POLL_MS = 250;
 /** Slack past the daemon's own drain deadline, so a drain that finishes exactly on time counts. */
 const DRAIN_WAIT_SLACK_MS = 5_000;
+/** How often a downloaded update looks for a quiet moment (`updateGate.ts`). */
+const QUIET_POLL_MS = 60_000;
+/** Quiet looks in a row before an unattended install starts — about two minutes of calm. */
+const QUIET_POLLS_REQUIRED = 2;
+/** After an unattended install failed (e.g. a drain that would not finish), wait this long to retry. */
+const UNATTENDED_RETRY_BACKOFF_MS = 30 * 60 * 1000;
+/** One unattended attempt per version per this long — see "One try per version per day" above. */
+const UNATTENDED_REATTEMPT_AFTER_MS = 24 * 60 * 60 * 1000;
+/** One quiet-moment look at the local daemon must not hang on a daemon that is busy. */
+const LOOK_TIMEOUT_MS = 5_000;
+/**
+ * How long after `quitAndInstall()` the process may still be alive before the install is written off.
+ * A hand-over normally ends the process within a second or two; the daemon-drain is long finished.
+ */
+const QUIT_STALL_MS = 60_000;
+/** How long a "the logon task exists" answer is trusted (it is a `schtasks` child process to ask). */
+const TASK_CHECK_TTL_MS = 10 * 60 * 1000;
+/** After the control socket closes, how long the daemon process itself gets to finish its teardown. */
+const PROCESS_EXIT_WAIT_MS = 30_000;
+
+/**
+ * What the controller needs from the local daemon supervisor (`localDaemon.ts`). An interface so the
+ * dependency is visible: a drain is only half an install, and stopping, restarting and "is anything
+ * on its way up" are all of this machine's daemon, not of whichever one the window is connected to.
+ */
+export interface LocalDaemonHandle {
+  /** An owned daemon child is up, starting, or waiting out a restart backoff. */
+  readonly supervising: boolean;
+  /** This app started the daemon behind the local socket (false: adopted - a unit, a manual run). */
+  readonly owns: boolean;
+  /** Start watching the owned child's exit BEFORE the shutdown is sent; call the result to wait. */
+  watchExit(): (timeoutMs: number) => Promise<boolean>;
+  start(): Promise<boolean>;
+  stop(): Promise<void>;
+}
 
 function installCapability(): 'auto' | 'manual' {
   if (process.platform === 'win32') return 'auto';
@@ -114,43 +192,81 @@ export function describeFeedError(message: string): string {
   );
 }
 
-interface UpdatePrefs {
-  autoCheck: boolean;
+/** The last unattended install this device started — see "One try per version per day". */
+interface UnattendedAttempt {
+  version: string;
+  /** Epoch ms, taken just before the installer was handed over. */
+  at: number;
 }
 
-function loadAutoCheck(): boolean {
+interface UpdatePrefs {
+  autoCheck: boolean;
+  /** Download by itself and install at a quiet moment. Absent in files written before it existed. */
+  autoInstall: boolean;
+  unattendedAttempt?: UnattendedAttempt;
+}
+
+/**
+ * Each field falls back to its own default (on) independently, so a file written before
+ * `autoInstall` existed keeps the user's `autoCheck` choice and simply gains the new default.
+ */
+function loadPrefs(): UpdatePrefs {
+  const prefs: UpdatePrefs = { autoCheck: true, autoInstall: true };
   try {
     const raw = readFileSync(userDataPath(PREFS_FILE), 'utf8');
     const parsed: unknown = JSON.parse(raw);
-    if (
-      typeof parsed === 'object' &&
-      parsed !== null &&
-      typeof (parsed as Partial<UpdatePrefs>).autoCheck === 'boolean'
-    ) {
-      return (parsed as UpdatePrefs).autoCheck;
+    if (typeof parsed === 'object' && parsed !== null) {
+      const p = parsed as Partial<Record<keyof UpdatePrefs, unknown>>;
+      if (typeof p.autoCheck === 'boolean') prefs.autoCheck = p.autoCheck;
+      if (typeof p.autoInstall === 'boolean') prefs.autoInstall = p.autoInstall;
+      const a = p.unattendedAttempt as Partial<UnattendedAttempt> | null | undefined;
+      if (typeof a?.version === 'string' && typeof a.at === 'number' && Number.isFinite(a.at)) {
+        prefs.unattendedAttempt = { version: a.version, at: a.at };
+      }
     }
   } catch {
     // Missing or corrupt file — default on, same as any other first-run preference here.
   }
-  return true;
+  return prefs;
 }
 
 /** Same write-then-rename shape as `connection.ts`'s persistence — a crash mid-write cannot corrupt it. */
-function persistAutoCheck(enabled: boolean): void {
+function persistPrefs(prefs: UpdatePrefs): void {
   const target = userDataPath(PREFS_FILE);
   mkdirSync(dirname(target), { recursive: true });
   const tmp = `${target}.tmp-${String(process.pid)}`;
-  writeFileSync(tmp, `${JSON.stringify({ autoCheck: enabled } satisfies UpdatePrefs, null, 2)}\n`, {
+  writeFileSync(tmp, `${JSON.stringify(prefs satisfies UpdatePrefs, null, 2)}\n`, {
     mode: 0o600,
   });
   if (process.platform !== 'win32') chmodSync(tmp, 0o600);
   renameSync(tmp, target);
 }
 
+type InstallResult = { ok: boolean; error?: string };
+
 export class AutoUpdateController {
   #autoCheck: boolean;
-  #state: UpdateState = { status: 'idle', installCapability: installCapability() };
+  #autoInstall: boolean;
+  #state: UpdateState;
   #recheckTimer: NodeJS.Timeout | undefined;
+  /** Polls for a quiet moment while a downloaded update is waiting — see {@link #autoInstallTick}. */
+  #quietTimer: NodeJS.Timeout | undefined;
+  /** Consecutive quiet polls so far; the install fires at {@link QUIET_POLLS_REQUIRED}. */
+  #quietPolls = 0;
+  /** After an unattended install attempt failed, no further unattended attempt before this time. */
+  #retryNotBefore = 0;
+  /** Where electron-updater put the installer; the relaunch helper waits for that process. */
+  #installerPath: string | undefined;
+  /** The background download, while one is in flight — a second `update-available` must not start another. */
+  #backgroundDownload: Promise<void> | undefined;
+  /** A quiet-moment look is in progress (it awaits the daemon), so the next timer tick must not overlap it. */
+  #judging = false;
+  /** Consecutive looks at which a supervised local daemon was not (yet) listening. */
+  #absentPolls = 0;
+  /** The last reason a quiet-moment look said "not now" — logged when it CHANGES, not every minute. */
+  #lastWaitReason: string | undefined;
+  #unattendedAttempt: UnattendedAttempt | undefined;
+  #taskCheck: { at: number; exists: boolean } | undefined;
   readonly #listeners = new Set<(state: UpdateState) => void>();
   /**
    * Serialises concurrent `install()` calls — a second caller joins the first instead of racing it.
@@ -161,23 +277,33 @@ export class AutoUpdateController {
    * still genuinely protecting an in-flight transfer. Same idiom as `DaemonBridge.connect()` and
    * `LocalDaemonSupervisor.start()` elsewhere in this app.
    */
-  #installing: Promise<{ ok: boolean; error?: string }> | undefined;
+  #installing: Promise<InstallResult> | undefined;
 
   /**
-   * @param stopLocalDaemon Latch the local daemon supervisor's explicit-stop flag so it stops
-   * respawning the daemon we just drained. Called ONLY after the drain is confirmed complete — see
-   * {@link AutoUpdateController.#doInstall}.
+   * @param localDaemon This machine's own daemon supervisor. `stop()` latches its explicit-stop flag
+   * so it stops respawning the daemon we just drained — called ONLY after the drain is confirmed
+   * complete, see {@link AutoUpdateController.#doInstall}; `start()` undoes that when the installer
+   * never took over; `supervising` tells the quiet-moment check whether a silent socket means
+   * "starting" or "none".
    */
   constructor(
     private readonly bridge: DaemonBridge,
-    private readonly connections: ConnectionStore,
-    private readonly stopLocalDaemon: () => Promise<void>,
+    private readonly localDaemon: LocalDaemonHandle,
   ) {
-    this.#autoCheck = loadAutoCheck();
+    const prefs = loadPrefs();
+    this.#autoCheck = prefs.autoCheck;
+    this.#autoInstall = prefs.autoInstall;
+    this.#unattendedAttempt = prefs.unattendedAttempt;
+    this.#state = {
+      status: 'idle',
+      installCapability: installCapability(),
+      autoInstall: this.#autoInstall,
+    };
 
-    // Downloading is an explicit act, not a side effect of checking: it spends the user's bandwidth
-    // (and on a metered link, their money) for something they may not want yet. `install()` does the
-    // download when they ask for it.
+    // `autoDownload` stays off: whether and when to download is decided here (`#downloadInBackground`
+    // when the user has chosen automatic updates, `install()` otherwise), never by the library's own
+    // default, so a user who turned automatic installs off never has an installer fetched behind
+    // their back.
     autoUpdater.autoDownload = false;
     // A silent swap on quit is exactly the mid-sync binary swap ADR-0013 exists to prevent — the
     // drain has to run first, and it can only run while the app is still alive to drive it.
@@ -185,16 +311,19 @@ export class AutoUpdateController {
     autoUpdater.logger = console;
 
     autoUpdater.on('checking-for-update', () => this.#setState({ status: 'checking' }));
-    autoUpdater.on('update-available', (info) =>
-      this.#setState({ status: 'available', version: info.version }),
-    );
+    autoUpdater.on('update-available', (info) => {
+      this.#setState({ status: 'available', version: info.version });
+      void this.#downloadInBackground();
+    });
     autoUpdater.on('update-not-available', () => this.#setState({ status: 'not-available' }));
     autoUpdater.on('download-progress', (p) =>
       this.#setState({ status: 'downloading', progressPercent: Math.round(p.percent) }),
     );
-    autoUpdater.on('update-downloaded', (info) =>
-      this.#setState({ status: 'downloaded', version: info.version }),
-    );
+    autoUpdater.on('update-downloaded', (info) => {
+      this.#installerPath = info.downloadedFile;
+      this.#setState({ status: 'downloaded', version: info.version });
+      this.#watchForQuietMoment();
+    });
     autoUpdater.on('error', (err) =>
       this.#setState({ status: 'error', error: describeFeedError(err.message) }),
     );
@@ -215,7 +344,11 @@ export class AutoUpdateController {
     progressPercent?: number;
     error?: string;
   }): void {
-    this.#state = { ...patch, installCapability: installCapability() };
+    this.#state = {
+      ...patch,
+      installCapability: installCapability(),
+      autoInstall: this.#autoInstall,
+    };
     for (const cb of this.#listeners) cb(this.#state);
   }
 
@@ -225,10 +358,73 @@ export class AutoUpdateController {
 
   setAutoCheck(enabled: boolean): boolean {
     this.#autoCheck = enabled;
-    persistAutoCheck(enabled);
+    this.#persist();
     if (enabled) this.#schedulePeriodicChecks();
     else this.#stopPeriodicChecks();
     return this.#autoCheck;
+  }
+
+  getAutoInstall(): boolean {
+    return this.#autoInstall;
+  }
+
+  /**
+   * Switching it ON while an update is already known acts on it straight away (download, or start
+   * waiting for a quiet moment); switching it OFF stops the waiting and leaves any already
+   * downloaded installer for the explicit "Restart to update" button.
+   */
+  setAutoInstall(enabled: boolean): boolean {
+    this.#autoInstall = enabled;
+    this.#persist();
+    // Re-publish the current state so the renderer's copy of the preference follows.
+    this.#state = { ...this.#state, autoInstall: enabled };
+    for (const cb of this.#listeners) cb(this.#state);
+    if (enabled) {
+      if (this.#state.status === 'available') void this.#downloadInBackground();
+      else if (this.#state.status === 'downloaded') this.#watchForQuietMoment();
+    } else {
+      this.#stopWatchingForQuietMoment();
+    }
+    return this.#autoInstall;
+  }
+
+  #persist(): void {
+    persistPrefs({
+      autoCheck: this.#autoCheck,
+      autoInstall: this.#autoInstall,
+      ...(this.#unattendedAttempt !== undefined ? { unattendedAttempt: this.#unattendedAttempt } : {}),
+    });
+  }
+
+  /** Whether this device may update itself unattended: chosen, supported, and a real install. */
+  #unattendedAllowed(): boolean {
+    return (
+      this.#autoInstall && installCapability() === 'auto' && app.isPackaged && this.#canComeBack()
+    );
+  }
+
+  /**
+   * Can the app return by itself after an unattended swap? On Windows only through the logon
+   * Scheduled Task (no UAC click is possible); without it (launch-at-login off) an unattended
+   * install would leave the machine with no app and no daemon until someone logs in and clicks.
+   */
+  #canComeBack(): boolean {
+    if (process.platform !== 'win32') return true;
+    const now = Date.now();
+    if (this.#taskCheck === undefined || now - this.#taskCheck.at > TASK_CHECK_TTL_MS) {
+      this.#taskCheck = { at: now, exists: windowsTaskExists() };
+    }
+    return this.#taskCheck.exists;
+  }
+
+  /** An unattended install of this very version was handed over less than a day ago. */
+  #triedRecently(): boolean {
+    const a = this.#unattendedAttempt;
+    return (
+      a !== undefined &&
+      a.version === this.#state.version &&
+      Date.now() - a.at < UNATTENDED_REATTEMPT_AFTER_MS
+    );
   }
 
   /** Called once at startup. A startup check must never block window creation. */
@@ -240,6 +436,7 @@ export class AutoUpdateController {
 
   dispose(): void {
     this.#stopPeriodicChecks();
+    this.#stopWatchingForQuietMoment();
   }
 
   #schedulePeriodicChecks(): void {
@@ -259,6 +456,17 @@ export class AutoUpdateController {
       this.#setState({ status: 'error', error: 'Update checks only run in a packaged build.' });
       return;
     }
+    // A version that is already downloaded (or downloading, or being installed) needs no second
+    // look: re-checking would replay `available` → `downloading` → `downloaded`, and with them the
+    // "ready to install" toast, every four hours for as long as the update waits for a quiet moment.
+    if (
+      this.#installing !== undefined ||
+      this.#backgroundDownload !== undefined ||
+      this.#state.status === 'downloaded' ||
+      this.#state.status === 'downloading'
+    ) {
+      return;
+    }
     try {
       await autoUpdater.checkForUpdates();
     } catch (err) {
@@ -273,10 +481,14 @@ export class AutoUpdateController {
    * "Restart to update" (auto platforms) or "Download" (manual platforms) — see the module doc
    * comment for the platform split and the drain-before-install sequencing. Concurrent calls join
    * the same in-flight attempt rather than racing it — see {@link AutoUpdateController.#installing}.
+   *
+   * `unattended` is for this class's own quiet-moment installer and is deliberately NOT reachable
+   * from the renderer (`handlers.ts` never forwards an argument): it changes how the app comes back
+   * (without a UAC prompt nobody is there to click) and how a failure is reported (quietly).
    */
-  async install(): Promise<{ ok: boolean; error?: string }> {
+  async install(options: { unattended?: boolean } = {}): Promise<InstallResult> {
     if (this.#installing) return this.#installing;
-    this.#installing = this.#doInstall();
+    this.#installing = this.#doInstall(options.unattended === true);
     try {
       return await this.#installing;
     } finally {
@@ -284,69 +496,304 @@ export class AutoUpdateController {
     }
   }
 
-  async #doInstall(): Promise<{ ok: boolean; error?: string }> {
+  /**
+   * Download in the background when the user chose automatic updates. Never throws: a failed
+   * download is an `error` state like any other, and the next four-hourly check tries again.
+   */
+  async #downloadInBackground(): Promise<void> {
+    if (!this.#unattendedAllowed() || this.#backgroundDownload !== undefined) return;
+    this.#backgroundDownload = (async () => {
+      try {
+        this.#setState({
+          status: 'downloading',
+          progressPercent: 0,
+          ...(this.#state.version !== undefined ? { version: this.#state.version } : {}),
+        });
+        await autoUpdater.downloadUpdate();
+      } catch (err) {
+        this.#setState({
+          status: 'error',
+          error: describeFeedError(err instanceof Error ? err.message : 'Update download failed.'),
+        });
+      }
+    })();
+    try {
+      await this.#backgroundDownload;
+    } finally {
+      this.#backgroundDownload = undefined;
+    }
+  }
+
+  #watchForQuietMoment(): void {
+    if (!this.#unattendedAllowed() || this.#quietTimer !== undefined) return;
+    this.#quietPolls = 0;
+    this.#absentPolls = 0;
+    this.#lastWaitReason = undefined;
+    this.#quietTimer = setInterval(() => void this.#autoInstallTick(), QUIET_POLL_MS);
+    this.#quietTimer.unref();
+  }
+
+  #stopWatchingForQuietMoment(): void {
+    if (this.#quietTimer) clearInterval(this.#quietTimer);
+    this.#quietTimer = undefined;
+    this.#quietPolls = 0;
+  }
+
+  /**
+   * One look at whether now is a good moment (`updateGate.ts`). The install fires only after
+   * {@link QUIET_POLLS_REQUIRED} quiet looks IN A ROW, a minute apart: a single quiet reading can be
+   * the gap between one scheduled job finishing and the next starting.
+   */
+  async #autoInstallTick(): Promise<void> {
+    if (this.#state.status !== 'downloaded' || !this.#unattendedAllowed()) {
+      this.#stopWatchingForQuietMoment();
+      return;
+    }
+    if (this.#installing !== undefined || this.#judging || Date.now() < this.#retryNotBefore) return;
+    if (this.#triedRecently()) {
+      this.#noteWaiting('an unattended install of this version was already tried today — use "Restart to update"');
+      return;
+    }
+    this.#judging = true;
+    try {
+      const verdict = await this.#judgeGoodMoment();
+      if (!verdict.ok) {
+        this.#quietPolls = 0;
+        this.#noteWaiting(verdict.reason);
+        return;
+      }
+      this.#lastWaitReason = undefined;
+      this.#quietPolls += 1;
+      if (this.#quietPolls < QUIET_POLLS_REQUIRED) return;
+      this.#quietPolls = 0;
+    } finally {
+      this.#judging = false;
+    }
+    console.log('[update] a quiet moment — installing now');
+    await this.install({ unattended: true });
+  }
+
+  /** Say why an update that is ready is not installing — once per reason, so a day of waiting is a few lines. */
+  #noteWaiting(reason: string): void {
+    if (reason === this.#lastWaitReason) return;
+    this.#lastWaitReason = reason;
+    console.log(`[update] ${this.#state.version ?? 'update'} is ready; not installing yet: ${reason}`);
+  }
+
+  /**
+   * One look at THIS machine's daemon — see `updateGate.ts` ("Which daemon") for why it is never the
+   * one the window is connected to — plus the window and the keyboard.
+   */
+  async #judgeGoodMoment(): Promise<GoodMomentVerdict> {
+    const reply = await this.bridge.requestLocal<DaemonStatus>({ op: 'status' }, LOOK_TIMEOUT_MS);
+    let daemon: DaemonLook;
+    if (reply.kind === 'answered' && reply.response.ok && reply.response.data !== undefined) {
+      daemon = { kind: 'status', status: reply.response.data };
+    } else if (!this.localDaemon.owns && reply.kind !== 'absent') {
+      daemon = { kind: 'foreign' };
+    } else if (reply.kind === 'absent') {
+      daemon = { kind: 'absent', supervised: this.localDaemon.supervising };
+    } else {
+      // No answer in time, or an answer that is an error: something is there and not reporting.
+      daemon = { kind: 'silent' };
+    }
+    this.#absentPolls = daemon.kind === 'absent' && daemon.supervised ? this.#absentPolls + 1 : 0;
+    return judgeGoodMoment({
+      daemon,
+      absentPolls: this.#absentPolls,
+      windowVisible: BrowserWindow.getAllWindows().some(
+        (w) => !w.isDestroyed() && w.isVisible() && !w.isMinimized(),
+      ),
+      systemIdleSeconds: powerMonitor.getSystemIdleTime(),
+    });
+  }
+
+  /**
+   * A failed install. Interactive: an `error` state the user sees. Unattended: nothing the user did
+   * went wrong and nobody is there to read it, so the update simply goes back to waiting (`downloaded`)
+   * and the next attempt is held off for {@link UNATTENDED_RETRY_BACKOFF_MS} — a daemon that cannot
+   * finish draining must not be asked again every minute.
+   */
+  #failInstall(message: string, unattended: boolean): InstallResult {
+    if (unattended) {
+      console.warn(`[update] unattended install did not go through: ${message}`);
+      this.#retryNotBefore = Date.now() + UNATTENDED_RETRY_BACKOFF_MS;
+      this.#setState({
+        status: 'downloaded',
+        ...(this.#state.version !== undefined ? { version: this.#state.version } : {}),
+      });
+      this.#watchForQuietMoment();
+    } else {
+      this.#setState({ status: 'error', error: message });
+    }
+    return { ok: false, error: message };
+  }
+
+  async #doInstall(unattended: boolean): Promise<InstallResult> {
     if (this.#state.installCapability === 'manual') {
       await openExternalSafely(RELEASES_URL);
       return { ok: true };
     }
 
+    let drained = false;
     try {
+      // The setting can be switched off between the quiet-moment look and here (the download above
+      // may take a while). Honour it BEFORE the drain: after it, backing out means restarting the
+      // daemon we just stopped.
+      if (unattended && !this.#unattendedAllowed()) {
+        return { ok: false, error: 'Automatic installs were turned off.' };
+      }
+      // A background download that is still running must finish first — a second
+      // `downloadUpdate()` alongside it would fetch the same installer twice.
+      if (this.#backgroundDownload !== undefined) await this.#backgroundDownload;
       if (this.#state.status !== 'downloaded') {
         this.#setState({ status: 'downloading', progressPercent: 0 });
         await autoUpdater.downloadUpdate();
       }
-
-      if (this.connections.load().mode === 'local') {
-        const drain = await this.bridge.request<{ accepted: boolean }>({
-          op: 'daemon.shutdown',
-          timeoutMs: DRAIN_TIMEOUT_MS,
-        });
-        // Wait whenever the request reached a daemon AT ALL. `accepted: false` still means SOME
-        // shutdown is already draining it (the "Restart daemon (safe)" button, fired independently),
-        // and this process must not tear down out from under that drain either. Only a request that
-        // never reached a daemon (`!drain.ok` — nothing running, nothing to interrupt) skips it.
-        if (drain.ok) {
-          const exited = await this.#waitForDaemonExit(DRAIN_TIMEOUT_MS);
-          if (!exited) {
-            // Refuse rather than install anyway — and leave the supervisor alone, so a daemon that
-            // is merely slow keeps being supervised instead of being quietly abandoned.
-            const message = 'The local daemon has not finished draining yet — try again shortly.';
-            this.#setState({ status: 'error', error: message });
-            return { ok: false, error: message };
-          }
-          // The drain is DONE (the control connection went away, which only happens once the
-          // process is gone). Now stop the supervisor from bringing it back: it treats a voluntary
-          // exit as a crash and has a ~500 ms restart backoff, so by this point it may already have
-          // spawned a replacement. Terminating that one is safe in a way terminating the drained
-          // one would not have been — it is at most a few hundred milliseconds old, far short of
-          // the seconds `Daemon.start()` needs to bring up the bridge and rclone before the
-          // scheduler can launch any transfer at all. Idempotent: with no child alive this only
-          // latches the flag.
-          await this.stopLocalDaemon();
-        }
+      if (unattended && !this.#unattendedAllowed()) {
+        return { ok: false, error: 'Automatic installs were turned off.' };
       }
 
-      autoUpdater.quitAndInstall();
-      return { ok: true };
+      if (unattended) {
+        // The moment may have passed during a long download: look again right before the drain.
+        const verdict = await this.#judgeGoodMoment();
+        if (!verdict.ok) return this.#failInstall(`No longer a good moment: ${verdict.reason}`, true);
+      }
+
+      if (!(await this.#drainLocalDaemon())) {
+        // Refuse rather than install anyway - and leave the supervisor alone, so a daemon that is
+        // merely slow keeps being supervised instead of being quietly abandoned.
+        return this.#failInstall(
+          'The local daemon has not finished draining yet — try again shortly.',
+          unattended,
+        );
+      }
+      drained = true;
+
+      if (unattended) {
+        // Recorded BEFORE the hand-over: the process may not survive to record it afterwards. If it
+        // cannot be recorded (the write throws) the one-try-a-day bound cannot hold, so the catch
+        // below restarts the daemon and nothing is installed.
+        this.#unattendedAttempt = { version: this.#state.version ?? 'unknown', at: Date.now() };
+        this.#persist();
+      }
+      await this.#quitAndInstall(unattended);
+      // Reached only when the process did NOT go away - see #recoverFromStalledInstall.
+      return await this.#recoverFromStalledInstall(unattended);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Update install failed.';
-      this.#setState({ status: 'error', error: message });
-      return { ok: false, error: message };
+      // Past the drain the daemon is gone and its supervisor latched: any failure from here on must
+      // bring it back, or the machine stops syncing until someone notices.
+      if (drained) await this.#restartLocalDaemon();
+      return this.#failInstall(err instanceof Error ? err.message : 'Update install failed.', unattended);
+    }
+  }
+
+  async #restartLocalDaemon(): Promise<void> {
+    // A hand-over that did not happen leaves this instance running: take the lock back.
+    app.requestSingleInstanceLock();
+    try {
+      if (!(await this.localDaemon.start())) console.warn('[update] the local daemon did not come back up');
+    } catch (err) {
+      console.warn('[update] could not restart the local daemon:', err);
     }
   }
 
   /**
-   * Polls `status` until the control connection is gone (the daemon exited) or time runs out.
+   * Drain THIS machine's daemon and latch its supervisor. Returns whether it is now safe to swap the
+   * binary; `false` means a daemon is still alive (or did not answer) and nothing was changed.
    *
-   * Returns whether it actually CONFIRMED the exit. A timeout must never be treated as a completed
-   * drain: proceeding to `quitAndInstall()` either way tears down a daemon whose teardown is merely
-   * slow — which is the one thing this whole sequence exists to prevent.
+   * The daemon in question is the local one in every connection mode — see the module doc.
+   */
+  async #drainLocalDaemon(): Promise<boolean> {
+    // A daemon this app did not start (a systemd unit, a manual run) is not ours to stop and survives
+    // the swap untouched: nothing to drain.
+    if (!this.localDaemon.owns) return true;
+    // Registered BEFORE the shutdown is sent: the socket closing is not the process ending - the
+    // daemon still stops its engines, rclone and the bridge after it - and latching the supervisor
+    // terminates a still-running child (forcefully on Windows).
+    const processExited = this.localDaemon.watchExit();
+    const drain = await this.bridge.requestLocal<{ accepted: boolean }>(
+      { op: 'daemon.shutdown', timeoutMs: DRAIN_TIMEOUT_MS },
+      DRAIN_TIMEOUT_MS + DRAIN_WAIT_SLACK_MS,
+    );
+    if (drain.kind === 'silent') return false; // listening, not answering: alive
+    if (drain.kind === 'answered') {
+      if (!drain.response.ok) return false;
+      if (!(await this.#waitForDaemonExit(DRAIN_TIMEOUT_MS))) return false;
+    }
+    // Socket gone - now the process itself. A voluntary exit is respawned by the supervisor within
+    // ~500 ms; the replacement is at most a few hundred ms old and far from running a transfer when
+    // `stop()` below terminates it.
+    if (!(await processExited(PROCESS_EXIT_WAIT_MS))) return false;
+    await this.localDaemon.stop();
+    return true;
+  }
+
+  /**
+   * Hand over to the installer. ALWAYS silent: the NSIS installer is assisted (`oneClick: false`), so
+   * a bare `quitAndInstall()` opens its wizard — the "installer by hand" this exists to get rid of.
+   *
+   * What brings the app back differs by who is there:
+   *  - A user who clicked "Restart" is at the screen, so the installer relaunches the app itself
+   *    (`--force-run`). On Windows that launch raises a UAC prompt (the exe is
+   *    `requireAdministrator`), which they are right there to click.
+   *  - An unattended install must NOT depend on that click — see `updateRelaunch.ts`. On Windows a
+   *    helper runs the logon Scheduled Task once the installer is done. If it cannot be started (no
+   *    task because the user turned launch-at-login off, an odd installer name, WMI refusing) the
+   *    installer's own relaunch is the fallback: a prompt that may go unanswered beats an app that
+   *    never comes back.
+   *
+   * Returns after the stall window with the process still alive — a successful hand-over ends it.
+   */
+  async #quitAndInstall(unattended: boolean): Promise<void> {
+    let installerRelaunches = true;
+    if (unattended && process.platform === 'win32') {
+      // No `--force-run` fallback: it raises a UAC prompt nobody is there to click. Failing here
+      // (before the hand-over) restarts the daemon and retries later.
+      if (
+        this.#installerPath === undefined ||
+        !(await startRelaunchHelper(this.#installerPath, WIN_TASK_NAME))
+      ) {
+        throw new Error('Could not arrange for the app to come back after the update.');
+      }
+      installerRelaunches = false;
+    }
+    // The installer closes this instance; a held single-instance lock must not make the relaunched
+    // one quit as "already running".
+    app.releaseSingleInstanceLock();
+    autoUpdater.quitAndInstall(true, installerRelaunches);
+    await new Promise((resolve) => setTimeout(resolve, QUIT_STALL_MS));
+  }
+
+  /**
+   * `quitAndInstall()` did not end this process within {@link QUIT_STALL_MS}: the installer never
+   * took over (it could not be spawned, say). By now the daemon is drained and its supervisor
+   * latched, so without this the machine would sit with no daemon — no sync, no backup — until
+   * someone noticed. Start it again and report the failure like any other.
+   */
+  async #recoverFromStalledInstall(unattended: boolean): Promise<InstallResult> {
+    console.warn('[update] the installer did not take over; restarting the local daemon');
+    await this.#restartLocalDaemon();
+    return this.#failInstall(
+      'The installer did not start — the app was not updated. Restart the app and try again.',
+      unattended,
+    );
+  }
+
+  /**
+   * Polls `status` on the LOCAL socket until nothing is listening any more (the daemon exited) or
+   * time runs out.
+   *
+   * Returns whether it actually CONFIRMED the exit — only `absent` counts. A timeout, an answer, or
+   * a connection that is up but silent (a daemon busy tearing down) is all "still alive": proceeding
+   * to `quitAndInstall()` on any of them tears down a daemon whose teardown is merely slow, which is
+   * the one thing this whole sequence exists to prevent.
    */
   async #waitForDaemonExit(timeoutMs: number): Promise<boolean> {
     const deadline = Date.now() + timeoutMs + DRAIN_WAIT_SLACK_MS;
     while (Date.now() < deadline) {
-      const res = await this.bridge.request({ op: 'status' });
-      if (!res.ok) return true;
+      const reply = await this.bridge.requestLocal({ op: 'status' }, LOOK_TIMEOUT_MS);
+      if (reply.kind === 'absent') return true;
       await new Promise((resolve) => setTimeout(resolve, DRAIN_POLL_MS));
     }
     return false;

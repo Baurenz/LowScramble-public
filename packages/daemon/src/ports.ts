@@ -30,6 +30,8 @@ import type {
   MachineBackupStatus,
   QuotaChoice,
   RestorePointInfo,
+  RestoreProofReport,
+  RestoreProofSummary,
   SyncConflict,
   VaultCreateInput,
   VaultPatch,
@@ -104,6 +106,8 @@ export interface DaemonPorts {
   createMachineBackup(input: MachineBackupCreateInput): Promise<MachineBackupInfo>;
   /** Also the pause switch (`patch.enabled`). */
   updateMachineBackup(machineId: string, patch: MachineBackupPatch): Promise<MachineBackupInfo>;
+  /** Records a restore-test result against the machine; the daemon stamps the time. Returns the new reading. */
+  recordMachineProof(machineId: string, report: RestoreProofReport): Promise<RestoreProofSummary>;
   /** Forgets the configuration only — the restic repository and its snapshots are left intact. */
   removeMachineBackup(machineId: string): Promise<void>;
   /** Queues the work and returns the run id, not the result. */

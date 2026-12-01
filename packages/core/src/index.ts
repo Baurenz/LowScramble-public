@@ -21,6 +21,7 @@ export * from './vaults/validation.js';
 export * from './vaults/VaultManager.js';
 export * from './direct/DirectTargetManager.js';
 export * from './backup/MachineBackupManager.js';
+export * from './backup/proof.js';
 
 // Capabilities (interfaces now; implementations land in Phase 1/2)
 export * from './secrets/SecretStore.js';

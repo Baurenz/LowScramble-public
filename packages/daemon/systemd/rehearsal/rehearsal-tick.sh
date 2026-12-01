@@ -4,8 +4,9 @@
 # Does AT MOST ONE rehearsal, and only when this machine is genuinely idle: the Scramble bridge is a
 # single CPU core shared by this machine's own backup and by anything we download, so a rehearsal that
 # starts while the backup is running (or about to) would slow the backup down. "Idle" therefore means:
-# every local machine backup is either parked behind the upload allowance for at least as long as the
-# rehearsal needs, or disabled / in an error hold — and the load average is low. Anything else: exit 0,
+# every local machine backup is either parked behind the upload allowance, or not due on its daily
+# schedule, for at least as long as the rehearsal needs — or disabled / in an error hold — and the
+# load average is low. Anything else: exit 0,
 # try again at the next tick.
 #
 # Machines are configured by ~/.config/scramblesync/rehearsal.d/<name>.conf (see README.md).
@@ -59,7 +60,14 @@ for m in st.get("machineBackups", []):
         left = (h["until"] / 1000 - now) / 60
         if left < need_min: print("SKIP %s resumes in %d min, rehearsal of %s needs %d" % (m["displayName"], left, name, need_min)); sys.exit()
     elif h.get("kind") in ("error", "paused", "quota-unreadable"): continue
-    else: print("SKIP %s is eligible to start a backup right now" % m["displayName"]); sys.exit()
+    else:
+        # No hold is the NORMAL state of a machine whose backup is up to date: it is simply waiting
+        # for its next daily run. Reading that as "about to start" skipped every tick for as long as
+        # the backups were healthy, so a rehearsal only ever ran on a machine that was behind.
+        # `nextRunAt` (epoch ms) is the daemon's own schedule; absent = it could start any moment.
+        nxt = m.get("nextRunAt")
+        left = (nxt / 1000 - now) / 60 if nxt else 0
+        if left < need_min: print("SKIP %s is due to back up in %d min, rehearsal of %s needs %d" % (m["displayName"], left, name, need_min)); sys.exit()
 if load > max_load: print("SKIP load average %.1f > %.1f" % (load, max_load)); sys.exit()
 print("RUN %s" % name)
 PY

@@ -33,6 +33,14 @@
  * - **A Scramble outage is a clock too.** While `upstreamDown()` is true nothing is launched, and a
  *   run that fails anyway does not consume the give-up budget. Without this a 4 h 40 min outage
  *   (2026-10-21) parked a folder after 8 failures, and it stayed parked after Scramble recovered.
+ * - **Being signed out is a clock too.** While `signedOut()` is true (the bridge reports
+ *   `logged-out`) nothing is launched and nothing is counted, exactly like an outage — without a
+ *   Scramble session the bridge is down *by design*, so every run is a certain failure, and parking
+ *   a pair over it only produced "a human must act" for a problem the user had already acted on by
+ *   logging in. The clock has a hands-free end, though: unlike an outage, {@link resumeAfterSignedOut}
+ *   (called on a successful login) puts pairs whose last failure happened while signed out back on
+ *   their ordinary schedule. `auth-failed` deliberately does NOT map here — a wrong bridge password
+ *   is a fault, not a clock, and keeps the ordinary backoff/parking behaviour.
  *
  * ## Time
  *
@@ -127,7 +135,18 @@ export interface SchedulerOptions {
    * condition, so the scheduler stays ignorant of probes and bridges.
    */
   upstreamDown?: () => boolean;
-  /** How long a pair waits before the next look while the upstream is down. Default 60 (seconds). */
+  /**
+   * Whether the Scramble session is known to be gone right now. Default: never.
+   *
+   * Same contract as {@link upstreamDown} — while true, due pairs are not launched (each would pay
+   * for a doomed rclone start and a "sync failed" notification) and a run that still fails is
+   * **not counted** against {@link maxConsecutiveFailures}. The daemon answers it from the bridge's
+   * `logged-out` condition and nothing else: `auth-failed` (a wrong bridge password) is a real
+   * fault and must keep the ordinary failure path. Pairs that fail on this path are marked so
+   * {@link resumeAfterSignedOut} can forgive them once the user logs in.
+   */
+  signedOut?: () => boolean;
+  /** How long a pair waits before the next look while the upstream is down or the session is gone. Default 60 (seconds). */
   upstreamRetrySeconds?: number;
   now?: () => number;
   /** Injectable timer so tests can drive ticks by hand. */
@@ -166,6 +185,16 @@ interface PairState {
    * 60 GB and the folder now fits. One dry-run listing per rolling window costs time, not quota.
    */
   awaitingDecisionRecheckAt?: number;
+  /**
+   * The pair's most recent ordinary failure happened while `signedOut()` was true.
+   *
+   * Set only on that path, and only when the pair is not already parked — a real park (needs-resync,
+   * give-up from genuine failures) is never overwritten by a clock. Every other outcome clears it,
+   * because only an outstanding signed-out failure may be forgiven by {@link resumeAfterSignedOut}:
+   * e.g. a pair that later refused as `quota-plan-required` is waiting on a human decision that a
+   * login must not silently discard.
+   */
+  failedWhileSignedOut?: boolean;
 }
 
 export class Scheduler {
@@ -180,6 +209,7 @@ export class Scheduler {
   readonly #quotaResumeAt: (now: number) => number;
   readonly #stagedBudgetFor: (pair: FolderPair, vaultId: string) => StagedLaunch;
   readonly #upstreamDown: () => boolean;
+  readonly #signedOut: () => boolean;
   readonly #upstreamRetryMs: number;
   readonly #now: () => number;
   readonly #setTimer: (fn: () => void, ms: number) => NodeJS.Timeout;
@@ -203,6 +233,7 @@ export class Scheduler {
     this.#quotaResumeAt = options.quotaResumeAt ?? ((now) => now + 3_600_000);
     this.#stagedBudgetFor = options.stagedBudgetFor ?? ((): StagedLaunch => ({ kind: 'uncapped' }));
     this.#upstreamDown = options.upstreamDown ?? ((): boolean => false);
+    this.#signedOut = options.signedOut ?? ((): boolean => false);
     this.#upstreamRetryMs = Math.max(1, options.upstreamRetrySeconds ?? 60) * 1_000;
     this.#now = options.now ?? (() => Date.now());
     this.#setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
@@ -269,6 +300,27 @@ export class Scheduler {
   }
 
   /**
+   * Resume pairs whose last failure happened while `signedOut()` was true — the daemon calls this
+   * once after a successful login, so folders that took failures during a signed-out stretch pick
+   * up their ordinary schedule by themselves instead of sitting on a backoff (or a park) earned by
+   * a missing session.
+   *
+   * Deliberately narrow: only the transient failure count is cleared, and only for pairs marked by
+   * the signed-out path. A pair parked for a reason of its own — a `needs-resync`, a give-up from
+   * genuine failures — never carries the marker (those outcomes clear it, and the marker is not set
+   * on parked pairs), so it stays parked: a login is not a resync. The due time is left where the
+   * signed-out re-arm put it (one `upstreamRetrySeconds` look-ahead), so the pair launches within
+   * about a minute of the login rather than a whole schedule interval out.
+   */
+  resumeAfterSignedOut(): void {
+    for (const state of this.#state.values()) {
+      if (state.failedWhileSignedOut !== true || state.parked) continue;
+      delete state.failedWhileSignedOut;
+      state.consecutiveFailures = 0;
+    }
+  }
+
+  /**
    * Mark a pair as waiting on a human decision, creating its state if the scheduler has never seen
    * it.
    *
@@ -288,6 +340,14 @@ export class Scheduler {
     delete state.quotaPausedUntil;
     if (recheckAt !== undefined) state.awaitingDecisionRecheckAt = recheckAt;
     else delete state.awaitingDecisionRecheckAt;
+  }
+
+  /** Lift an `awaitingDecision` skip without touching anything else about the pair. */
+  clearAwaitingDecision(pairId: string): void {
+    const state = this.#state.get(pairId);
+    if (state === undefined) return;
+    delete state.awaitingDecision;
+    delete state.awaitingDecisionRecheckAt;
   }
 
   /**
@@ -391,10 +451,11 @@ export class Scheduler {
             delete state.quotaPausedUntil;
           }
           if (now < state.dueAt) continue;
-          if (this.#upstreamDown()) {
-            // Scramble's API is down: a launch now is a certain failure. Look again soon rather
-            // than a whole interval out (a backup vault may be hourly), jittered so every pair
-            // does not wake in the same tick the moment the API returns. Nothing is counted.
+          if (this.#upstreamDown() || this.#signedOut()) {
+            // Scramble's API is down, or there is no Scramble session at all: a launch now is a
+            // certain failure. Look again soon rather than a whole interval out (a backup vault may
+            // be hourly), jittered so every pair does not wake in the same tick the moment it
+            // recovers. Nothing is counted.
             state.dueAt = now + this.#jittered(this.#upstreamRetryMs);
             continue;
           }
@@ -457,6 +518,7 @@ export class Scheduler {
     if (result.ok) {
       state.consecutiveFailures = 0;
       state.parked = false;
+      delete state.failedWhileSignedOut;
       return;
     }
     if (result.failure === 'cancelled') return; // a user cancel is not a failure
@@ -470,6 +532,7 @@ export class Scheduler {
       // still be offering the user a choice long after the scheduler had stopped listening.
       // Cleared only by `reset()`, i.e. by the user actually deciding something.
       state.awaitingDecision = true;
+      delete state.failedWhileSignedOut;
       return;
     }
     if (result.failure === 'quota-exceeded') {
@@ -480,22 +543,32 @@ export class Scheduler {
       const until = this.#quotaResumeAt(this.#now());
       state.quotaPausedUntil = until;
       state.dueAt = Math.max(state.dueAt, until);
+      delete state.failedWhileSignedOut;
       return;
     }
     if (result.needsResync || result.failure === 'needs-resync' || result.failure === 'access-check') {
       // Only an explicit user action clears this; retrying costs two full listings and achieves
       // nothing, so stop trying and let the GUI surface `needsResync`.
       state.parked = true;
+      delete state.failedWhileSignedOut;
       return;
     }
-    if (this.#upstreamDown()) {
-      // The run died while Scramble's own API was answering 5xx. Nothing here is the pair's fault
-      // and nothing about retrying less often would help: spending the give-up budget would park
-      // it (measured 2026-10-21: 8 failures in 23 minutes of a 4 h 40 min outage) and it would
-      // then sit parked after Scramble came back, until someone noticed.
+    if (this.#upstreamDown() || this.#signedOut()) {
+      // The run died while Scramble's own API was answering 5xx, or while there was no Scramble
+      // session at all. Nothing here is the pair's fault and nothing about retrying less often
+      // would help: spending the give-up budget would park it (measured 2026-10-21: 8 failures in
+      // 23 minutes of a 4 h 40 min outage) and a signed-out stretch parked every folder after 8
+      // doomed runs, where the pair then sat until someone pressed "Sync now" — even though logging
+      // in had already fixed the cause. Neither outcome is allowed to stick: re-arm, and when the
+      // failure was a missing session, mark the pair so `resumeAfterSignedOut()` can forgive it on
+      // login. Not marked when already parked — a real park is never overwritten by a clock.
+      if (this.#signedOut() && !state.parked) state.failedWhileSignedOut = true;
       state.dueAt = this.#now() + this.#jittered(this.#upstreamRetryMs);
       return;
     }
+    // A genuine failure: the "last failure was a signed-out clock" marker no longer describes this
+    // pair, so a later login must not forgive it.
+    delete state.failedWhileSignedOut;
     state.consecutiveFailures += 1;
     if (
       this.#maxConsecutiveFailures > 0 &&

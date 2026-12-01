@@ -49,6 +49,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { constants as osConstants, getPriority, setPriority } from 'node:os';
 import type { ChildProcess } from 'node:child_process';
 import { basename, dirname } from 'node:path';
 import {
@@ -936,9 +937,67 @@ export interface ResticProcessOutcome {
 export interface ResticProcess {
   /** Resolves when the child has exited. Never rejects — a spawn failure comes back as an outcome. */
   readonly done: Promise<ResticProcessOutcome>;
-  /** Interrupt, then kill after `graceMs`. Idempotent. */
+  /** Interrupt, then kill after `graceMs`. Idempotent. A suspended child is woken first. */
   stop(graceMs?: number): void;
+  /**
+   * Freeze the child where it stands (`SIGSTOP`) — see {@link RESTIC_CAN_SUSPEND}. `false` when it
+   * cannot be done: Windows, a child that has exited, or one already being stopped. Optional so a
+   * test's fake spawner need not grow two methods it never exercises; absent means "cannot".
+   */
+  suspend?(): boolean;
+  /** Wake a suspended child (`SIGCONT`). `false` when there was nothing to wake. */
+  resume?(): boolean;
   readonly pid: number | null;
+}
+
+/**
+ * Whether a running restic can be frozen and woken again on this platform.
+ *
+ * `SIGSTOP`/`SIGCONT` are the whole mechanism, and Windows has neither. Suspending is what lets a
+ * run that was braked at the day's budget carry on tomorrow **from where it stood**: stopping it
+ * commits no snapshot, so the next run has no parent and re-reads every byte already stored before
+ * it reaches new data (7.7 h for 125 GB over sshfs, measured 2026-11-13 — past a few hundred GB the
+ * re-read alone is longer than a day, and a 1.69 TB machine never finishes).
+ *
+ * restic is built to survive exactly this, because to it a suspension is a laptop going to sleep:
+ * since 0.16 it re-takes its own repository lock when the refresh was missed (as long as nobody
+ * removed it), and since 0.17 a backend request that failed across the gap is retried at least once
+ * however much time has passed. Verified live against 0.18.1 — vault `DECISIONS.md` ADR-0019.
+ *
+ * Only restic is frozen. The rclone child it started for itself stays awake, so an upload caught in
+ * flight is ended cleanly by rclone's own idle timeout and re-sent after the wake.
+ */
+export const RESTIC_CAN_SUSPEND = !IS_WINDOWS;
+
+/**
+ * Drop a backup's restic to below-normal priority (Windows: `BELOW_NORMAL_PRIORITY_CLASS`, POSIX:
+ * nice 10). Best effort; returns whether it took.
+ *
+ * restic chunks, hashes and compresses on every core it can find. On a 16-thread laptop that held
+ * the whole machine at 100 % CPU for minutes at a time, and the first casualty was the backup
+ * itself: the desktop app's supervisor could not get an answer from the daemon within its health
+ * window and killed it — and, on Windows, the running restic with it (observed 2026-11-13: 22
+ * daemon restarts and not one finished run in an afternoon). A backup is the job that should yield:
+ * at below-normal priority it still uses every core nobody else wants, and gives them up the moment
+ * the daemon, the bridge or the person at the keyboard needs one.
+ *
+ * The rclone child restic starts for itself inherits this on Windows (a child of a below-normal
+ * process starts below-normal) and on POSIX whenever it is started after this call; either way it
+ * is the cheap half of the pair.
+ */
+export function runBelowNormalPriority(pid: number | undefined): boolean {
+  if (pid === undefined) return false;
+  try {
+    // Only ever DOWN. A daemon that itself runs at idle priority hands that to its children, and
+    // "below normal" would be a step up from there (a higher number is a lower priority).
+    if (getPriority(pid) < osConstants.priority.PRIORITY_BELOW_NORMAL) {
+      setPriority(pid, osConstants.priority.PRIORITY_BELOW_NORMAL);
+    }
+    return true;
+  } catch {
+    // Already gone, or not ours to change: the run goes on at whatever priority it has.
+    return false;
+  }
 }
 
 /** Injectable so the whole run pipeline is testable without spawning anything. */
@@ -955,6 +1014,7 @@ export type ResticSpawn = (spec: ResticSpawnSpec, onLine: (line: string) => void
 export const spawnResticProcess: ResticSpawn = (spec, onLine) => {
   let child: ChildProcess | null = null;
   let stopping = false;
+  let suspended = false;
   let killTimer: NodeJS.Timeout | null = null;
   let settle: (outcome: ResticProcessOutcome) => void = () => undefined;
 
@@ -987,6 +1047,9 @@ export const spawnResticProcess: ResticSpawn = (spec, onLine) => {
     return { done, stop: () => undefined, pid: null };
   }
 
+  // A backup must never be the thing that makes the machine unusable — see `runBelowNormalPriority`.
+  runBelowNormalPriority(child.pid);
+
   const emitter = lineEmitter(onLine);
   child.stdout?.setEncoding('utf8');
   child.stderr?.setEncoding('utf8');
@@ -1012,6 +1075,17 @@ export const spawnResticProcess: ResticSpawn = (spec, onLine) => {
       stopping = true;
       const proc = child;
       if (proc === null || proc.exitCode !== null || proc.signalCode !== null) return;
+      if (suspended) {
+        // A stopped process acts on nothing but SIGKILL until it is continued, so the interrupt
+        // below would sit undelivered for the whole grace period and the run would end in the hard
+        // kill that leaves the repository lock behind. Woken first, it removes its lock and exits.
+        suspended = false;
+        try {
+          proc.kill('SIGCONT');
+        } catch {
+          /* already gone */
+        }
+      }
       try {
         proc.kill(IS_WINDOWS ? 'SIGKILL' : 'SIGINT');
       } catch {
@@ -1026,6 +1100,30 @@ export const spawnResticProcess: ResticSpawn = (spec, onLine) => {
         }
       }, graceMs);
       killTimer.unref?.();
+    },
+    suspend() {
+      const proc = child;
+      if (!RESTIC_CAN_SUSPEND || stopping) return false;
+      if (proc === null || proc.exitCode !== null || proc.signalCode !== null) return false;
+      if (suspended) return true;
+      try {
+        suspended = proc.kill('SIGSTOP');
+      } catch {
+        suspended = false;
+      }
+      return suspended;
+    },
+    resume() {
+      const proc = child;
+      if (!suspended || stopping) return false;
+      if (proc === null || proc.exitCode !== null || proc.signalCode !== null) return false;
+      try {
+        if (!proc.kill('SIGCONT')) return false;
+      } catch {
+        return false;
+      }
+      suspended = false;
+      return true;
     },
   };
 };
@@ -1086,6 +1184,19 @@ export interface ResticBackupRun {
    * run — this is the pause mechanism, not a cancellation with a cost.
    */
   stop(reason: MachineBackupStopReason, graceMs?: number): void;
+  /**
+   * Freeze the run in place instead of stopping it — it keeps its place in the walk, which a stop
+   * throws away. `false` when this platform or this child cannot be frozen; the caller then stops
+   * the run as before. See {@link RESTIC_CAN_SUSPEND}.
+   */
+  suspend(): boolean;
+  /** Let a suspended run carry on. `false` when it was not suspended or is no longer there. */
+  resume(): boolean;
+  /**
+   * Why this run was asked to stop, once it was — `undefined` until then. A run that is on its way
+   * out must be left alone: it is neither suspended nor woken again.
+   */
+  stopRequested(): MachineBackupStopReason | undefined;
   readonly pid: number | null;
 }
 
@@ -1256,7 +1367,16 @@ export class ResticRunner {
       };
     });
 
-    return { runId: options.runId, done, stop, pid: proc.pid };
+    return {
+      runId: options.runId,
+      done,
+      stop,
+      // Never after a stop was asked for: a run on its way out must not be frozen half-way there.
+      suspend: () => stopReason === undefined && (proc.suspend?.() ?? false),
+      resume: () => stopReason === undefined && (proc.resume?.() ?? false),
+      stopRequested: () => stopReason,
+      pid: proc.pid,
+    };
   }
 }
 

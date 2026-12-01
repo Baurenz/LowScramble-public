@@ -28,6 +28,7 @@
  */
 
 import { isAbsolute, resolve } from 'node:path';
+import type { RestoreProof } from './proof.js';
 
 /** Which operating system's filesystem is being captured. Decides VSS and the default excludes. */
 export type MachineOs = 'windows' | 'linux' | 'macos' | 'other';
@@ -465,6 +466,12 @@ export interface MachineBackup {
    * rather than left in the log.
    */
   lastRetention?: MachineRetentionOutcome;
+  /**
+   * Restore-test results, oldest first, bounded per tier — see `proof.ts` for the ladder and rules.
+   * Persisted (not derived) because the only way to know a restore point was TESTED is that a test
+   * was recorded; nothing else on disk can reconstruct it.
+   */
+  proofs?: RestoreProof[];
   createdAt: string; // ISO 8601
   updatedAt: string; // ISO 8601
 }

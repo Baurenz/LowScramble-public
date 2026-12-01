@@ -76,7 +76,8 @@ export type CommandPlan =
   | { kind: 'settings.get' }
   | { kind: 'settings.set'; patch: DeviceSettingsPatch }
   | RestorePlan
-  | VerifyPlan;
+  | VerifyPlan
+  | ProofPlan;
 
 /**
  * `lowscramble restore` — rebuild a whole machine onto a disk on another machine from one of its
@@ -99,6 +100,27 @@ export interface VerifyPlan {
   passphraseFrom?: string;
   /** Scratch directory for the sample restore (deleted afterwards). */
   tmpDir?: string;
+  /**
+   * Record what this run proved on the daemon that OWNS the machine (`backup.proof`), so its card
+   * can say "tested". `host`/`port` name that daemon when it is not the one this CLI is connected to
+   * (the usual case: the verifier is another host); the token comes from $SCRAMBLESYNC_RECORD_TOKEN.
+   */
+  record?: { machineId: string; host?: string; port?: number };
+}
+
+/**
+ * `lowscramble proof` — tell the daemon that owns a machine that a restore point was tested (or that
+ * a test failed): the manual drill, and the boot rehearsal's way of reporting. The daemon stamps the
+ * time. Use the global `--host` to reach the owning daemon.
+ */
+export interface ProofPlan {
+  kind: 'proof';
+  machineId: string;
+  tier: 'readable' | 'restored' | 'booted' | 'drilled';
+  ok: boolean;
+  snapshotId?: string;
+  message: string;
+  reporter?: string;
 }
 
 export interface RestorePlan {
@@ -161,6 +183,13 @@ const OPTION_CONFIG = {
   'no-reboot': { type: 'boolean' },
   include: { type: 'string', multiple: true },
   'yes-erase': { type: 'string' },
+  record: { type: 'string' },
+  'record-to': { type: 'string' },
+  tier: { type: 'string' },
+  pass: { type: 'boolean' },
+  fail: { type: 'boolean' },
+  message: { type: 'string' },
+  reporter: { type: 'string' },
   color: { type: 'boolean' },
   'no-color': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
@@ -194,6 +223,13 @@ interface RawOptions {
   'no-reboot'?: boolean | undefined;
   include?: string[] | undefined;
   'yes-erase'?: string | undefined;
+  record?: string | undefined;
+  'record-to'?: string | undefined;
+  tier?: string | undefined;
+  pass?: boolean | undefined;
+  fail?: boolean | undefined;
+  message?: string | undefined;
+  reporter?: string | undefined;
   /** ADR-0014: opt in to our own crypt layer on top of Scramble's end-to-end encryption. */
   'encrypt-with-passphrase'?: boolean | undefined;
   color?: boolean | undefined;
@@ -479,6 +515,9 @@ export function parseCli(argv: readonly string[], ctx: ParseContext): Cli {
     case 'verify':
       return { plan: planVerify(rest, values), global };
 
+    case 'proof':
+      return { plan: planProof(rest, values), global };
+
     default:
       throw new UsageError(`unknown command "${command}"`, 'run `lowscramble --help` for the command list');
   }
@@ -716,6 +755,7 @@ function planVerify(rest: readonly string[], o: RawOptions): CommandPlan {
   }
   const from = o['passphrase-from'];
   if (from !== undefined && !/^[A-Za-z0-9_.@-]{1,64}:[A-Za-z0-9_.~\/-]{1,200}$/.test(from)) throw new UsageError('--passphrase-from must look like host:path');
+  const record = parseRecord(o);
   const samples = o.sample ?? ['/etc'];
   for (const sp of samples) if (!/^\/[A-Za-z0-9_.\/-]{1,200}$/.test(sp) || sp.split('/').includes('..')) throw new UsageError(`--sample "${sp}" must be a plain absolute path`);
   return {
@@ -727,6 +767,52 @@ function planVerify(rest: readonly string[], o: RawOptions): CommandPlan {
     ...(o['passphrase-file'] !== undefined ? { passphraseFile: o['passphrase-file'] } : {}),
     ...(from !== undefined ? { passphraseFrom: from } : {}),
     ...(o.tmp !== undefined ? { tmpDir: o.tmp } : {}),
+    ...(record !== undefined ? { record } : {}),
+  };
+}
+
+const PROOF_USAGE =
+  'lowscramble proof <machineId> --tier readable|restored|booted|drilled (--pass --snapshot <id> | --fail) --message "<one line>" [--reporter <name>]';
+const MACHINE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/;
+
+function parseRecord(o: RawOptions): VerifyPlan['record'] {
+  if (o.record === undefined) {
+    if (o['record-to'] !== undefined) throw new UsageError('--record-to needs --record <machineId>', 'usage: lowscramble verify ... --record <machineId> [--record-to <tailnet-ip>[:port]]');
+    return undefined;
+  }
+  if (!MACHINE_ID.test(o.record)) throw new UsageError(`"${o.record}" is not a machine id`, 'it is the id shown by `lowscramble status`');
+  const to = o['record-to'];
+  if (to === undefined) return { machineId: o.record };
+  const m = /^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?$/.exec(to);
+  const port = m?.[2] === undefined ? undefined : Number(m[2]);
+  if (m === null || (port !== undefined && (port < 1 || port > 65535))) {
+    throw new UsageError('--record-to must be a tailnet IPv4 address, optionally :port', 'e.g. --record-to 100.80.0.42');
+  }
+  return { machineId: o.record, host: m[1] as string, ...(port !== undefined ? { port } : {}) };
+}
+
+function planProof(rest: readonly string[], o: RawOptions): CommandPlan {
+  const machineId = arg(rest, 0, 'machineId', PROOF_USAGE);
+  noExtra(rest, 1, PROOF_USAGE);
+  if (!MACHINE_ID.test(machineId)) throw new UsageError(`"${machineId}" is not a machine id`, 'it is the id shown by `lowscramble status`');
+  const tier = o.tier;
+  if (tier !== 'readable' && tier !== 'restored' && tier !== 'booted' && tier !== 'drilled') {
+    throw new UsageError('--tier must be readable, restored, booted or drilled', `usage: ${PROOF_USAGE}`);
+  }
+  if ((o.pass === true) === (o.fail === true)) throw new UsageError('say exactly one of --pass or --fail', `usage: ${PROOF_USAGE}`);
+  const ok = o.pass === true;
+  if (ok && (o.snapshot === undefined || !/^[0-9a-f]{8,64}$/.test(o.snapshot))) {
+    throw new UsageError('--pass needs --snapshot <id> (8–64 hex characters): a proof is about ONE restore point', `usage: ${PROOF_USAGE}`);
+  }
+  if (o.message === undefined || o.message.trim() === '') throw new UsageError('--message is required', `usage: ${PROOF_USAGE}`);
+  return {
+    kind: 'proof',
+    machineId,
+    tier,
+    ok,
+    message: o.message,
+    ...(o.snapshot !== undefined ? { snapshotId: o.snapshot } : {}),
+    ...(o.reporter !== undefined ? { reporter: o.reporter } : {}),
   };
 }
 

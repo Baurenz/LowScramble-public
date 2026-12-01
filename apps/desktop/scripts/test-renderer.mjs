@@ -13,6 +13,13 @@ import { build } from 'esbuild';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const src = join(root, 'src');
+// Pure main-process logic (no `electron` import) is tested here too: it is the same node:test,
+// and the decisions in it — "may an unattended update restart the app now?" — are exactly the ones
+// worth a test. An ALLOWLIST, not a glob: the other electron/*.test.ts files import `electron` (or
+// modules that do), cannot be bundled for Node, and are deliberately not run here.
+const PURE_ELECTRON_TESTS = ['updateGate.test.ts', 'updateRelaunch.test.ts'].map((f) =>
+  join(root, 'electron', f),
+);
 
 async function findTests(dir) {
   const out = [];
@@ -24,7 +31,7 @@ async function findTests(dir) {
   return out;
 }
 
-const tests = await findTests(src);
+const tests = [...(await findTests(src)), ...PURE_ELECTRON_TESTS];
 if (tests.length === 0) {
   console.log('no renderer tests');
   process.exit(0);
@@ -34,7 +41,7 @@ const outdir = await mkdtemp(join(tmpdir(), 'lowscramble-renderer-tests-'));
 const result = await build({
   entryPoints: tests,
   outdir,
-  outbase: src,
+  outbase: root,
   bundle: true,
   platform: 'node',
   format: 'esm',

@@ -129,6 +129,7 @@ function fakePorts(overrides: Partial<DaemonPorts> = {}): DaemonPorts {
     listMachineBackups: async () => [MACHINE_STATUS],
     createMachineBackup: async () => MACHINE_INFO,
     updateMachineBackup: async () => MACHINE_INFO,
+    recordMachineProof: async () => ({ state: 'fresh', tier: 'restored' }),
     removeMachineBackup: async () => undefined,
     runMachineBackup: async () => 'run-1',
     cancelMachineBackup: async () => true,
@@ -202,6 +203,11 @@ const REQUESTS: Record<ControlOp, ControlRequest> = {
     input: { displayName: 'Workstation (Windows)', os: 'windows', sourcePaths: ['C:/'] },
   },
   'backup.update': { op: 'backup.update', machineId: 'm1', patch: { enabled: false } },
+  'backup.proof': {
+    op: 'backup.proof',
+    machineId: 'm1',
+    proof: { tier: 'restored', ok: true, snapshotId: 'a1b2c3d4e5f60718', message: 'ok' },
+  },
   'backup.remove': { op: 'backup.remove', machineId: 'm1' },
   'backup.now': { op: 'backup.now', machineId: 'm1' },
   'backup.cancel': { op: 'backup.cancel', machineId: 'm1' },
@@ -843,4 +849,76 @@ void test('a read op is not blocked by a stuck mutation', async () => {
   assert.equal(read.ok, true);
   release?.();
   await stuck;
+});
+
+test('backup.proof passes a valid report to the port, field by field, with no way to set the time', async () => {
+  let seen: unknown;
+  const handle = createControlHandler({
+    ports: fakePorts({
+      recordMachineProof: async (machineId, report) => {
+        seen = { machineId, report };
+        return { state: 'fresh', tier: report.tier };
+      },
+    }),
+  });
+  const ok = await handle({
+    op: 'backup.proof',
+    machineId: 'm1',
+    proof: { tier: 'booted', ok: true, snapshotId: 'a1b2c3d4e5f60718', message: 'login prompt', reporter: 'lowprime' },
+  });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(seen, {
+    machineId: 'm1',
+    report: { tier: 'booted', ok: true, snapshotId: 'a1b2c3d4e5f60718', message: 'login prompt', reporter: 'lowprime' },
+  });
+});
+
+test('backup.proof refuses what it would otherwise drop or invent, and never reaches the port', async () => {
+  let touched = false;
+  const handle = createControlHandler({
+    ports: fakePorts({
+      recordMachineProof: async () => {
+        touched = true;
+        return { state: 'fresh' };
+      },
+    }),
+  });
+  const good = { tier: 'restored', ok: true, snapshotId: 'a1b2c3d4e5f60718', message: 'ok' };
+  const bad: unknown[] = [
+    { ...good, at: '2030-01-01T00:00:00Z' }, // no backdating or post-dating: `at` is not a field
+    { ...good, extra: 1 },
+    { ...good, tier: 'perfect' },
+    { ...good, tier: undefined },
+    { ...good, ok: 'yes' },
+    { ...good, ok: undefined },
+    { ...good, message: '' },
+    { ...good, message: '   ' },
+    { ...good, message: 'x'.repeat(2001) },
+    { ...good, snapshotId: undefined }, // a pass must name its restore point
+    'not an object',
+    null,
+    [],
+  ];
+  for (const proof of bad) {
+    const response = await handle({ op: 'backup.proof', machineId: 'm1', proof } as unknown as ControlRequest);
+    assert.equal(response.ok, false, `${JSON.stringify(proof)} should have been rejected`);
+    assert.equal(response.error?.code, 'bad_request');
+  }
+  const noMachine = await handle({ op: 'backup.proof', machineId: '', proof: good } as unknown as ControlRequest);
+  assert.equal(noMachine.ok, false);
+  assert.equal(touched, false, 'a malformed proof reached the port');
+});
+
+test('backup.proof maps an unknown machine to not_found and a core validation error to bad_request', async () => {
+  const handle = createControlHandler({
+    ports: fakePorts({
+      recordMachineProof: async (machineId) => {
+        if (machineId === 'ghost') throw named('MachineBackupNotFoundError', 'no such machine');
+        throw named('RestoreProofError', 'snapshotId must be hex');
+      },
+    }),
+  });
+  const proof = { tier: 'readable', ok: false, message: 'x' } as const;
+  assert.equal((await handle({ op: 'backup.proof', machineId: 'ghost', proof })).error?.code, 'not_found');
+  assert.equal((await handle({ op: 'backup.proof', machineId: 'm1', proof })).error?.code, 'bad_request');
 });

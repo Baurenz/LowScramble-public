@@ -54,6 +54,7 @@ const BY_NAME: Record<string, ControlErrorCode> = {
   // machine-backups/"). Without an entry it would collapse to `internal` + a log reference, which
   // turns "you typed the wrong thing" into "look in the daemon log".
   MachineBackupError: 'bad_request',
+  RestoreProofError: 'bad_request',
   // ── key state ──────────────────────────────────────────────────────────────
   VaultLockedError: 'locked',
   VaultKeyMissingError: 'locked',

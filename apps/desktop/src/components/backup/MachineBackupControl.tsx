@@ -7,6 +7,7 @@ import type {
   MachineOs,
   RestorePointInfo,
 } from '@lowscramble/ipc';
+import { proofLine } from '@/lib/proofLine';
 import { machineIsRecoverable } from '@/lib/ipcGuards';
 import { RestoreDialog } from '@/components/backup/RestoreDialog';
 import { ChevronRight, Clock, HardDriveDownload, History, Loader2, Play, Square, Trash2 } from 'lucide-react';
@@ -254,6 +255,8 @@ export function MachineBackupControl({
                 truth; the reading above catches up once a run finishes here.
               </p>
             ) : null}
+
+            <RestoreTestLine machine={machine} />
 
             <p className="text-ink-3 text-2xs leading-relaxed">
               Kept: {retentionSentence(machine.retention)}. Older ones are dropped automatically, and
@@ -847,4 +850,17 @@ function retentionSentence(retention: BackupRetention): string {
     parts.push(week === 1 ? 'about a week ago' : `about ${String(week)} weeks ago`);
   }
   return parts.length === 0 ? 'nothing — this policy would delete every restore point' : parts.join(', ');
+}
+
+/** Whether this machine's restore points were ever TESTED — see `lib/proofLine.ts` for the rules. */
+function RestoreTestLine({ machine }: { machine: MachineBackupStatus }): React.JSX.Element {
+  const line = proofLine(machine);
+  const tone =
+    line.tone === 'ok' ? 'text-state-ok' : line.tone === 'warn' ? 'text-state-warn' : line.tone === 'error' ? 'text-state-error' : 'text-ink-3';
+  return (
+    <p className={'text-2xs leading-relaxed ' + tone}>
+      {line.text}
+      {line.detail !== undefined ? <span className="text-ink-3"> — {line.detail}</span> : null}
+    </p>
+  );
 }

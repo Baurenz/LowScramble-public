@@ -31,6 +31,29 @@ const OVERVIEW_STATUS_TIMEOUT_MS = 8_000;
 type EventListener = (event: ControlEvent) => void;
 type StateListener = (status: ConnectionStatus) => void;
 
+/** See {@link DaemonBridge.requestLocal} — the three ways a one-shot request to the local daemon can end. */
+export type LocalReply<T> =
+  | { kind: 'answered'; response: ControlResponse<T> }
+  | { kind: 'absent' }
+  | { kind: 'silent' };
+
+/**
+ * Transport errors that mean "no process is listening there" — as opposed to a listener that is
+ * slow, or that answered something that is not a control response. Windows reports a missing named
+ * pipe as ENOENT, a POSIX socket file with no listener as ECONNREFUSED.
+ *
+ * ECONNRESET and EPIPE are deliberately NOT here: they come from a connection that WAS established,
+ * so a peer existed a moment ago — a daemon closing its control server mid-teardown resets exactly
+ * like that. Reading it as "gone" would let the updater force-kill a daemon that is still stopping
+ * its engines and flushing settings.
+ */
+const NOBODY_THERE = new Set(['ENOENT', 'ECONNREFUSED']);
+
+function isNobodyThere(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && NOBODY_THERE.has(code);
+}
+
 export class DaemonBridge {
   private client: ControlClient | undefined;
   private unsubscribe: (() => void) | undefined;
@@ -161,6 +184,50 @@ export class DaemonBridge {
         ok: false,
         error: { code: 'bridge_down', message: this.lastError ?? 'Control request failed.' },
       };
+    }
+  }
+
+  /**
+   * One bounded request to THIS machine's own daemon, whatever the window is connected to.
+   *
+   * {@link request} goes to the daemon the window drives — a remote one, when the user has pointed it
+   * at another device — and refuses outright while disconnected. The updater needs the other thing:
+   * this machine's daemon is what an app update restarts, and it is started unconditionally
+   * (`main.ts`) so it exists in every connection mode. Same disposable-client shape as
+   * {@link fetchStatusFor}, and for the same reason it never touches `this.client`/`this.state`.
+   *
+   * The three outcomes are kept apart on purpose, because the updater needs all three:
+   *  - `answered` — a daemon replied (the reply may itself be an error response);
+   *  - `absent` — nothing is listening: the pipe/socket is gone or refused, i.e. the daemon exited;
+   *  - `silent` — something accepted the connection but did not answer within `timeoutMs`, or failed
+   *    in a way that is not "nobody there". A busy or wedged daemon looks like this, and for "has it
+   *    finished draining" and "is it idle" the only safe reading is *still alive*.
+   */
+  async requestLocal<T>(
+    req: ControlRequest,
+    timeoutMs: number,
+    /** Test seam: a different socket than this machine's control socket. */
+    target: ControlSocketTarget = controlSocketPath(),
+  ): Promise<LocalReply<T>> {
+    const client = new ControlClient({ target });
+    const abort = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        client
+          .request<T>(req, { signal: abort.signal })
+          .then((response): LocalReply<T> => ({ kind: 'answered', response })),
+        new Promise<LocalReply<T>>((resolve) => {
+          timer = setTimeout(() => resolve({ kind: 'silent' }), timeoutMs);
+        }),
+      ]);
+    } catch (err) {
+      return { kind: isNobodyThere(err) ? 'absent' : 'silent' };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      // A request we stopped waiting for must not stay open: a wedged daemon would otherwise cost one
+      // socket per look, for as long as it stays wedged.
+      abort.abort();
     }
   }
 

@@ -111,9 +111,11 @@ import {
   type MachineBackupPhase,
   type MachineBackupRun,
   type MachineBackupStopReason,
+  type MachineRetentionOutcome,
   type MachineWindowSpend,
   type MachineOs,
 } from '../backup/types.js';
+import { readPersistedProofs } from '../backup/proof.js';
 import { isPathSegment } from './paths.js';
 import {
   DEVICE_SETTINGS_SCHEMA_VERSION,
@@ -1371,6 +1373,8 @@ function migrateMachineBackup(
   const seedUploadedBytes = positiveInt(entry['seedUploadedBytes']);
   const windowSpend = migrateWindowSpend(entry['windowSpend'], id, repairs);
   const lastRun = migrateMachineRun(entry['lastRun'], id, repairs);
+  const proofs = readPersistedProofs(entry['proofs']);
+  const lastRetention = migrateRetentionOutcome(entry['lastRetention']);
 
   return {
     id,
@@ -1390,6 +1394,8 @@ function migrateMachineBackup(
     ...(seedUploadedBytes !== undefined ? { seedUploadedBytes } : {}),
     ...(windowSpend !== undefined ? { windowSpend } : {}),
     ...(lastRun !== undefined ? { lastRun } : {}),
+    ...(lastRetention !== undefined ? { lastRetention } : {}),
+    ...(proofs.length > 0 ? { proofs } : {}),
     createdAt: isoOrUndefined(entry['createdAt']) ?? now,
     updatedAt: isoOrUndefined(entry['updatedAt']) ?? now,
   };
@@ -1468,6 +1474,14 @@ function migrateWindowSpend(
     return undefined;
   }
   return { resetAt, bytes };
+}
+
+/** The last retention outcome is a display fact: unreadable means dropped, never a reason to lose a machine. */
+function migrateRetentionOutcome(raw: unknown): MachineRetentionOutcome | undefined {
+  if (!isRecord(raw)) return undefined;
+  const at = isoOrUndefined(raw['at']);
+  if (at === undefined || typeof raw['ok'] !== 'boolean' || typeof raw['message'] !== 'string') return undefined;
+  return { at, ok: raw['ok'], message: raw['message'].slice(0, 500) };
 }
 
 /** A run record is history: anything unreadable in it is dropped, never a reason to lose a machine. */

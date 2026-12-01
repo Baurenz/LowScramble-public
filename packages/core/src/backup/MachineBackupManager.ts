@@ -36,6 +36,7 @@ import {
   type MachineWindowSpend,
 } from './types.js';
 import { normaliseExcludes } from '../vaults/validation.js';
+import { appendProof, buildProof, type RestoreProof, type RestoreProofInput } from './proof.js';
 
 export class MachineBackupNotFoundError extends Error {
   readonly machineId: string;
@@ -363,6 +364,20 @@ export class MachineBackupManager {
   }
 
   /**
+   * Persist the window counter on its own — for a run that was *suspended* at the brake rather than
+   * ended (ADR-0019). There is no run to record yet, but what it spent has to survive a restart for
+   * the same reason a finished run's does: the restart is otherwise the way a braked machine gets
+   * its day's budget a second time.
+   */
+  async recordWindowSpend(id: string, windowSpend: MachineWindowSpend): Promise<void> {
+    await this.#settings.updateDevice((draft) => {
+      const machine = draft.machineBackups.find((m) => m.id === id);
+      if (machine === undefined) return; // machine removed mid-run
+      machine.windowSpend = { ...windowSpend };
+    });
+  }
+
+  /**
    * Record how the last `restic forget` went.
    *
    * Persisted rather than logged because retention is the only thing that decides which days a user
@@ -381,6 +396,27 @@ export class MachineBackupManager {
       if (machine === undefined) return; // machine removed mid-run — nothing to record onto
       machine.lastRetention = { ...outcome };
     });
+  }
+
+  /**
+   * Record one restore-test result against a machine and return what was stored.
+   *
+   * The time is stamped HERE: a reporter cannot backdate a proof to look fresh or post-date one to
+   * look newer than a failure. Validation throws {@link RestoreProofError} naming the field; an
+   * unknown machine throws {@link MachineBackupNotFoundError} (unlike {@link recordRun}, this is a
+   * request from outside, so a typo must be an error, not a silent no-op).
+   */
+  async recordProof(id: string, input: RestoreProofInput, now: Date = new Date()): Promise<RestoreProof> {
+    const proof = buildProof(input, now);
+    let found = false;
+    await this.#settings.updateDevice((draft) => {
+      const machine = draft.machineBackups.find((m) => m.id === id);
+      if (machine === undefined) return;
+      found = true;
+      machine.proofs = appendProof(machine.proofs ?? [], proof);
+    });
+    if (!found) throw new MachineBackupNotFoundError(id);
+    return proof;
   }
 }
 

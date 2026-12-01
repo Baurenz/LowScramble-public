@@ -35,9 +35,10 @@ is the code map only.
 | Work on the CLI | `packages/cli/src/` — **fully implemented**, ~3k lines: `args.ts` (parsing), `run.ts` (every command incl. `--follow`), `format.ts` (tables, `isTerminalPhase`), `connect.ts`, `help.ts`. Not a stub |
 | Work on the daily-upload allowance | `packages/core/src/sync/UploadLedger.ts` (rolling-24 h counter + reservations + `headroom()`), `QuotaHoldStore.ts` (why a pair is held, persisted), `SyncEngine.ts` `#checkQuota` (the `--dry-run` estimate + the ceiling), `daemon.ts` `#choicesFor`/`decideQuotaPlan`/`#holdFor`. Wire shapes: `PairHold`, `SyncPlanInfo`, `UploadQuotaStatus`, `QuotaChoice` in `packages/ipc/src/index.ts` |
 | Work on machine backups (restic restore points) | `packages/core/src/backup/` — `types.ts` (`MachineBackup`, the settled constants, `mergeMachineExcludes`), `ResticRunner.ts` (**every restic argv + the `--json` protocol + exit-code verdicts; read this first**), `MachineBackupManager.ts` (CRUD in `DeviceSettings`, `recordRun` is the only writer of `firstSnapshotAt`). Vault spec: `features/Machine-Restore-Points.md` |
-| Work on the machine-backup executor / the quota brake | `packages/daemon/src/machineBackups.ts` (**the decisions, pure and tested**: `decideQuotaBrake`/`shouldStopForQuota`, `nextMachineRunAt`, `machineHold`, `seedProgressFor`, `captureRestic`), then `daemon.ts` `#startMachineRun`/`#pollQuotaBrake`/`#settleMachineRun`/`#machineTick`. The brake reads Scramble's **account-wide** figure via `#uploadStatus()` and REFUSES to run without it |
-| Auto-detect which daemon mounts a storage device (NAS) | `apps/desktop/electron/storageProbe.ts` — probes conventional mount points via `fs.list`; **an existing-but-empty directory is rejected** (an unmounted mount point looks identical otherwise). ⚠ `apps/desktop`'s `test` script (`scripts/test-renderer.mjs`) runs only the renderer's `src/**/*.test.ts` (esbuild-bundled, `@/` alias resolved) — nothing under `apps/desktop/electron/*.test.ts` runs under `npm test` |
-| Work on auto-update, or cut a release | `apps/desktop/electron/autoUpdate.ts` (**read the module doc first** — why the feed is the PUBLIC MIRROR and not this repo, and the drain-then-swap sequencing), `apps/desktop/electron-builder.yml`'s `publish` block, `scripts/release.sh` (`npm run release -- <version>`). This repo has **no** release workflow on purpose: it structurally cannot publish |
+| Work on restore proofs ("was this restore point ever TESTED?") | `packages/core/src/backup/proof.ts` (**pure: tiers readable<restored<booted<drilled, budgets, `buildProof` (daemon stamps `at`), `summariseProofs` (fresh/stale/failed/untested), read the module doc first**), `MachineBackupManager.recordProof`, control op `backup.proof` (`handler.ts` `restoreProofReport` allowlist → `Daemon.recordMachineProof`), status field `MachineBackupStatus.proof` (absent = older daemon = unknown, never green), CLI `lowscramble proof` + `verify --record [--record-to <tailnet-ip>]` (`verify.ts`, `run.ts` `recordProof`; token `$SCRAMBLESYNC_RECORD_TOKEN`), UI `apps/desktop/src/lib/proofLine.ts`. Plan: vault `features/Restore-Proof-Plan.md` |
+| Work on the machine-backup executor / the quota brake | `packages/daemon/src/machineBackups.ts` (**the decisions, pure and tested**: `decideQuotaBrake`/`shouldStopForQuota`, `nextMachineRunAt`, `machineHold`, `seedProgressFor`, `failedRunLogTail` — restic's last lines of a FAILED run reach the daemon log at warn, status frames dropped, `captureRestic`), then `daemon.ts` `#startMachineRun`/`#pollQuotaBrake`/`#settleMachineRun`/`#machineTick`. The brake reads Scramble's **account-wide** figure via `#uploadStatus()` and REFUSES to run without it |
+| Auto-detect which daemon mounts a storage device (NAS) | `apps/desktop/electron/storageProbe.ts` — probes conventional mount points via `fs.list`; **an existing-but-empty directory is rejected** (an unmounted mount point looks identical otherwise). ⚠ `apps/desktop`'s `test` script (`scripts/test-renderer.mjs`) runs the renderer's `src/**/*.test.ts` (esbuild-bundled, `@/` alias resolved) plus an explicit ALLOWLIST of pure electron tests (`PURE_ELECTRON_TESTS`: `updateGate.test.ts`, `updateRelaunch.test.ts`) — every other `apps/desktop/electron/*.test.ts` imports `electron` and does NOT run under `npm test`; a new pure one has to be added to that list (and to `tsconfig.test.json`) by hand |
+| Work on auto-update, or cut a release | `apps/desktop/electron/autoUpdate.ts` (**read the module doc first** — why the feed is the PUBLIC MIRROR and not this repo, the drain-then-swap sequencing, and the unattended "install at a quiet moment" mode), `updateGate.ts` (**pure**: is now a good moment — nothing transferring on THIS machine's daemon, nobody at the window), `updateRelaunch.ts` (Windows: bring the app back after a silent install through the logon task, no UAC prompt), `DaemonBridge.requestLocal` in `daemon.ts` (a bounded request to the LOCAL daemon whatever the window is connected to), `apps/desktop/electron-builder.yml`'s `publish` block, `scripts/release.sh` (`npm run release -- <version>`). This repo has **no** release workflow on purpose: it structurally cannot publish |
 | Make a device setting settable over the control API | `DeviceSettingsPatch` in `packages/ipc/src/index.ts`, then `SETTINGS_PATCH_FIELDS` + `settingsPatch()` in `packages/daemon/src/handler.ts`, `Daemon.patchSettings` in `daemon.ts`, `DEVICE_SETTINGS_FIELDS` + `deviceSettingsPatch()` in `apps/desktop/electron/validate.ts`, and `SETTINGS_KEYS` in `packages/cli/src/args.ts`. **All five, or the field is not settable** — see the invariant below |
 | Work on the desktop GUI (stub) | `apps/desktop/electron/main.ts` (hardened `webPreferences`), `preload.ts` (contextBridge — currently commented-out TODO). No build tooling wired up yet |
 | Understand what a version number means here | `scripts/build-stamp.mjs` (writes the gitignored `build-stamp.json`: commit sha + build time), `packages/daemon/src/version.ts` (reads version + stamp off the artefact at runtime — **never a literal**), `BuildStamp`/`DaemonStatus.build` in `packages/ipc/src/index.ts`, `parseBuildStamp`/`shortCommit` in `packages/ipc/src/guards.ts`, `apps/desktop/electron/buildStamp.ts` (the app's OWN stamp), `apps/desktop/src/components/primitives/VersionTag.tsx` (the hover) |
@@ -208,6 +209,26 @@ apps/
   only.** The package is CommonJS with no statically analysable named exports and this workspace is
   `"type": "module"`, so Node's ESM loader cannot provide the named binding — `tsc` and
   `electron-vite build` both stay green. Default-import + destructure.
+- **An app update restarts THIS machine's daemon in every connection mode — so the updater talks to
+  the local socket, never to `bridge.request`.** `main.ts` starts a local daemon unconditionally and
+  force-stops it on quit; `bridge.request` follows whatever the window is connected to. Judging or
+  draining through it while the window is on another device would read that device's transfers (or
+  nothing, when disconnected) and then `taskkill /F` a local machine backup. `DaemonBridge.requestLocal`
+  returns `answered | absent | silent` and only `absent` ("no process is listening": ENOENT /
+  ECONNREFUSED / ECONNRESET / EPIPE) counts as exited — a daemon that accepts the connection and does
+  not answer is busy or wedged, i.e. alive.
+- **An unattended Windows update comes back through the logon Scheduled Task, started by a helper
+  that WMI parents** (`updateRelaunch.ts`). NSIS's own relaunch is unelevated and raises UAC for the
+  `requireAdministrator` exe, with nobody there to click. A helper spawned straight from the app is its
+  descendant: the installer's close-the-app step can reap it, and — worse — Task Scheduler keeps the
+  task "running" while anything in its job lives, so the helper's own `schtasks /Run` hits the task's
+  `IgnoreNew` policy and does nothing. `Win32_Process.Create` makes `WmiPrvSE.exe` the parent. The
+  helper waits for the installer to APPEAR before it waits for it to finish. **Unverified end to end:**
+  no real silent NSIS update has run yet.
+- **`quitAndInstall()` returning is not "installed".** The daemon was drained and its supervisor
+  latched before it; if the installer never takes over, `autoUpdate.ts` restarts the local daemon after
+  60 s (`#recoverFromStalledInstall`). Any failure past the drain (helper cannot start, stall) restarts the daemon and re-takes the single-instance lock; an unattended Windows install is only allowed while the logon task exists (no `--force-run` fallback — it would raise an unanswerable UAC prompt), and a daemon this app did not start is never drained. One unattended attempt per version per day is persisted
+  (`update-prefs.json`) so an installer that exits 0 without replacing the app cannot loop.
 
 - A vault's crypt `password2` (salt) is **derived from the vault id**, not random — so a
   `ciphertext-only` device can be unlocked with the passphrase alone. Consequence: on such a
@@ -380,6 +401,20 @@ apps/
   it nightly, and none of them is a failure. The corollary is the hard one — **no snapshot exists
   until a run COMPLETES**, so `MachineBackupStatus.protection` is `firstSnapshotAt`-based and never a
   byte percentage. `seed` is the estimate, labelled as one.
+- **…but stopping is NOT free for a seed, so the quota brake SUSPENDS (ADR-0019, 2026-11-15).** No
+  snapshot = no parent = the next run re-reads everything stored (125 GB ≈ 7.7 h over sshfs; the
+  1.69 TB NAS never finished). On POSIX `#brakeRun` freezes restic (`SIGSTOP`, `RESTIC_CAN_SUSPEND`)
+  and `#resumeTick` wakes it when `decideResume` — the START GATE under another name — says a new
+  run could start (reset, burst window, ≥ `MIN_RESUME_SPENDABLE_BYTES`). Rules that only make sense
+  together: a suspended run keeps its `#machineRuns` entry but is absent from
+  `#machineBackupActive()` (other machines and restores take their turn; it is never woken while
+  one runs); it is charged to the window counter AT suspension and gets a fresh `BrakeWindow` when
+  woken (another machine's uploads meanwhile are not its spending; `chargedInParts` keeps restic's
+  whole-run summary from being charged twice); on the wire it is exactly a stopped braked run
+  (`hold: waiting-for-quota`, a terminal `stopped` frame, later frames dropped) so no client learns
+  a new state; `stop()` sends `SIGCONT` before `SIGINT` or restic would sit out the grace and be
+  killed with its lock; bounded by `MAX_SUSPEND_MS` (36 h), then a real stop. Windows cannot
+  suspend and stops as before. A daemon restart or reboot still ends the run.
 - **The daemon computes a hold's `choices`; a client renders exactly that list.** `decideQuotaPlan`
   re-runs `#choicesFor` before acting, so what is advertised and what is enforced are one function
   call and cannot drift. A CLI hard-coding `--choice daily` against a two-way pair gets

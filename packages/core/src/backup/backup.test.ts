@@ -1607,3 +1607,38 @@ void test('image argv refuses a bad device, disk, partition, runId or prefix —
     assert.throws(() => buildImageArgs({ device: '/dev/sda1', disk: 'sda', partition: 1, prefix: [entry] }), field('prefix'));
   }
 });
+
+void test('recordProof stamps the time itself, survives a reload, and refuses what it cannot vouch for', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lowscramble-proof-cfg-'));
+  managerRoots.push(root);
+  const open = async (): Promise<MachineBackupManager> =>
+    new MachineBackupManager({ settings: await SettingsStore.open({ root, logger: () => undefined }) });
+  const first = await open();
+  const machine = await first.create({ displayName: 'W', os: 'linux', sourcePaths: [ABS('w')] });
+
+  const at = new Date('2026-11-16T10:00:00.000Z');
+  const stored = await first.recordProof(
+    machine.id,
+    { tier: 'restored', ok: true, snapshotId: 'a1b2c3d4e5f60718', message: '3 files byte-exact' },
+    at,
+  );
+  assert.equal(stored.at, at.toISOString());
+
+  // A failure and a retention outcome written beside it must come back too (the loader used to
+  // rebuild the machine from an allowlist that had never heard of `lastRetention`).
+  await first.recordProof(machine.id, { tier: 'booted', ok: false, message: 'no login prompt' }, new Date('2026-11-16T11:00:00.000Z'));
+  await first.recordRetention(machine.id, { at: '2026-11-16T09:00:00.000Z', ok: false, message: 'locked' });
+
+  const second = await open();
+  const reloaded = second.require(machine.id);
+  assert.equal(reloaded.proofs?.length, 2);
+  assert.deepEqual(reloaded.proofs?.map((p) => [p.tier, p.ok]), [['restored', true], ['booted', false]]);
+  assert.deepEqual(reloaded.lastRetention, { at: '2026-11-16T09:00:00.000Z', ok: false, message: 'locked' });
+
+  await assert.rejects(() => first.recordProof('ghost', { tier: 'readable', ok: false, message: 'x' }), MachineBackupNotFoundError);
+  await assert.rejects(
+    () => first.recordProof(machine.id, { tier: 'readable', ok: true, message: 'x' }),
+    /restore point/,
+  );
+  assert.equal(second.require(machine.id).proofs?.length, 2, 'a refused proof must not be stored');
+});

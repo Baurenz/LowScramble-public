@@ -37,7 +37,9 @@ import type {
   MachineBackupExecutor,
   MachineBackupPatch,
   MachineOs,
+  ProofTier,
   QuotaChoice,
+  RestoreProofReport,
   VaultCreateInput,
   VaultPatch,
 } from '@lowscramble/ipc';
@@ -85,6 +87,7 @@ export const CONTROL_OPS = [
   'backup.list',
   'backup.create',
   'backup.update',
+  'backup.proof',
   'backup.remove',
   'backup.now',
   'backup.cancel',
@@ -141,6 +144,8 @@ const MUTATING_OPS = new Set<ControlOp>([
   'direct.sync.resync',
   'backup.create',
   'backup.update',
+  // Writes the machine record; serialised so two reporters cannot interleave their appends.
+  'backup.proof',
   'backup.remove',
   // `backup.now` writes the run record and spends real upload allowance; `backup.cancel` must not
   // interleave with the `backup.now` that started the run it is trying to stop.
@@ -467,6 +472,14 @@ async function dispatch(ports: DaemonPorts, request: ControlRequest): Promise<un
         machine: await ports.updateMachineBackup(
           str(request.machineId, 'machineId', MAX_ID_CHARS),
           machineBackupPatch(request.patch),
+        ),
+      };
+
+    case 'backup.proof':
+      return {
+        proof: await ports.recordMachineProof(
+          str(request.machineId, 'machineId', MAX_ID_CHARS),
+          restoreProofReport(request.proof),
         ),
       };
 
@@ -1000,6 +1013,47 @@ function machineBackupPatch(value: unknown): MachineBackupPatch {
     ...(burstReserveBytes !== undefined ? { burstReserveBytes } : {}),
     ...(retention !== undefined ? { retention } : {}),
     ...(executor !== undefined ? { executor } : {}),
+  };
+}
+
+const PROOF_TIERS: readonly ProofTier[] = ['readable', 'restored', 'booted', 'drilled'];
+const PROOF_REPORT_FIELDS = new Set(['tier', 'ok', 'snapshotId', 'message', 'reporter']);
+const MAX_PROOF_MESSAGE_INPUT_CHARS = 2_000;
+
+/**
+ * A restore-test report. Field by field from an allowlist, and an unknown field is REFUSED by name:
+ * dropping it silently would tell the reporter `ok` for something that was never recorded (the same
+ * trap `settings.set` once had). Deliberately has no `at`: the daemon stamps the time, so a reporter
+ * cannot backdate a result to look fresh. Length caps here are only a bound on what is read; the
+ * core flattens control characters and caps what is stored.
+ */
+function restoreProofReport(value: unknown): RestoreProofReport {
+  const raw = obj(value, 'proof');
+  for (const key of Object.keys(raw)) {
+    if (!PROOF_REPORT_FIELDS.has(key)) throw new ControlError('bad_request', `proof.${key} is not a known field`);
+  }
+  const tier = raw['tier'];
+  if (typeof tier !== 'string' || !PROOF_TIERS.includes(tier as ProofTier)) {
+    throw new ControlError('bad_request', `proof.tier must be one of ${PROOF_TIERS.join('|')}`);
+  }
+  const ok = bool(raw['ok'], 'proof.ok');
+  if (typeof raw['message'] !== 'string' || raw['message'].trim().length === 0) {
+    throw new ControlError('bad_request', 'proof.message must be a non-empty string');
+  }
+  if (raw['message'].length > MAX_PROOF_MESSAGE_INPUT_CHARS) {
+    throw new ControlError('bad_request', 'proof.message is too long');
+  }
+  const snapshotId = optStr(raw['snapshotId'], 'proof.snapshotId', 64);
+  if (ok && snapshotId === undefined) {
+    throw new ControlError('bad_request', 'a passing proof must name the restore point it tested (proof.snapshotId)');
+  }
+  const reporter = optStr(raw['reporter'], 'proof.reporter', 200);
+  return {
+    tier: tier as ProofTier,
+    ok,
+    message: raw['message'],
+    ...(snapshotId !== undefined ? { snapshotId } : {}),
+    ...(reporter !== undefined ? { reporter } : {}),
   };
 }
 

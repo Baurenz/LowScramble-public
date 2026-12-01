@@ -45,12 +45,22 @@ export class ControlClient {
     return { host: 'localhost', ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) };
   }
 
-  async request<T = unknown>(req: ControlRequest): Promise<ControlResponse<T>> {
+  /**
+   * `options.signal` aborts the in-flight request (the socket is destroyed and the promise rejects
+   * with an `AbortError`). There is deliberately still no timeout of our own — callers that bound a
+   * request race it and abort it, so a daemon that accepts and never answers cannot strand one open
+   * socket per attempt.
+   */
+  async request<T = unknown>(
+    req: ControlRequest,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ControlResponse<T>> {
     const payload = JSON.stringify(req);
     return new Promise<ControlResponse<T>>((resolve, reject) => {
       const r = httpRequest(
         {
           ...this.connectionOptions(),
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
           path: `${API}/control`,
           method: 'POST',
           headers: {

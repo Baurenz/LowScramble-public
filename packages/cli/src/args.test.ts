@@ -261,3 +261,18 @@ test('daemon error codes map to stable exit codes', () => {
   }
   assert.equal(EXIT_UNREACHABLE, 3);
 });
+
+// ── proof / verify --record ──────────────────────────────────────────────────
+
+test('proof needs a tier, a verdict and a message — and refuses a verdict of both kinds', () => {
+  const p = plan(['proof', 'lowstudio', '--tier', 'booted', '--pass', '--snapshot', 'a1b2c3d4', '--message', 'reached login']);
+  assert.equal(p.kind, 'proof');
+  assert.ok(p.kind === 'proof' && p.ok && p.tier === 'booted' && p.snapshotId === 'a1b2c3d4');
+  usageError(['proof', 'lowstudio', '--tier', 'booted', '--message', 'x']);
+  usageError(['proof', 'lowstudio', '--tier', 'booted', '--pass', '--fail', '--message', 'x']);
+  usageError(['proof', 'lowstudio', '--tier', 'perfect', '--pass', '--message', 'x']);
+});
+
+test('verify --record-to takes only a tailnet address', () => {
+  usageError(['verify', 'lowstudio', '--passphrase-file', '/p', '--record', '--record-to', '8.8.8.8']);
+});

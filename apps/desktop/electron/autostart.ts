@@ -64,7 +64,7 @@ function desktopFileContents(): string {
 // UAC click that created the task (this process is elevated, so it can). Interactive token, so the
 // tray icon lands on the user's own desktop (a service would not — see CODEBASE.md "drive-letter").
 
-const WIN_TASK_NAME = 'LowScramble';
+export const WIN_TASK_NAME = 'LowScramble';
 const WIN_MARKER = 'autostart-initialised';
 
 function xmlEscape(s: string): string {
@@ -126,7 +126,8 @@ function schtasks(args: string[]): boolean {
   }
 }
 
-function windowsTaskExists(): boolean {
+/** Whether the logon task is registered — also what an unattended update relaunches through. */
+export function windowsTaskExists(): boolean {
   return schtasks(['/Query', '/TN', WIN_TASK_NAME]);
 }
 

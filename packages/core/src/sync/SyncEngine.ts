@@ -163,6 +163,15 @@ export interface QuotaGate {
   reserve?: (pairId: string, bytes: number) => void;
   /** Release the promise. Called on **every** settlement, including failures. */
   release?: (pairId: string) => void;
+  /**
+   * The pre-flight let a real (non-dry) run through. `staged` is true for a byte-budgeted slice.
+   *
+   * A stored refusal is a statement about an earlier moment ("0.0 GB of today's plan is left"). Once
+   * a run has actually cleared the gate that statement is false, whatever happens to the run next —
+   * and waiting for the run to FINISH before dropping it left a refusal on screen for four days
+   * (2026-11-12 → 16) while every later run died on Scramble 500s and so never "finished".
+   */
+  passed?: (pairId: string, staged: boolean) => void;
 }
 
 /**
@@ -669,6 +678,8 @@ export class SyncEngine {
       this.#pump();
       return;
     }
+
+    if (!job.dryRun) this.#quota?.passed?.(record.pairId, job.budgetBytes !== undefined);
 
     const accumulator = new RunLogAccumulator();
     const run = this.#runner({ binary: this.#opts.rclonePath, args, env: target.env }, (line) => {

@@ -621,6 +621,39 @@ export interface RestoreRunInfo {
 }
 
 /** One machine, with everything a client needs to render its card. */
+/** What a restore test proved, lowest rung first. See core's `backup/proof.ts` for the rules. */
+export type ProofTier = 'readable' | 'restored' | 'booted' | 'drilled';
+
+/** `untested` — nothing passed or failed yet · `fresh` — inside budget · `stale` — past it · `failed` — an open failure. */
+export type ProofState = 'untested' | 'fresh' | 'stale' | 'failed';
+
+export interface RestoreProofSummary {
+  state: ProofState;
+  /** Highest tier with a passing result. Absent while `untested`, or when only failures exist. */
+  tier?: ProofTier;
+  /** ISO 8601 — when that result ran (stamped by the daemon that recorded it). */
+  provenAt?: string;
+  /** The restore point it was about. */
+  snapshotId?: string;
+  /** Restore points taken after the proven one: above zero reads "proven on an older point". */
+  newerPoints?: number;
+  ageDays?: number;
+  /** The failure that is still open, when `state` is `failed`. */
+  failure?: { tier: ProofTier; at: string; message: string };
+}
+
+/** One test result a client reports. The daemon stamps the time; nothing here can set it. */
+export interface RestoreProofReport {
+  tier: ProofTier;
+  ok: boolean;
+  /** Required when `ok`: the restore point that was tested (8–64 lowercase hex). */
+  snapshotId?: string;
+  /** One line for display (control characters are flattened, 300 characters at most). */
+  message: string;
+  /** Who ran the test; informational and self-reported. */
+  reporter?: string;
+}
+
 export interface MachineBackupStatus extends MachineBackupInfo {
   /** Hostname of the daemon that actually runs restic for this machine. */
   executedBy: string;
@@ -651,6 +684,11 @@ export interface MachineBackupStatus extends MachineBackupInfo {
    * surfaced nowhere. Not a `hold`: nothing needs to stop and nobody must act.
    */
   lastRetention?: { at: string; ok: boolean; message: string };
+  /**
+   * Was a restore point of this machine ever TESTED, and how recently? Absent on an older daemon —
+   * a client must read that as "unknown", never as "untested" and never as green.
+   */
+  proof?: RestoreProofSummary;
   hold?: MachineBackupHold;
   /** Epoch ms of the next scheduled attempt, when one exists. */
   nextRunAt?: number;
@@ -1005,6 +1043,12 @@ export type ControlRequest =
   /** Also the pause switch: `patch.enabled`. See {@link MachineBackupInfo.enabled}. */
   | { op: 'backup.update'; machineId: string; patch: MachineBackupPatch }
   /**
+   * Record that a restore point of this machine was tested (or that a test failed) — what the card's
+   * "tested" line is made of. Sent by `lowscramble verify --record` from whichever host did the test,
+   * to the daemon that owns the machine. Same trust level as `settings.set`: the bearer token.
+   */
+  | { op: 'backup.proof'; machineId: string; proof: RestoreProofReport }
+  /**
    * Forget the machine's configuration. **The restic repository is left intact** — its snapshots
    * are the only thing that can bring the machine back, so removing a row from a list must never
    * destroy them. Deleting a repository is a separate, explicit act.
@@ -1126,6 +1170,7 @@ export interface ControlResultMap {
   'backup.list': { machines: MachineBackupStatus[] };
   'backup.create': { machine: MachineBackupInfo };
   'backup.update': { machine: MachineBackupInfo };
+  'backup.proof': { proof: RestoreProofSummary };
   'backup.remove': { ok: true };
   'backup.now': { runId: string };
   'backup.cancel': { cancelled: boolean };

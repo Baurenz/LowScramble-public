@@ -21,9 +21,12 @@ import {
   BLIND_TICK_BYTES,
   DAILY_INTERVAL_MS,
   MACHINE_BACKOFF_MS,
+  MAX_SUSPEND_MS,
   MAX_UNREADABLE_QUOTA_TICKS,
+  MIN_RESUME_SPENDABLE_BYTES,
   MIN_UNREADABLE_QUOTA_TICKS,
   QUOTA_UNREADABLE_STOPPED_TEXT,
+  QUOTA_UNREADABLE_SUSPENDED_TEXT,
   RESUME_AFTER_STOP_MS,
   accountRemainingBytes,
   advanceBrakeWindow,
@@ -35,18 +38,24 @@ import {
   currentWindowSpend,
   decideBrakeTick,
   decideQuotaBrake,
+  decideResume,
   inBurstWindow,
   machineBackoffMs,
   machineHold,
   nextMachineRunAt,
+  observedWindowSpend,
   quotaResumeAt,
   resolveResticBinary,
   resticPasswordFile,
   runMessageFor,
+  failedRunLogTail,
+  FAILED_RUN_LOG_LINES,
   seedProgressFor,
   shouldStopForQuota,
   stopCauseFor,
+  suspendPlan,
   unreadableTickLimit,
+  windowAfterCharge,
   windowSpentBytes,
   type BrakeWindow,
   type MachineRunState,
@@ -261,6 +270,29 @@ void test('a run stopped because the figure went dark does not claim the allowan
   // A leftover cause on a run that ended some other way must not rewrite that run's message.
   assert.equal(runMessageFor({ message: 'boom', brakeCause: 'quota-unreadable' }), 'boom');
   assert.equal(runMessageFor({ message: 'Stopped.', stopped: 'user', brakeCause: 'quota-unreadable' }), 'Stopped.');
+});
+
+void test('a failed run keeps restic\'s own last words; a stopped or successful one does not', () => {
+  const status = '{"message_type":"status","percent_done":0.4}';
+  const fatal = 'Fatal: unable to save snapshot: context canceled';
+  const logTail = [status, 'error: first thing', status, '', fatal];
+
+  const failed = failedRunLogTail({ ok: false, signal: null, logTail });
+  assert.deepEqual(failed, { lines: ['error: first thing', fatal] });
+
+  // The signal restic died of is part of the story (SIGINT/SIGTERM is what "context canceled" means).
+  assert.equal(failedRunLogTail({ ok: false, signal: 'SIGTERM', logTail })?.signal, 'SIGTERM');
+
+  // Routine outcomes record nothing: the brake, the pause switch and shutdown are not failures.
+  assert.equal(failedRunLogTail({ ok: false, stopped: 'quota-brake', logTail }), undefined);
+  assert.equal(failedRunLogTail({ ok: true, logTail }), undefined);
+
+  // Bounded: the newest lines win, and a runaway line is cut.
+  const many = Array.from({ length: FAILED_RUN_LOG_LINES + 20 }, (_, i) => `line ${i}`);
+  const bounded = failedRunLogTail({ ok: false, logTail: [...many, 'x'.repeat(5_000)] });
+  assert.equal(bounded?.lines.length, FAILED_RUN_LOG_LINES);
+  assert.equal(bounded?.lines[0], 'line 21');
+  assert.ok((bounded?.lines.at(-1)?.length ?? 0) < 1_000);
 });
 
 void test('a figure that never moves is not a readable tick, however fresh it claims to be', () => {
@@ -953,4 +985,225 @@ void test('the restic binary: env override, then the setting, then PATH', () => 
     resolveResticBinary({ resticPath: '/opt/restic' }, { SCRAMBLESYNC_RESTIC_PATH: '/tmp/restic' }),
     '/tmp/restic',
   );
+});
+
+// ── suspending a braked run instead of stopping it (ADR-0019, 2026-11-15) ────────────────────
+//
+// Laurenz: "Ja, pausieren". The NAS is 1.69 TB; a run stopped at the day's budget commits no
+// snapshot, so the next one re-reads everything already stored before it reaches new data, and past
+// a few hundred GB that re-read alone outlasts the day. A suspended run keeps its place.
+
+void test('a run braked at its budget is shown as waiting until its burst window opens', () => {
+  const plan = suspendPlan({ cause: 'budget-spent', machine: BURST, resetAt: RESET_AT, now: DAYTIME });
+  assert.equal(plan.until, RESET_AT - 45 * MIN);
+  // The same hold a stopped run gets: to a client it is one situation, and no wire type changes.
+  assert.deepEqual(plan.hold, { kind: 'waiting-for-quota', until: RESET_AT - 45 * MIN, cause: 'budget-spent' });
+});
+
+void test('without a burst window a suspended run waits for the reset itself', () => {
+  const plan = suspendPlan({ cause: 'reserve-reached', machine: MACHINE, resetAt: RESET_AT, now: DAYTIME });
+  assert.deepEqual(plan, {
+    until: RESET_AT,
+    hold: { kind: 'waiting-for-quota', until: RESET_AT, cause: 'reserve-reached' },
+  });
+});
+
+void test('a guessed reset time never opens a burst window for a suspended run', () => {
+  // The ledger's rolling estimate can be hours off the server's reset; a burst timed against it
+  // would wake the run in the middle of the day with only the 2 GiB floor to stop it.
+  const plan = suspendPlan({
+    cause: 'budget-spent',
+    machine: BURST,
+    resetAt: RESET_AT,
+    now: DAYTIME,
+    resetKnown: false,
+  });
+  assert.equal(plan.until, RESET_AT);
+});
+
+void test('a run braked in the last minute of a window is looked at again shortly, not in a day', () => {
+  const now = RESET_AT + 20_000;
+  const plan = suspendPlan({ cause: 'reserve-reached', machine: BURST, resetAt: RESET_AT, now });
+  assert.equal(plan.until, now + RESUME_AFTER_STOP_MS);
+});
+
+void test('a run suspended because the figure went dark says it is paused, not stopped', () => {
+  const plan = suspendPlan({ cause: 'quota-unreadable', machine: BURST, resetAt: RESET_AT, now: DAYTIME });
+  assert.equal(plan.until, DAYTIME + RESUME_AFTER_STOP_MS);
+  assert.deepEqual(plan.hold, { kind: 'quota-unreadable', message: QUOTA_UNREADABLE_SUSPENDED_TEXT });
+  // The stopped wording promises a restart from what is uploaded; this run kept its place.
+  assert.notEqual(QUOTA_UNREADABLE_SUSPENDED_TEXT, QUOTA_UNREADABLE_STOPPED_TEXT);
+  assert.match(QUOTA_UNREADABLE_SUSPENDED_TEXT, /paused/);
+});
+
+void test('a suspended run stays asleep while its budget for this window is spent', () => {
+  // Braked at the line: 35 GB charged, 35 GB still on the account. The account has room; the
+  // machine does not — waking it here is the double spend the window counter exists to prevent.
+  const verdict = decideResume({
+    quota: quota({ ...REAL_CAP, usedBytes: 35e9 }),
+    machine: BURST,
+    spentThisWindowBytes: 35e9,
+    now: DAYTIME,
+    suspendedAt: DAYTIME - 10 * MIN,
+  });
+  assert.deepEqual(verdict, {
+    kind: 'wait',
+    until: RESET_AT - 45 * MIN,
+    hold: { kind: 'waiting-for-quota', until: RESET_AT - 45 * MIN, cause: 'budget-spent' },
+  });
+});
+
+void test('a suspended run is woken when its burst window opens, down to the burst floor', () => {
+  // "Shortly before the reset the rest may be pushed out to the limit" — for a sleeping run too.
+  const verdict = decideResume({
+    quota: quota({ ...REAL_CAP, usedBytes: 40e9 }),
+    machine: BURST,
+    spentThisWindowBytes: 35e9,
+    now: IN_BURST,
+    suspendedAt: DAYTIME,
+  });
+  assert.equal(verdict.kind, 'resume');
+  if (verdict.kind !== 'resume') return;
+  assert.equal(verdict.brake.mode, 'burst');
+  assert.equal(verdict.brake.stopAtBytes, 2 * GB);
+  assert.equal(verdict.brake.spendableBytes, 30e9 - 2 * GB);
+  // The window starts at the account's figure NOW: the 5 GB another machine uploaded while this one
+  // slept (35 → 40 used) is not this run's spending.
+  assert.deepEqual(verdict.window, { resetAt: RESET_AT, startRemainingBytes: 30e9, spentBeforeBytes: 35e9 });
+});
+
+void test('after the reset a suspended run is woken with the new window\'s full budget', () => {
+  const nextReset = RESET_AT + 24 * 60 * MIN;
+  const now = RESET_AT + 30_000;
+  // What it spent yesterday is over with yesterday — `windowSpentBytes` is what the daemon passes.
+  const spent = windowSpentBytes({ resetAt: RESET_AT, bytes: 35e9 }, { resetAt: nextReset, now });
+  assert.equal(spent, 0);
+  const verdict = decideResume({
+    quota: quota({ ...REAL_CAP, usedBytes: 0, nextResetAt: nextReset }),
+    machine: BURST,
+    spentThisWindowBytes: spent,
+    now,
+    suspendedAt: DAYTIME,
+  });
+  assert.equal(verdict.kind, 'resume');
+  if (verdict.kind !== 'resume') return;
+  assert.equal(verdict.brake.mode, 'normal');
+  assert.equal(verdict.brake.spendableBytes, 35e9);
+  assert.equal(verdict.brake.stopAtBytes, 35e9);
+  assert.deepEqual(verdict.window, { resetAt: nextReset, startRemainingBytes: 70e9, spentBeforeBytes: 0 });
+});
+
+void test('a suspended run is not woken blind', () => {
+  const verdict = decideResume({
+    quota: quota({ ...REAL_CAP, source: 'device-estimate' }),
+    machine: BURST,
+    spentThisWindowBytes: 0,
+    now: DAYTIME,
+    suspendedAt: DAYTIME - 10 * MIN,
+  });
+  assert.deepEqual(verdict, {
+    kind: 'wait',
+    until: DAYTIME + RESUME_AFTER_STOP_MS,
+    hold: { kind: 'quota-unreadable', message: QUOTA_UNREADABLE_SUSPENDED_TEXT },
+  });
+});
+
+void test('a sliver of allowance does not wake a suspended run — the brake must not chase itself', () => {
+  // 0.4 GB of budget left: woken, it would be back at its line within the minute, having uploaded
+  // whatever restic sends between two polls. Round after round, with nothing counting the rounds.
+  const sliver = decideResume({
+    quota: quota({ ...REAL_CAP, usedBytes: 34.6e9 }),
+    machine: BURST,
+    spentThisWindowBytes: 34.6e9,
+    now: DAYTIME,
+    suspendedAt: DAYTIME - MIN,
+  });
+  assert.equal(sliver.kind, 'wait');
+  if (sliver.kind !== 'wait') return;
+  assert.equal(sliver.until, RESET_AT - 45 * MIN);
+  assert.deepEqual(sliver.hold, { kind: 'waiting-for-quota', until: RESET_AT - 45 * MIN, cause: 'budget-spent' });
+
+  // Inside the burst window with half a GB above the floor: the next thing that helps is the reset.
+  const lateSliver = decideResume({
+    quota: quota({ ...REAL_CAP, usedBytes: 70e9 - 2 * GB - 0.5e9 }),
+    machine: BURST,
+    spentThisWindowBytes: 35e9,
+    now: IN_BURST,
+    suspendedAt: DAYTIME,
+  });
+  assert.equal(lateSliver.kind, 'wait');
+  if (lateSliver.kind !== 'wait') return;
+  assert.equal(lateSliver.until, RESET_AT);
+  assert.equal(lateSliver.hold.kind, 'waiting-for-quota');
+  if (lateSliver.hold.kind !== 'waiting-for-quota') return;
+  assert.equal(lateSliver.hold.cause, 'reserve-reached');
+
+  // Exactly the floor is enough.
+  const enough = decideResume({
+    quota: quota({ ...REAL_CAP, usedBytes: 35e9 - MIN_RESUME_SPENDABLE_BYTES }),
+    machine: BURST,
+    spentThisWindowBytes: 35e9 - MIN_RESUME_SPENDABLE_BYTES,
+    now: DAYTIME,
+    suspendedAt: DAYTIME - MIN,
+  });
+  assert.equal(enough.kind, 'resume');
+});
+
+void test('a run suspended for longer than a day and a half is stopped for real', () => {
+  const base = {
+    quota: quota({ ...REAL_CAP, source: 'device-estimate' as const }),
+    machine: BURST,
+    spentThisWindowBytes: 0,
+    now: DAYTIME,
+  };
+  assert.equal(decideResume({ ...base, suspendedAt: DAYTIME - MAX_SUSPEND_MS + 1 }).kind, 'wait');
+  assert.deepEqual(decideResume({ ...base, suspendedAt: DAYTIME - MAX_SUSPEND_MS }), { kind: 'give-up' });
+  // …even when it could be woken: a process frozen that long has outlived what was tested.
+  assert.deepEqual(
+    decideResume({ ...base, quota: quota(REAL_CAP), suspendedAt: DAYTIME - MAX_SUSPEND_MS - MIN }),
+    { kind: 'give-up' },
+  );
+});
+
+void test('what a run spent is charged once: at suspension, and never again when it ends', () => {
+  // The whole life of a braked NAS night, in the counter's own arithmetic. `chargeWindowSpend`
+  // ADDS, so charging at suspension and again at the end would hand the machine's spending to the
+  // window twice — and a machine that looks twice as spent is held a day for nothing.
+  const now = DAYTIME;
+  // Started with 70 GB on the account, nothing spent; braked when the account was down to 35.
+  let window: BrakeWindow = { resetAt: RESET_AT, startRemainingBytes: 70e9, spentBeforeBytes: 0 };
+  assert.equal(observedWindowSpend(window, 35e9), 35e9);
+  let counter = chargeWindowSpend(undefined, { bytes: observedWindowSpend(window, 35e9), resetAt: RESET_AT, now });
+  assert.equal(counter.bytes, 35e9);
+  window = windowAfterCharge(window, 35e9);
+  assert.deepEqual(window, { resetAt: RESET_AT, startRemainingBytes: 35e9, spentBeforeBytes: 35e9 });
+
+  // Stopped while it sleeps (a restart, the user): nothing further to charge, however far another
+  // machine pulled the account down meanwhile — no reading was taken for THIS run after the charge.
+  assert.equal(observedWindowSpend(window, undefined), 0);
+
+  // Woken in the burst window instead: the gate hands it a window that starts at the figure now.
+  const woken = decideResume({
+    quota: quota({ ...REAL_CAP, usedBytes: 41e9 }),
+    machine: BURST,
+    spentThisWindowBytes: windowSpentBytes(counter, { resetAt: RESET_AT, now: IN_BURST }),
+    now: IN_BURST,
+    suspendedAt: now,
+  });
+  assert.equal(woken.kind, 'resume');
+  if (woken.kind !== 'resume') return;
+  // It then uploads 20 GB and finishes: exactly those 20 GB are added. Not the 6 GB the other
+  // machine sent while this one slept (35 → 41 used), and not the first 35 GB again.
+  const spentAfterWake = observedWindowSpend(woken.window, 29e9 - 20e9);
+  assert.equal(spentAfterWake, 20e9);
+  counter = chargeWindowSpend(counter, { bytes: spentAfterWake, resetAt: RESET_AT, now: IN_BURST });
+  assert.equal(counter.bytes, 55e9);
+});
+
+void test('a run with no reading yet has spent nothing that could be charged', () => {
+  const window: BrakeWindow = { resetAt: RESET_AT, startRemainingBytes: 40e9, spentBeforeBytes: 5e9 };
+  assert.equal(observedWindowSpend(window, undefined), 0);
+  assert.deepEqual(windowAfterCharge(window, undefined), window);
+  // The server's figure never rises inside a window; if a reading says it did, nothing is credited.
+  assert.equal(observedWindowSpend(window, 45e9), 0);
 });

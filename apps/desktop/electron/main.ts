@@ -81,7 +81,7 @@ let paused = false;
 const connections = new ConnectionStore();
 const bridge = new DaemonBridge(connections);
 const localDaemon = new LocalDaemonSupervisor();
-const updates = new AutoUpdateController(bridge, connections, () => localDaemon.stop());
+const updates = new AutoUpdateController(bridge, localDaemon);
 
 const isAppUrl = makeAppUrlPredicate(devServerUrl, join(import.meta.dirname, '..', 'renderer'));
 

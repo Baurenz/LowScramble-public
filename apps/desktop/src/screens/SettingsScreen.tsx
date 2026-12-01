@@ -65,6 +65,7 @@ export function SettingsScreen(): React.JSX.Element {
   const [resticPath, setResticPath] = useState('');
   const [info, setInfo] = useState<AppInfo | undefined>(undefined);
   const [autoCheckUpdates, setAutoCheckUpdates] = useState(true);
+  const [autoInstallUpdates, setAutoInstallUpdates] = useState(true);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -73,13 +74,15 @@ export function SettingsScreen(): React.JSX.Element {
   useEffect(() => {
     void (async () => {
       setLoading(true);
-      const [settings, autostart, appInfo, autoCheck] = await Promise.all([
+      const [settings, autostart, appInfo, autoCheck, autoInstall] = await Promise.all([
         api.settingsGet(),
         api.autostart.get(),
         api.app.info(),
         api.update.getAutoCheck(),
+        api.update.getAutoInstall(),
       ]);
       setAutoCheckUpdates(autoCheck);
+      setAutoInstallUpdates(autoInstall);
       if (settings.ok && settings.data !== undefined) {
         const read = readDeviceSettings(settings.data.device);
         setDevice(read);
@@ -185,6 +188,14 @@ export function SettingsScreen(): React.JSX.Element {
     }
   };
 
+  const toggleAutoInstallUpdates = async (next: boolean): Promise<void> => {
+    try {
+      setAutoInstallUpdates(await api.update.setAutoInstall(next));
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not change the update setting.');
+    }
+  };
+
   const handleUpdateInstall = async (): Promise<void> => {
     setInstallingUpdate(true);
     try {
@@ -226,7 +237,9 @@ export function SettingsScreen(): React.JSX.Element {
       case 'downloading':
         return `Downloading update… ${String(updateState.progressPercent ?? 0)}%`;
       case 'downloaded':
-        return `Update ready: v${updateState.version ?? '?'}`;
+        return updateState.autoInstall && updateState.installCapability === 'auto'
+          ? `Update ready: v${updateState.version ?? '?'} — installs by itself when nothing is running`
+          : `Update ready: v${updateState.version ?? '?'}`;
       case 'error':
         return updateState.error ?? 'Update check failed.';
     }
@@ -547,7 +560,7 @@ export function SettingsScreen(): React.JSX.Element {
               <FieldRow
                 label="Automatically check for updates"
                 htmlFor="auto-check-updates"
-                description="Downloads happen only when you ask. Installing always waits for any active sync on this device to finish first."
+                description="Looks for a new version at start and every few hours."
                 control={
                   <Switch
                     id="auto-check-updates"
@@ -556,6 +569,20 @@ export function SettingsScreen(): React.JSX.Element {
                   />
                 }
               />
+              {updateState?.installCapability === 'auto' ? (
+                <FieldRow
+                  label="Install updates automatically"
+                  htmlFor="auto-install-updates"
+                  description="Downloads a new version by itself and installs it at a quiet moment — nothing syncing or backing up on this computer, and you are not using this window. The app restarts for a moment and carries on. Off means you click “Restart to update” yourself."
+                  control={
+                    <Switch
+                      id="auto-install-updates"
+                      checked={autoInstallUpdates}
+                      onCheckedChange={(next) => void toggleAutoInstallUpdates(next)}
+                    />
+                  }
+                />
+              ) : null}
               <div className="flex items-center gap-2">
                 <span className="text-ink-2 selectable text-xs">{updateStatusLabel}</span>
                 {updateActionable ? (

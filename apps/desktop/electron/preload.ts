@@ -73,6 +73,8 @@ const api: LowScrambleBridge = {
     install: () => ipcRenderer.invoke(CHANNELS.updateInstall),
     getAutoCheck: () => ipcRenderer.invoke(CHANNELS.updateAutoCheckGet),
     setAutoCheck: (enabled: boolean) => ipcRenderer.invoke(CHANNELS.updateAutoCheckSet, enabled),
+    getAutoInstall: () => ipcRenderer.invoke(CHANNELS.updateAutoInstallGet),
+    setAutoInstall: (enabled: boolean) => ipcRenderer.invoke(CHANNELS.updateAutoInstallSet, enabled),
   },
 
   pause: {

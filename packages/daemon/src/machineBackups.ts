@@ -35,7 +35,7 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
-import { readdir, stat } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MIN_RESERVE_BYTES, process as coreProcess } from '@lowscramble/core';
 import type {
@@ -238,6 +238,195 @@ export async function mountLooksMounted(path: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * Undo the octal escapes `/etc/fstab` and `/proc/self/mountinfo` use for blanks and backslashes
+ * (`\040` is a space). Anything else is left as written.
+ */
+function unescapeMountPath(raw: string): string {
+  return raw.replace(/\\([0-7]{3})/g, (_, oct: string) => String.fromCharCode(parseInt(oct, 8)));
+}
+
+/** A path without a trailing slash, so `/mnt/ssd/` and `/mnt/ssd` compare equal. `/` stays `/`. */
+function normalizeMountPath(path: string): string {
+  return path.length > 1 ? path.replace(/\/+$/, '') : path;
+}
+
+/** Whether `path` is `root` or lies inside it. */
+function pathWithin(path: string, root: string): boolean {
+  if (root === '/') return path.startsWith('/');
+  return path === root || path.startsWith(`${root}/`);
+}
+
+/**
+ * The mount points `/etc/fstab` declares, minus swap, `noauto` and bind entries.
+ *
+ * `noauto` mounts are meant to be absent most of the time, so their absence proves nothing (and an
+ * `x-systemd.automount` path shows as `autofs` in mountinfo even when its disk is gone, so this
+ * guard cannot see that case at all). A bind mount repeats data that is backed up at its real path,
+ * so a missing one loses nothing. A line whose type is not a filesystem name is a typo, not a
+ * declaration: found live, `[esp] 40aureum` where `[esp]\040aureum` was meant.
+ */
+export function parseFstabMountPoints(text: string): string[] {
+  const out: string[] = [];
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed === '' || trimmed.startsWith('#')) continue;
+    const fields = trimmed.split(/\s+/);
+    if (fields.length < 3) continue;
+    const where = fields[1]!;
+    const type = fields[2]!;
+    const options = fields[3] ?? '';
+    if (type === 'swap' || !where.startsWith('/')) continue;
+    if (!/^[a-z][a-z0-9_.+-]*$/.test(type)) continue;
+    const opts = options.split(',');
+    if (opts.includes('noauto') || opts.includes('bind') || opts.includes('rbind')) continue;
+    out.push(normalizeMountPath(unescapeMountPath(where)));
+  }
+  return out;
+}
+
+/**
+ * The `Where=` of a systemd `.mount` unit file, or `undefined` when it declares no mount that is
+ * expected to be there: no `Where=`, no `WantedBy=`/`RequiredBy=` (a unit nothing pulls in is only
+ * ever started by hand or as a dependency), or a snap's squashfs, which snapd swaps in and out on
+ * every refresh.
+ */
+export function parseMountUnitWhere(text: string): string | undefined {
+  let where: string | undefined;
+  let installed = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    const m = /^(Where|WantedBy|RequiredBy)\s*=\s*(.*)$/.exec(line);
+    if (m === null) continue;
+    const value = m[2]!.trim();
+    if (m[1] === 'Where') where = value;
+    else if (value !== '') installed = true;
+  }
+  if (where === undefined || !where.startsWith('/') || !installed) return undefined;
+  if (where === '/snap' || where.startsWith('/snap/') || where.startsWith('/var/lib/snapd/')) return undefined;
+  return normalizeMountPath(where);
+}
+
+/** Every mount point currently mounted, from `/proc/self/mountinfo` (field 5). */
+export function parseMountInfo(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const line of text.split('\n')) {
+    const fields = line.split(' ');
+    if (fields.length < 5) continue;
+    out.add(normalizeMountPath(unescapeMountPath(fields[4]!)));
+  }
+  return out;
+}
+
+/**
+ * The declared mount points a backup of `sourcePaths` would walk into but that are not mounted now.
+ *
+ * Found live 2026-11-22: lowprime backs up `/`, and its bulk data lives on USB disks mounted at
+ * `/mnt/ssd`/`/mnt/ssd2`. An unplugged disk leaves an empty directory, restic walks it, records
+ * every file under it as gone, and the run still ends in a "successful" restore point, which
+ * retention then keeps while the last good one ages out. The machine already says which
+ * filesystems belong where (fstab, systemd mount units); a declared one that is missing is exactly
+ * that unplugged disk. Excluded paths are skipped, which is also the way out for a disk that is
+ * gone for good. Patterns with `*` or `?` are not interpreted, so they never silence the guard;
+ * every other exclude is compared as a literal path (`[` included: real paths here contain it).
+ * A mount ABOVE a source path (source `/mnt/ssd/data`, mount `/mnt/ssd`) is not checked: restic
+ * fails on a missing source by itself.
+ */
+export function missingDeclaredMounts(input: {
+  declared: Iterable<string>;
+  mounted: ReadonlySet<string>;
+  sourcePaths: readonly string[];
+  excludes: readonly string[];
+}): string[] {
+  const sources = input.sourcePaths.map(normalizeMountPath);
+  const excludes = input.excludes
+    .filter((e) => e.startsWith('/') && !/[*?]/.test(e))
+    .map(normalizeMountPath);
+  const missing = new Set<string>();
+  for (const raw of input.declared) {
+    const where = normalizeMountPath(raw);
+    if (where === '/') continue;
+    if (!sources.some((s) => pathWithin(where, s))) continue;
+    if (excludes.some((e) => pathWithin(where, e))) continue;
+    if (!input.mounted.has(where)) missing.add(where);
+  }
+  return [...missing].sort();
+}
+
+/** Where {@link declaredMountsMissing} reads. Injectable so tests need no real `/etc`. */
+export interface MountTableSource {
+  readFile(path: string): Promise<string>;
+  readdir(path: string): Promise<string[]>;
+}
+
+const NODE_MOUNT_TABLE: MountTableSource = {
+  readFile: (path) => readFile(path, 'utf8'),
+  readdir: (path) => readdir(path),
+};
+
+/**
+ * {@link missingDeclaredMounts} against this machine's real tables. Linux only; elsewhere, and
+ * whenever `/proc/self/mountinfo` cannot be read, it answers "nothing missing": the guard refuses
+ * only on positive evidence, never because it could not look.
+ */
+export async function declaredMountsMissing(
+  input: { sourcePaths: readonly string[]; excludes: readonly string[] },
+  source: MountTableSource = NODE_MOUNT_TABLE,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string[]> {
+  if (platform !== 'linux') return [];
+  let mounted: Set<string>;
+  try {
+    mounted = parseMountInfo(await source.readFile('/proc/self/mountinfo'));
+  } catch {
+    return [];
+  }
+  const declared: string[] = [];
+  try {
+    declared.push(...parseFstabMountPoints(await source.readFile('/etc/fstab')));
+  } catch {
+    // No fstab is a valid machine.
+  }
+  const unitDir = '/etc/systemd/system';
+  let units: string[] = [];
+  try {
+    units = (await source.readdir(unitDir)).filter((n) => n.endsWith('.mount'));
+  } catch {
+    // No systemd is a valid machine too.
+  }
+  for (const unit of units) {
+    try {
+      const where = parseMountUnitWhere(await source.readFile(join(unitDir, unit)));
+      if (where !== undefined) declared.push(where);
+    } catch {
+      // A dangling symlink to a removed unit declares nothing.
+    }
+  }
+  return missingDeclaredMounts({
+    declared,
+    mounted,
+    sourcePaths: input.sourcePaths,
+    excludes: input.excludes,
+  });
+}
+
+/** The sentence a card shows when declared mounts are missing; `resuming` picks the second half. */
+export function missingMountsMessage(
+  displayName: string,
+  missing: readonly string[],
+  resuming: boolean,
+): string {
+  const one = missing.length === 1;
+  const rest = resuming
+    ? 'The backup stays paused where it is and continues once it is back.'
+    : 'Backing up now would record everything on it as deleted.';
+  return (
+    `${missing.join(', ')} ${one ? 'is' : 'are'} not mounted, although this machine declares ` +
+    `${one ? 'it' : 'them'} (fstab or a systemd mount unit), so ${displayName} is not backed up. ` +
+    `${rest} If a disk is gone for good, add its path to this machine backup's excludes.`
+  );
 }
 
 let elevationCache: Promise<boolean> | undefined;
@@ -757,6 +946,41 @@ export function runMessageFor(input: {
   return input.message;
 }
 
+/** How many of restic's last output lines a failed run puts in the daemon log. */
+export const FAILED_RUN_LOG_LINES = 30;
+const FAILED_RUN_LOG_LINE_CHARS = 400;
+
+/**
+ * restic's own last words for a run that FAILED — `undefined` for anything that is not one.
+ *
+ * `runMessageFor`'s `message` is the runner's one-line verdict, and `lastRun` is overwritten by the
+ * next run, so the first error of a failure used to be gone the moment it was over: on 2026-11-27 a
+ * long-suspended seed died with `Fatal: unable to save snapshot: context canceled` and nothing
+ * recorded WHY restic was cancelled. The `--json` stream is mostly `status` frames (one per second
+ * at `RESTIC_PROGRESS_FPS`), which would push the interesting lines out of a 30-line window, so they
+ * are dropped here; what is left is errors, warnings and the exit line. Each line is capped, and the
+ * daemon's logger redacts on the way out as for every other field.
+ *
+ * Deliberately not a failure for a stopped run (the quota brake, the pause switch, shutdown — all
+ * routine) and not for a successful one.
+ */
+export function failedRunLogTail(outcome: {
+  ok: boolean;
+  stopped?: unknown;
+  signal?: NodeJS.Signals | null;
+  logTail: readonly string[];
+}): { lines: string[]; signal?: string } | undefined {
+  if (outcome.ok || outcome.stopped !== undefined) return undefined;
+  const lines = outcome.logTail
+    .filter((line) => line.trim() !== '' && !line.includes('"message_type":"status"'))
+    .slice(-FAILED_RUN_LOG_LINES)
+    .map((line) => (line.length > FAILED_RUN_LOG_LINE_CHARS ? `${line.slice(0, FAILED_RUN_LOG_LINE_CHARS)}…` : line));
+  return {
+    lines,
+    ...(outcome.signal !== null && outcome.signal !== undefined ? { signal: outcome.signal } : {}),
+  };
+}
+
 /**
  * The one sentence for "stopped because the allowance went unreadable" — the run record and the
  * machine's hold both say it, so they cannot drift apart.
@@ -772,6 +996,186 @@ export function stopCauseFor(
   machine: Pick<MachineBackup, 'reserveBytes'>,
 ): 'reserve-reached' | 'budget-spent' {
   return accountRemainingBytes(quota) <= machine.reserveBytes ? 'reserve-reached' : 'budget-spent';
+}
+
+// ── suspending a braked run instead of stopping it (ADR-0019, decided 2026-11-15) ──────────────
+
+/** Why a run in flight was braked. */
+export type BrakeCause = 'reserve-reached' | 'budget-spent' | 'quota-unreadable';
+
+/**
+ * How long a run may stay suspended before it is stopped for real.
+ *
+ * The longest ordinary wait is one whole window: braked minutes after the reset, woken at the next
+ * one. Past a day and a half something else is wrong — the figure stays unreadable, the bridge is
+ * down, the machine is signed out — and a frozen process nobody will wake is worse than a stopped
+ * one: it keeps its memory and its repository lock and says nothing. Stopping it then is exactly
+ * what happened to every braked run before suspending existed, so the excuse is bounded by the old
+ * behaviour rather than by something new.
+ */
+export const MAX_SUSPEND_MS = 36 * 60 * 60 * 1_000;
+
+/**
+ * The least a suspended run must be allowed to spend before it is woken.
+ *
+ * Without a floor the brake's two halves chase each other: the run is suspended at its line, the
+ * next reading leaves it a sliver (a rounding step in the server's figure, a burst window opening
+ * with a few hundred MB above its floor), it is woken, and one poll later it is at the line again —
+ * each round costing whatever restic uploads in a minute, with nothing to bound the number of
+ * rounds. 1 GB is a few minutes of uploading at the bridge's speed: small enough never to strand a
+ * usable allowance, large enough that a wake-up is worth its own overshoot.
+ */
+export const MIN_RESUME_SPENDABLE_BYTES = 1_000_000_000;
+
+/** The hold a machine shows while its run is suspended because nobody could read the allowance. */
+export const QUOTA_UNREADABLE_SUSPENDED_TEXT =
+  "Scramble's own daily upload figure stopped answering, so this backup is paused rather than left " +
+  'uploading with nothing to brake it. It keeps its place and continues by itself once the figure ' +
+  'is back.';
+
+/**
+ * What a machine shows while its run is suspended, and when the run is next looked at.
+ *
+ * Deliberately the same hold, with the same clock, that a *stopped* braked run gets from the settle
+ * path: to a client the two are one situation ("waiting for allowance, continues by itself"), and
+ * nothing on the wire has to learn a new state for a run that merely kept its place.
+ */
+export function suspendPlan(input: {
+  cause: BrakeCause;
+  machine: Pick<MachineBackup, 'burstWindowMinutes'>;
+  /** The reset of the window the run was braked in. */
+  resetAt: number;
+  now: number;
+  /** False when `resetAt` is a local guess — then the burst window's opening is a guess too. */
+  resetKnown?: boolean;
+}): { until: number; hold: MachineBackupHold } {
+  const { cause, now, resetAt } = input;
+  if (cause === 'quota-unreadable') {
+    // No clock to wait for: the figure is back when it is back, and the resume gate refuses by
+    // itself until then.
+    return {
+      until: now + RESUME_AFTER_STOP_MS,
+      hold: { kind: 'quota-unreadable', message: QUOTA_UNREADABLE_SUSPENDED_TEXT },
+    };
+  }
+  // Braked in a window's last minute (a burst pushes right up to it): the refill is seconds away.
+  const until =
+    resetAt <= now
+      ? now + RESUME_AFTER_STOP_MS
+      : input.resetKnown === false
+        ? resetAt
+        : quotaResumeAt(input.machine, { resetAt, now });
+  return { until, hold: { kind: 'waiting-for-quota', until, cause } };
+}
+
+/**
+ * What a run in flight has spent in its current window that the window counter has not been told
+ * about yet: how far the account's remaining fell since the run began to spend from it.
+ */
+export function observedWindowSpend(window: BrakeWindow, lowestRemainingBytes: number | undefined): number {
+  return Math.max(0, window.startRemainingBytes - (lowestRemainingBytes ?? window.startRemainingBytes));
+}
+
+/**
+ * The run's window once everything it has spent so far has been charged to the counter — the state
+ * a suspended run is left in.
+ *
+ * It starts where the run stands, with nothing outstanding. That is what makes charging at
+ * suspension safe to follow with a second charge when the run finally ends: a run stopped while it
+ * sleeps has spent nothing since ({@link observedWindowSpend} is 0), and one that is woken is given
+ * a window of its own by {@link decideResume}. Without the re-base the same bytes would be added to
+ * the counter twice — `chargeWindowSpend` adds, it does not set.
+ */
+export function windowAfterCharge(window: BrakeWindow, lowestRemainingBytes: number | undefined): BrakeWindow {
+  const spent = observedWindowSpend(window, lowestRemainingBytes);
+  return {
+    ...window,
+    spentBeforeBytes: window.spentBeforeBytes + spent,
+    startRemainingBytes: window.startRemainingBytes - spent,
+  };
+}
+
+export type ResumeVerdict =
+  /** Wake it. `brake` and `window` are the run's from here on, exactly as a fresh start's would be. */
+  | { kind: 'resume'; brake: QuotaBrake; window: BrakeWindow }
+  /** Not yet. `until` is when to look again; `hold` is what the card says meanwhile. */
+  | { kind: 'wait'; until: number; hold: MachineBackupHold }
+  /** Suspended for longer than {@link MAX_SUSPEND_MS}: stop it for real. */
+  | { kind: 'give-up' };
+
+/**
+ * Whether a suspended run may be woken.
+ *
+ * **The start gate decides, and nothing else does.** A run is woken under precisely the conditions a
+ * new run would be allowed to start under — a readable account figure, room above the line that
+ * applies right now (reserve and budget by day, the burst floor shortly before the reset), and what
+ * the machine already spent in this window counted against its budget. One function
+ * ({@link decideQuotaBrake}) answers both questions, so "may start" and "may continue" cannot drift
+ * apart, and a suspended run can never be handed an allowance a stopped one would have been refused.
+ *
+ * Which is also why waking is a fresh start for the accounting: the returned window begins at the
+ * account's figure *now*. Whatever another machine uploaded while this one slept is not this run's
+ * spending and must not be charged to it.
+ */
+export function decideResume(input: {
+  quota: UploadQuotaStatus;
+  machine: BrakePolicy;
+  /** Charged to this machine already inside the current window — including up to its suspension. */
+  spentThisWindowBytes: number;
+  now: number;
+  resetKnown?: boolean;
+  /** Epoch ms the run was suspended. */
+  suspendedAt: number;
+  maxSuspendMs?: number;
+}): ResumeVerdict {
+  const { quota, machine, now } = input;
+  if (now - input.suspendedAt >= (input.maxSuspendMs ?? MAX_SUSPEND_MS)) return { kind: 'give-up' };
+
+  const resetKnown = input.resetKnown !== false;
+  const spent = Math.max(0, input.spentThisWindowBytes);
+  const decision = decideQuotaBrake({ quota, machine, spentThisWindowBytes: spent, now, resetKnown });
+  const soon = now + RESUME_AFTER_STOP_MS;
+
+  if (decision.kind === 'refuse') {
+    const hold = decision.hold;
+    if (hold.kind === 'waiting-for-quota') {
+      return { kind: 'wait', until: hold.until > now ? hold.until : soon, hold };
+    }
+    // The start gate's wording says "it will start"; this run has started and is keeping its place.
+    return {
+      kind: 'wait',
+      until: soon,
+      hold: { kind: 'quota-unreadable', message: QUOTA_UNREADABLE_SUSPENDED_TEXT },
+    };
+  }
+
+  if (decision.brake.spendableBytes < MIN_RESUME_SPENDABLE_BYTES) {
+    // Something, but not enough to be worth waking for — see `MIN_RESUME_SPENDABLE_BYTES`. The next
+    // thing that can change it is the burst window opening, or the reset once that is open.
+    const next = resetKnown ? quotaResumeAt(machine, { resetAt: quota.nextResetAt, now }) : quota.nextResetAt;
+    const until = next > now ? next : soon;
+    const budgetLeft = machine.dailyBudgetBytes - spent;
+    const reserveLeft = accountRemainingBytes(quota) - machine.reserveBytes;
+    return {
+      kind: 'wait',
+      until,
+      hold: {
+        kind: 'waiting-for-quota',
+        until,
+        cause: decision.brake.mode !== 'burst' && budgetLeft <= reserveLeft ? 'budget-spent' : 'reserve-reached',
+      },
+    };
+  }
+
+  return {
+    kind: 'resume',
+    brake: decision.brake,
+    window: {
+      resetAt: quota.nextResetAt,
+      startRemainingBytes: decision.brake.startedWithBytes,
+      spentBeforeBytes: spent,
+    },
+  };
 }
 
 // ── scheduling ────────────────────────────────────────────────────────────────────────────────

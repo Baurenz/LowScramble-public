@@ -64,6 +64,8 @@ export const CHANNELS = {
   updateStateGet: 'lowscramble:update.stateGet',
   updateAutoCheckGet: 'lowscramble:update.autoCheckGet',
   updateAutoCheckSet: 'lowscramble:update.autoCheckSet',
+  updateAutoInstallGet: 'lowscramble:update.autoInstallGet',
+  updateAutoInstallSet: 'lowscramble:update.autoInstallSet',
 
   status: 'lowscramble:status',
   login: 'lowscramble:login',
@@ -317,6 +319,12 @@ export interface UpdateState {
    * `install()` opens the release page for a manual download instead.
    */
   installCapability: 'auto' | 'manual';
+  /**
+   * Whether the updater downloads a new version by itself and installs it at a quiet moment
+   * (`updateGate.ts`) — the user's preference, regardless of platform. It only has an effect where
+   * {@link installCapability} is `'auto'`; elsewhere there is nothing it could install.
+   */
+  autoInstall: boolean;
 }
 
 /** Vault creation as the GUI sends it. `passphrase` travels inward only (never echoed back). */
@@ -380,6 +388,9 @@ export interface LowScrambleBridge {
     install(): Promise<{ ok: boolean; error?: string }>;
     getAutoCheck(): Promise<boolean>;
     setAutoCheck(enabled: boolean): Promise<boolean>;
+    /** Download updates by themselves and install them when nothing is running (default on). */
+    getAutoInstall(): Promise<boolean>;
+    setAutoInstall(enabled: boolean): Promise<boolean>;
   };
 
   /** Local "pause all syncing" latch held by the main process (also on the tray menu). */
