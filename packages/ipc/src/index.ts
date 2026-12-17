@@ -467,6 +467,33 @@ export interface MachineSeedProgress {
   daysNeeded?: number;
 }
 
+/** Is the connection the daemon uploads over one a person pays for by the gigabyte? */
+export interface NetworkCostInfo {
+  kind: 'metered' | 'unmetered' | 'unknown';
+  source: 'windows-cost' | 'networkmanager' | 'tether-heuristic' | 'user-override' | 'none';
+  network?: string;
+  adapter?: string;
+  /** One sentence for a person; never contains anything secret. */
+  detail: string;
+  /** Epoch ms of the reading. */
+  observedAt: number;
+}
+
+/** The connection reading plus the person's standing answer. */
+export interface NetworkGateInfo {
+  cost: NetworkCostInfo;
+  /** ISO time of the last reading that was not metered. */
+  lastUnmeteredAt?: string;
+  /** ISO time the current metered stretch began. */
+  meteredSince?: string;
+  /** Set while "back up anyway" is in force. */
+  allowance?: { grantedAt: string; expiresAt: string; capBytes?: number };
+  /** The person said "keep waiting": no new question before this ISO time. */
+  snoozedUntil?: string;
+  /** Metered for 48 h with no answer in force — a client should ask now. */
+  needsDecision: boolean;
+}
+
 /**
  * Why a machine will not make progress unaided. `undefined` is the normal case.
  *
@@ -486,6 +513,23 @@ export type MachineBackupHold =
    * would also take the vault syncs down with it for the rest of the window.
    */
   | { kind: 'quota-unreadable'; message: string }
+  /**
+   * The connection is one a person pays for by the gigabyte (a phone hotspot, a connection Windows
+   * marks metered), so nothing is uploaded. Resumes by itself when an unlimited connection is back.
+   *
+   * `needsDecision` turns true once no unlimited connection has been seen for 48 h: from then on a
+   * client should ask the person how to back up (`network.decide`) instead of waiting in silence.
+   */
+  | {
+      kind: 'metered';
+      /** ISO time the daemon first saw this metered stretch. */
+      since: string;
+      network?: string;
+      adapter?: string;
+      /** ISO time of the last reading that was NOT metered; absent when none was ever seen. */
+      lastUnmeteredAt?: string;
+      needsDecision: boolean;
+    }
   | { kind: 'error'; since: string; message: string };
 
 /** A live progress frame for a machine backup. Transient — wiped on reconnect, like `SyncProgress`. */
@@ -1057,6 +1101,16 @@ export type ControlRequest =
    */
   | { op: 'backup.remove'; machineId: string }
   | { op: 'backup.now'; machineId: string }
+  /** What the daemon knows about the connection it uploads over, and what the person decided. */
+  | { op: 'network.status' }
+  /**
+   * The person's answer to "this connection is metered" (see {@link MachineBackupHold} `metered`).
+   * `allow` lets machine backups run over the metered connection for 12 h, optionally capped at
+   * `capBytes` of upload per run; `wait` keeps waiting and asks again in 24 h; `trust-network`
+   * remembers the current network as never-metered — and `expectedNetwork` (the name the person saw)
+   * must still match, or the answer is refused with `conflict`.
+   */
+  | { op: 'network.decide'; choice: 'allow' | 'wait' | 'trust-network'; capBytes?: number; expectedNetwork?: string }
   /**
    * Stop the run in flight. Cheap and lossless: restic commits no snapshot but keeps every pack it
    * uploaded, so the next run resumes from there.
@@ -1175,6 +1229,8 @@ export interface ControlResultMap {
   'backup.proof': { proof: RestoreProofSummary };
   'backup.remove': { ok: true };
   'backup.now': { runId: string };
+  'network.status': { network: NetworkGateInfo };
+  'network.decide': { network: NetworkGateInfo };
   'backup.cancel': { cancelled: boolean };
   'backup.restorePoints': { machineId: string; restorePoints: RestorePointInfo[] };
   /** `path`/`parent` are restic's own spelling; `displayPath` is the same location for a human. */

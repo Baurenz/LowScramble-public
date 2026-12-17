@@ -10,6 +10,7 @@ import type {
   MachineBackupInfo,
   MachineBackupPatch,
   MachineBackupStatus,
+  NetworkGateInfo,
   VaultCreateInput,
 } from '@lowscramble/ipc';
 import { CONTROL_OPS, createControlHandler } from './handler.js';
@@ -96,6 +97,11 @@ const STATUS: DaemonStatus = {
   issues: [],
 };
 
+const NETWORK_INFO: NetworkGateInfo = {
+  cost: { kind: 'unmetered', source: 'windows-cost', detail: 'ok', observedAt: 0 },
+  needsDecision: false,
+};
+
 function fakePorts(overrides: Partial<DaemonPorts> = {}): DaemonPorts {
   const base: DaemonPorts = {
     status: async () => STATUS,
@@ -133,6 +139,8 @@ function fakePorts(overrides: Partial<DaemonPorts> = {}): DaemonPorts {
     removeMachineBackup: async () => undefined,
     runMachineBackup: async () => 'run-1',
     cancelMachineBackup: async () => true,
+    networkStatus: async () => NETWORK_INFO,
+    networkDecide: async () => NETWORK_INFO,
     listRestorePoints: async () => [],
     browseRestorePoint: async () => ({
       machineId: 'm1',
@@ -211,6 +219,8 @@ const REQUESTS: Record<ControlOp, ControlRequest> = {
   'backup.remove': { op: 'backup.remove', machineId: 'm1' },
   'backup.now': { op: 'backup.now', machineId: 'm1' },
   'backup.cancel': { op: 'backup.cancel', machineId: 'm1' },
+  'network.status': { op: 'network.status' },
+  'network.decide': { op: 'network.decide', choice: 'wait' },
   'backup.restorePoints': { op: 'backup.restorePoints', machineId: 'm1' },
   'backup.browse': { op: 'backup.browse', machineId: 'm1', snapshotId: 'abcdef12' },
   'backup.restore': {
@@ -921,4 +931,46 @@ test('backup.proof maps an unknown machine to not_found and a core validation er
   const proof = { tier: 'readable', ok: false, message: 'x' } as const;
   assert.equal((await handle({ op: 'backup.proof', machineId: 'ghost', proof })).error?.code, 'not_found');
   assert.equal((await handle({ op: 'backup.proof', machineId: 'm1', proof })).error?.code, 'bad_request');
+});
+
+void test('network.decide only passes a closed choice and a sane cap to the port', async () => {
+  const seen: { choice: string; capBytes: number | undefined }[] = [];
+  const handle = createControlHandler({
+    ports: fakePorts({
+      networkDecide: async (choice, capBytes) => {
+        seen.push({ choice, capBytes });
+        return NETWORK_INFO;
+      },
+    }),
+  });
+
+  const ok = await handle({ op: 'network.decide', choice: 'allow', capBytes: 5 * 1024 ** 3 });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(seen, [{ choice: 'allow', capBytes: 5 * 1024 ** 3 }]);
+
+  const refused: unknown[] = [
+    { op: 'network.decide', choice: 'delete-everything' },
+    { op: 'network.decide' },
+    { op: 'network.decide', choice: 'wait', capBytes: 1024 ** 3 },
+    { op: 'network.decide', choice: 'trust-network', capBytes: 1024 ** 3 },
+    { op: 'network.decide', choice: 'allow', capBytes: 'lots' },
+    { op: 'network.decide', choice: 'allow', capBytes: -1 },
+    { op: 'network.decide', choice: 'allow', capBytes: 2 ** 60 },
+    { op: 'network.decide', choice: 'allow', expectedNetwork: 'x' },
+    { op: 'network.decide', choice: 'trust-network', expectedNetwork: 7 },
+  ];
+  for (const request of refused) {
+    const response = await handle(request as ControlRequest);
+    assert.equal(response.ok, false, JSON.stringify(request));
+    assert.equal(response.error?.code, 'bad_request', JSON.stringify(request));
+  }
+  // Nothing refused reached the port.
+  assert.equal(seen.length, 1);
+});
+
+void test('network.status asks the port and returns its reading', async () => {
+  const handle = createControlHandler({ ports: fakePorts() });
+  const response = (await handle({ op: 'network.status' })) as ControlResponse<{ network: NetworkGateInfo }>;
+  assert.equal(response.ok, true);
+  assert.equal(response.data?.network.cost.kind, 'unmetered');
 });

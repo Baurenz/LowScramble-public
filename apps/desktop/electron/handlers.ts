@@ -631,6 +631,36 @@ export function registerIpcHandlers(ctx: HandlerContext): void {
   );
 
   ipcMain.handle(
+    CHANNELS.networkStatus,
+    guarded(async () => send({ op: 'network.status' })),
+  );
+
+  // Whitelisted here AND in the daemon: the renderer is the less trusted side, so the choice is a
+  // closed set and the cap a bounded integer before it ever reaches the control socket.
+  ipcMain.handle(
+    CHANNELS.networkDecide,
+    guarded(async (choice, capBytes, expectedNetwork) => {
+      if (choice !== 'allow' && choice !== 'wait' && choice !== 'trust-network') {
+        return { ok: false, error: { code: 'bad_request', message: 'choice must be allow, wait or trust-network' } };
+      }
+      const cap = v.optInt(capBytes, 'capBytes', 1, 2 ** 50);
+      if (cap !== undefined && choice !== 'allow') {
+        return { ok: false, error: { code: 'bad_request', message: 'capBytes only applies to "allow"' } };
+      }
+      const expected = v.optStr(expectedNetwork, 'expectedNetwork', 200);
+      if (expected !== undefined && choice !== 'trust-network') {
+        return { ok: false, error: { code: 'bad_request', message: 'expectedNetwork only applies to "trust-network"' } };
+      }
+      return send({
+        op: 'network.decide',
+        choice,
+        ...(cap !== undefined ? { capBytes: cap } : {}),
+        ...(expected !== undefined ? { expectedNetwork: expected } : {}),
+      });
+    }),
+  );
+
+  ipcMain.handle(
     CHANNELS.backupRestorePoints,
     guarded(async (machineId, limit) => {
       const max = v.optInt(limit, 'limit', 1, 1000);

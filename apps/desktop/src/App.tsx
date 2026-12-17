@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { Toaster } from '@/components/ui/sonner';
+import { MeteredDecisionHost } from '@/components/backup/MeteredDecisionHost';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { Rail } from '@/components/shell/Rail';
 import { Titlebar } from '@/components/shell/Titlebar';
@@ -220,6 +221,7 @@ function Frame({
           <main className="min-w-0 flex-1 overflow-y-auto">{children}</main>
         </div>
       </div>
+      <MeteredDecisionHost />
       <Toaster position="bottom-right" />
     </TooltipProvider>
   );

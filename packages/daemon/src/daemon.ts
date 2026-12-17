@@ -33,7 +33,7 @@
  * in any long-lived process.
  */
 
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createWriteStream, existsSync, type Stats } from 'node:fs';
@@ -64,7 +64,22 @@ import {
   sync as coreSync,
   transport as coreTransport,
   diag as coreDiag,
+  network as coreNetwork,
 } from '@lowscramble/core';
+import {
+  NetworkChoiceError,
+  NetworkGateStore,
+  applyGateChoice,
+  capReached,
+  decideNetworkGate,
+  endAllowanceAfterCap,
+  gateInfo,
+  needsPersist,
+  observeNetwork,
+  type GateChoice,
+  type GateDecision,
+  type NetworkGateState,
+} from './networkGate.js';
 import type {
   ConfigPaths,
   DeviceSettings,
@@ -105,6 +120,7 @@ import {
   type FsEntry,
   type MachineBackupCreateInput,
   type MachineBackupHold,
+  type NetworkGateInfo,
   type MachineBackupInfo,
   type MachineBackupPatch,
   type MachineBackupProgressInfo,
@@ -251,6 +267,19 @@ interface ActiveMachineRun {
   env: Record<string, string>;
   /** The quota-brake poll. Cleared the moment the run settles. */
   poll: NodeJS.Timeout;
+  /**
+   * Set when the poll stopped this run because the connection turned metered (`metered`) or the
+   * person's byte cap for it was spent (`cap`). The stop itself travels as the `paused` reason —
+   * no new persisted stop reason — and this flag is what lets the settle path tell the two apart.
+   */
+  meteredStop?: 'metered' | 'cap';
+  /**
+   * The account's `usedBytes` when this run began counting against a metered-connection cap — the
+   * baseline for "how much has it uploaded since". Account-wide (another device's upload counts
+   * too), which errs towards stopping, the right way to be wrong over a data plan. `reservedBytes`
+   * is deliberately not part of it: a vault sync's reservation is not this run's upload.
+   */
+  meteredStartUsedBytes?: number;
   /** Declared mounts absent at the start and left out of this run (`MachineBackupRun.skippedMounts`). */
   skippedMounts?: string[];
   /**
@@ -447,6 +476,16 @@ export class Daemon implements DaemonPorts {
    */
   readonly #uploads: coreSync.UploadLedger;
   readonly #holds: coreSync.QuotaHoldStore;
+  /**
+   * The metered-connection gate (ADR-0020): the person's standing answer, device-local and never
+   * synced. Machine backups only — a vault sync is paced by its own scheduler and plan.
+   */
+  readonly #netGate: NetworkGateStore;
+  readonly #netProbe: coreNetwork.NetworkCostProbe;
+  /** Last reading, kept {@link NETWORK_COST_TTL_MS} so the minute tick never starts PowerShell. */
+  #netCost: coreNetwork.NetworkCost | undefined;
+  #netCostAt = 0;
+  #netInFlight: Promise<coreNetwork.NetworkCost> | undefined;
   readonly #session: ScrambleSession;
   readonly #activity = new ActivityLog();
   readonly #progress: ProgressThrottle;
@@ -518,6 +557,17 @@ export class Daemon implements DaemonPorts {
     this.#holds = new coreSync.QuotaHoldStore({
       path: coreSync.quotaHoldsPath(parts.paths.root),
       onRepair: (message) => this.#log.warn(message),
+    });
+    this.#netGate = new NetworkGateStore(parts.paths.root);
+    // `SystemRoot` is an environment variable, and a per-user one can shadow it: it decides which
+    // `powershell.exe` this elevated daemon runs. Only the real thing is accepted — `<drive>:\Windows`.
+    const envRoot = process.env['SystemRoot'];
+    const systemRoot = envRoot !== undefined && /^[A-Za-z]:\\Windows$/i.test(envRoot) ? envRoot : undefined;
+    this.#netProbe = coreNetwork.createNetworkCostProbe({
+      platform: process.platform,
+      run: runFixedCommand,
+      ...(systemRoot !== undefined ? { systemRoot } : {}),
+      overrides: () => ({ unmeteredNetworks: this.#netGate.state.trustedNetworks ?? [] }),
     });
     this.#engine = new coreSync.SyncEngine({
       configRoot: parts.paths.root,
@@ -831,6 +881,7 @@ export class Daemon implements DaemonPorts {
     // free. `load()` never throws — a missing file is a fresh install and a damaged one is repaired.
     await this.#uploads.load();
     await this.#holds.load();
+    await this.#netGate.load();
     // Replay the holds into the scheduler. Without this the pair is due on the next tick and pays
     // for a full two-sided listing to reach the identical refusal — and the user is asked a
     // question they already answered, with no sign the daemon remembers.
@@ -2958,7 +3009,16 @@ export class Daemon implements DaemonPorts {
       // allowance, continuing by itself at `until`. The hold and the clock are the ones a stopped
       // run would show, so no client has to learn a new state.
       const running = activeRun !== undefined && !this.#isAsleep(activeRun);
-      const hold = machineHold({ machine, state, running, quotaResetAt });
+      let hold = machineHold({ machine, state, running, quotaResetAt });
+      if (hold?.kind === 'metered') {
+        // Re-judged live: the connection may have changed since the refusal, and `needsDecision`
+        // turns true with the clock, not with an event.
+        const gate =
+          this.#netCost !== undefined
+            ? decideNetworkGate({ cost: this.#netCost, state: this.#netGate.state, now })
+            : undefined;
+        hold = gate?.kind === 'hold' ? gate.hold : undefined;
+      }
       const nextRunAt = nextMachineRunAt({ machine, state, running, now });
       const progress = this.#machineProgress.get(machine.id);
       // How far the walk got — live, or where a suspended run is standing.
@@ -3757,6 +3817,13 @@ export class Daemon implements DaemonPorts {
   async #spawnMachineRun(machine: MachineBackup): Promise<string> {
     this.#assertBackupRunnable();
 
+    // A metered connection (a phone hotspot, a link Windows marks metered) is somebody's data plan.
+    // A FRESH reading, not the cached one: this is the moment bytes start to move.
+    const gate = await this.#networkGateDecision(true);
+    if (gate.kind === 'hold') {
+      throw this.#refuseMachine(machine, gate.hold, 'busy');
+    }
+
     // A path, never a value: `RESTIC_PASSWORD` would put the passphrase in this process's
     // environment for every child to inherit. Checked here because restic reports a missing file as
     // exit 12, whose message is "wrong passphrase" and sends the user looking for the wrong thing.
@@ -3844,6 +3911,11 @@ export class Daemon implements DaemonPorts {
     // Cannot throw; a failure is recorded inside the dump rather than costing the run.
     await this.#captureSystemLayout(machine);
 
+    // The gate's first look was many awaits ago (a `scramble-cli info` alone can stall for minutes),
+    // and the laptop may have moved onto a hotspot since. Look again at the moment bytes start.
+    const gateNow = await this.#networkGateDecision(true);
+    if (gateNow.kind === 'hold') throw this.#refuseMachine(machine, gateNow.hold, 'busy');
+
     const cacheDir = defaultResticCacheDir(this.#env);
     const runId = randomUUID();
     const startedAt = new Date().toISOString();
@@ -3895,6 +3967,9 @@ export class Daemon implements DaemonPorts {
       lastRemainingBytes: brake.startedWithBytes,
       ...(skippedMounts !== undefined ? { skippedMounts } : {}),
       ...(startObservedAt !== undefined ? { lastObservedAt: startObservedAt } : {}),
+      ...(gateNow.viaAllowance && gateNow.capBytes !== undefined
+        ? { meteredStartUsedBytes: this.#uploadStatus().usedBytes }
+        : {}),
     };
     this.#machineRuns.set(machine.id, active);
     this.#setMachineHold(machine.id, undefined);
@@ -4012,6 +4087,8 @@ export class Daemon implements DaemonPorts {
     // Re-read: `refreshAccount` awaited, and the run may have settled in the meantime.
     if (this.#machineRuns.get(machineId) !== active || active.brakeCause !== undefined) return;
     if (active.suspended !== undefined || active.run.stopRequested() !== undefined) return;
+    // Before the allowance question: a metered link ends the run whatever the allowance says.
+    if (await this.#meteredTick(machineId, active)) return;
     const quota = this.#uploadStatus();
     const observedAt = this.#session.account()?.observedAt;
     // How long this run may go blind depends on how much room it had the last time anyone could
@@ -4225,6 +4302,15 @@ export class Daemon implements DaemonPorts {
       // its place; the bound above is what ends this if it never comes back.
       return;
     }
+    // A frozen run wakes only onto a connection the start gate would have accepted: it may have been
+    // frozen on the LAN and be waking on a hotspot.
+    const wakeGate = await this.#networkGateDecision(true);
+    if (this.#machineRuns.get(machineId) !== active || active.suspended !== suspended) return;
+    if (wakeGate.kind === 'hold') {
+      suspended.until = Date.now() + RESUME_AFTER_STOP_MS;
+      this.#machineStateFor(machineId).pausedUntil = suspended.until;
+      return;
+    }
     // The start gate's other refusal, and it matters MORE here: a run frozen for a day on a mounted
     // executor may wake to a mount that dropped meanwhile. restic would walk an empty directory,
     // report the files as gone, and commit a restore point saying the machine holds nothing.
@@ -4405,6 +4491,7 @@ export class Daemon implements DaemonPorts {
               message: outcome.message,
               ...(outcome.stopped !== undefined ? { stopped: outcome.stopped } : {}),
               ...(active.brakeCause !== undefined ? { brakeCause: active.brakeCause } : {}),
+              ...(active.meteredStop !== undefined ? { meteredStop: active.meteredStop } : {}),
             }),
       ...(outcome.stopped !== undefined ? { stopped: outcome.stopped } : {}),
       ...(committed && outcome.snapshotId !== undefined ? { snapshotId: outcome.snapshotId } : {}),
@@ -4457,7 +4544,18 @@ export class Daemon implements DaemonPorts {
     }
 
     const brakeCause = active.brakeCause;
-    if (outcome.stopped === 'quota-brake' && brakeCause === 'quota-unreadable') {
+    if (active.meteredStop !== undefined && outcome.stopped === 'paused') {
+      // Stopped for the connection, not by the pause switch: the machine stays enabled and the gate
+      // decides when it may start again. The hold is the gate's own verdict at this moment.
+      state.failures = 0;
+      state.pausedUntil = Date.now() + RESUME_AFTER_STOP_MS;
+      const gate =
+        this.#netCost !== undefined
+          ? decideNetworkGate({ cost: this.#netCost, state: this.#netGate.state, now: Date.now() })
+          : undefined;
+      // Through the setter, not a bare assignment, so the card's activity feed says why it stopped.
+      this.#setMachineHold(machineId, gate?.kind === 'hold' ? gate.hold : undefined);
+    } else if (outcome.stopped === 'quota-brake' && brakeCause === 'quota-unreadable') {
       // NOT `waiting-for-quota`: nothing is known to have run out. The figure went dark, so the run
       // was stopped rather than left uploading unbraked, and it resumes on the ordinary
       // `RESUME_AFTER_STOP_MS` retry the moment `scramble-cli info` answers again. No pause of its
@@ -5014,6 +5112,149 @@ export class Daemon implements DaemonPorts {
     return resolveResticBinary(this.#settings.device(), this.#env);
   }
 
+  // ── the metered-connection gate (ADR-0020) ─────────────────────────────────────────────────────
+
+  /**
+   * The connection's cost, from cache unless `fresh`, folded into the persisted gate state.
+   *
+   * The probe starts PowerShell on Windows (about a second), so the minute tick reads the cache and
+   * only a run START (and the 60 s brake tick, via the cache's own TTL) pays for a new reading.
+   */
+  async #networkReading(fresh = false): Promise<coreNetwork.NetworkCost> {
+    const now = Date.now();
+    if (!fresh && this.#netCost !== undefined && now - this.#netCostAt < NETWORK_COST_TTL_MS) return this.#netCost;
+    // One probe at a time: concurrent reads (status polls, the start gate, the brake tick) would each
+    // start a PowerShell and could finish out of order, an older "unlimited" overwriting a newer "metered".
+    this.#netInFlight ??= this.#netProbe.read().finally(() => {
+      this.#netInFlight = undefined;
+    });
+    const cost = await this.#netInFlight;
+    const before = this.#netCost;
+    this.#netCost = cost;
+    this.#netCostAt = Date.now();
+    if (before?.kind !== cost.kind) {
+      this.#log.info('network cost changed', { kind: cost.kind, source: cost.source, network: cost.network });
+    }
+    const prev = this.#netGate.state;
+    const next = observeNetwork(prev, cost, this.#netCostAt);
+    if (needsPersist(prev, next)) {
+      const failure = await this.#netGate.set(next);
+      if (failure !== undefined) this.#log.warn('could not persist the network gate', { error: describe(failure) });
+    } else {
+      // Memory only: the one field that moved is a refreshed timestamp.
+      this.#netGate.setMemory(next);
+    }
+    return cost;
+  }
+
+  async #networkGateDecision(fresh = false): Promise<GateDecision> {
+    const cost = await this.#networkReading(fresh);
+    return decideNetworkGate({ cost, state: this.#netGate.state, now: Date.now() });
+  }
+
+  /**
+   * One look at a run in flight: has the connection turned metered, or the person's cap run out?
+   * @returns true when the run was told to stop and the rest of the tick must be skipped.
+   */
+  async #meteredTick(machineId: string, active: ActiveMachineRun): Promise<boolean> {
+    let decision: GateDecision;
+    try {
+      // Fresh, not cached: a laptop that joins a tether mid-run must stop within one poll, not
+      // after the 5-minute cache — that window is gigabytes at bridge speed on somebody's data plan.
+      decision = await this.#networkGateDecision(true);
+    } catch (err) {
+      // The probe cannot throw, but a persistence hiccup must not take the brake tick down with it.
+      this.#log.warn('network gate tick failed', { machineId, error: describe(err) });
+      return false;
+    }
+    // Re-read: the probe was awaited and the run may have settled, been stopped or been frozen.
+    if (this.#machineRuns.get(machineId) !== active || active.brakeCause !== undefined) return false;
+    if (active.suspended !== undefined || active.run.stopRequested() !== undefined) return false;
+
+    if (decision.kind === 'hold') {
+      active.meteredStop = 'metered';
+      this.#log.info('machine backup stopped: the connection is metered', { machineId, network: decision.hold.network });
+      active.run.stop('paused');
+      return true;
+    }
+    // The cap belongs to the allowance and exists only while the link is metered: once the laptop is
+    // on home Wi-Fi `decision.viaAllowance` is false and nothing is limited. It is read from the
+    // CURRENT allowance each time, so a later "no limit" is honoured by a run already going.
+    if (decision.viaAllowance && decision.capBytes !== undefined) {
+      const used = this.#uploadStatus().usedBytes;
+      // Baseline on first sight, and again if the quota window rolled (used went DOWN): spend before
+      // that is forgotten, which errs towards letting the run go on rather than stopping it for nothing.
+      if (active.meteredStartUsedBytes === undefined || used < active.meteredStartUsedBytes) {
+        active.meteredStartUsedBytes = used;
+      }
+      if (used - active.meteredStartUsedBytes >= decision.capBytes) {
+        active.meteredStop = 'cap';
+        this.#log.info('machine backup stopped: the metered-connection cap is spent', { machineId, capBytes: decision.capBytes });
+        await this.#netGate.set(endAllowanceAfterCap(this.#netGate.state, Date.now()));
+        active.run.stop('paused');
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** `network.status`: what the daemon knows about the connection and what the person decided. */
+  async networkStatus(): Promise<NetworkGateInfo> {
+    const cost = await this.#networkReading();
+    return gateInfo(cost, this.#netGate.state, Date.now());
+  }
+
+  /** `network.decide`: the person's answer to "this connection is metered". */
+  async networkDecide(choice: GateChoice, capBytes?: number, expectedNetwork?: string): Promise<NetworkGateInfo> {
+    const cost = await this.#networkReading(true);
+    const now = Date.now();
+    // "This network is unlimited" binds to a NAME; the person agreed to the one on the screen. If the
+    // machine roamed since, trusting whatever it is on now would be trusting a stranger.
+    if (
+      choice === 'trust-network' &&
+      expectedNetwork !== undefined &&
+      expectedNetwork.normalize('NFKC').toLowerCase() !== (cost.network ?? '').normalize('NFKC').toLowerCase()
+    ) {
+      throw new ControlError('conflict', 'The connection changed while the question was open. Please decide again.');
+    }
+    let next: NetworkGateState;
+    try {
+      next = applyGateChoice(this.#netGate.state, { choice, capBytes }, now, cost.network);
+    } catch (err) {
+      if (err instanceof NetworkChoiceError) throw new ControlError('bad_request', err.message);
+      throw err;
+    }
+    const failure = await this.#netGate.set(next);
+    if (failure !== undefined) {
+      // The answer holds in memory for this daemon's life; say so rather than pretend it is durable.
+      this.#log.warn('could not persist the network choice', { error: describe(failure) });
+    }
+    // `trust-network` changes what the probe says, so read again before answering.
+    const after = choice === 'trust-network' ? await this.#networkReading(true) : cost;
+    this.#activity.add({
+      level: 'info',
+      message:
+        choice === 'allow'
+          ? `Backups may use the metered connection${capBytes !== undefined ? ` (up to ${gib(capBytes)})` : ''} for 12 hours.`
+          : choice === 'wait'
+            ? 'Backups keep waiting for an unlimited connection; the question comes back in 24 hours.'
+            : `"${cost.network ?? 'This network'}" is remembered as an unlimited connection.`,
+    });
+    // A machine refused for the metered link would otherwise sit out its 5-minute retry.
+    if (choice !== 'wait') {
+      for (const machine of this.#machines.list()) {
+        const state = this.#machineState.get(machine.id);
+        if (state?.hold?.kind === 'metered') {
+          delete state.pausedUntil;
+          this.#setMachineHold(machine.id, undefined);
+        }
+      }
+      void this.#machineTick();
+    }
+    this.#statusDirty();
+    return gateInfo(after, this.#netGate.state, Date.now());
+  }
+
   /**
    * Refuse to start work that is certain to fail, with the reason a client can act on.
    *
@@ -5498,6 +5739,27 @@ function bridgeUnavailableMessage(condition: coreTransport.BridgeCondition): str
     : `the Scramble bridge is ${condition}`;
 }
 
+/** How long a connection reading is trusted. A run start and a change of network read fresh anyway. */
+const NETWORK_COST_TTL_MS = 5 * 60 * 1000;
+
+/**
+ * Run one FIXED command and return its stdout. Used only by the network-cost probe: the file and
+ * the arguments are constants in `@lowscramble/core`, never built from a network name or a setting.
+ */
+function runFixedCommand(file: string, args: readonly string[], timeoutMs: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      file,
+      [...args],
+      { timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024, encoding: 'utf8' },
+      (err, stdout) => {
+        if (err) reject(err);
+        else resolve(stdout);
+      },
+    );
+  });
+}
+
 /**
  * One sentence for a machine's hold, written for a person.
  *
@@ -5515,6 +5777,11 @@ function holdMessage(hold: MachineBackupHold): string {
         : "Today's upload allowance for this machine is spent. It continues when the window reopens.";
     case 'quota-unreadable':
       return hold.message;
+    case 'metered':
+      return hold.needsDecision
+        ? 'No unlimited connection for two days. Back up over this one anyway, or keep waiting?'
+        : `The connection${hold.network !== undefined ? ` "${hold.network}"` : ''} is metered, so nothing is uploaded. ` +
+          'The backup continues by itself on an unlimited connection.';
     case 'error':
       return hold.message;
     default: {

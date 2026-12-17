@@ -150,6 +150,9 @@ const api: LowScrambleBridge = {
   machineBackupRemove: (machineId: string) => ipcRenderer.invoke(CHANNELS.backupRemove, machineId),
   machineBackupNow: (machineId: string) => ipcRenderer.invoke(CHANNELS.backupNow, machineId),
   machineBackupCancel: (machineId: string) => ipcRenderer.invoke(CHANNELS.backupCancel, machineId),
+  networkStatus: () => ipcRenderer.invoke(CHANNELS.networkStatus),
+  networkDecide: (choice: 'allow' | 'wait' | 'trust-network', capBytes?: number, expectedNetwork?: string) =>
+    ipcRenderer.invoke(CHANNELS.networkDecide, choice, capBytes, expectedNetwork),
   machineRestorePoints: (machineId: string, limit?: number) =>
     ipcRenderer.invoke(CHANNELS.backupRestorePoints, machineId, limit),
   machineBrowse: (machineId: string, snapshotId: string, path?: string) =>

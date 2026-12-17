@@ -156,6 +156,10 @@ function describeHold(hold: NonNullable<MachineBackupStatus['hold']>): string {
       return hold.cause === 'budget-spent'
         ? "This machine's share of today's upload allowance is spent. It continues when the window resets."
         : "The account's daily upload allowance is nearly gone. It continues when the window resets.";
+    case 'metered':
+      return hold.needsDecision
+        ? 'Waiting on an unlimited connection for two days — it needs your decision.'
+        : 'Waiting for an unlimited connection. It continues by itself once there is one.';
     case 'quota-unreadable':
     case 'error':
       return hold.message;

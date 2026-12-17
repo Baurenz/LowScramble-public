@@ -34,6 +34,7 @@ import {
 } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { isActiveBackupPhase, machineTone, useAppStore } from '@/store/useAppStore';
+import { useMeteredDialog } from '@/store/useMeteredDialog';
 
 /**
  * One machine's restore points: a single line that expands into the days you can go back to.
@@ -536,6 +537,8 @@ function HoldNotice({ machine }: { machine: MachineBackupStatus }): React.JSX.El
     );
   }
 
+  if (hold.kind === 'metered') return <MeteredHoldNote hold={hold} />;
+
   const text =
     hold.kind === 'paused'
       ? 'Paused. No run is started until you turn it back on; everything already uploaded stays.'
@@ -554,6 +557,26 @@ function HoldNotice({ machine }: { machine: MachineBackupStatus }): React.JSX.El
     <p className="border-state-warn/30 bg-state-warn/8 text-ink-2 rounded-md border p-2.5 text-2xs leading-relaxed">
       {text}
     </p>
+  );
+}
+
+function MeteredHoldNote({
+  hold,
+}: {
+  hold: Extract<NonNullable<MachineBackupStatus['hold']>, { kind: 'metered' }>;
+}): React.JSX.Element {
+  const show = useMeteredDialog((s) => s.show);
+  return (
+    <div className="border-state-warn/30 bg-state-warn/8 text-ink-2 flex items-center gap-3 rounded-md border p-2.5 text-2xs leading-relaxed">
+      <p className="min-w-0 flex-1">
+        {hold.network !== undefined ? `“${hold.network}” is a metered connection, so ` : 'This is a metered connection, so '}
+        nothing is uploaded. Backups continue by themselves on an unlimited one.
+        {hold.needsDecision ? ' No unlimited connection has been seen for two days.' : ''}
+      </p>
+      <Button className="min-h-11 shrink-0" variant={hold.needsDecision ? 'default' : 'outline'} onClick={show}>
+        {hold.needsDecision ? 'Decide' : 'Options'}
+      </Button>
+    </div>
   );
 }
 

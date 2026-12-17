@@ -939,7 +939,16 @@ export function runMessageFor(input: {
   message: string;
   stopped?: MachineBackupStopReason;
   brakeCause?: 'reserve-reached' | 'budget-spent' | 'quota-unreadable';
+  meteredStop?: 'metered' | 'cap';
 }): string {
+  // The runner's own text for `paused` says "turning it back on continues from here" — true of the
+  // pause switch, false here: the machine is switched on and waits for the connection by itself.
+  if (input.stopped === 'paused' && input.meteredStop === 'metered') {
+    return 'Stopped: the connection became metered. Everything already uploaded is kept; it continues on an unlimited connection.';
+  }
+  if (input.stopped === 'paused' && input.meteredStop === 'cap') {
+    return 'Stopped: the upload limit you set for this metered connection is reached. Everything already uploaded is kept.';
+  }
   if (input.stopped === 'quota-brake' && input.brakeCause === 'quota-unreadable') {
     return QUOTA_UNREADABLE_STOPPED_TEXT;
   }

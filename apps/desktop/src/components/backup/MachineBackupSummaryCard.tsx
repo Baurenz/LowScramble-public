@@ -80,6 +80,7 @@ function machineSummaryLine(
   if (!machineIsRecoverable(machine)) return 'No restore point yet — cannot be recovered';
   if (machine.hold?.kind === 'error') return 'Last attempt failed';
   if (machine.hold?.kind === 'waiting-for-quota') return "Waiting for today's upload allowance";
+  if (machine.hold?.kind === 'metered') return 'Waiting for an unlimited connection';
   if (machine.hold?.kind === 'paused' || !machine.enabled) return 'Paused';
   if (machine.latestRestorePoint !== undefined) {
     return `Last restore point ${formatRelative(machine.latestRestorePoint.at)}`;

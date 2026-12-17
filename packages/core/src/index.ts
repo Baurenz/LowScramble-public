@@ -31,6 +31,7 @@ export * from './secrets/factory.js';
 export * as transport from './transport/index.js';
 export * as sync from './sync/index.js';
 export * as process from './process/index.js';
+export * as network from './network/index.js';
 export * as rclone from './rclone/index.js';
 // Namespaced rather than flat: `buildBackupArgs` here builds a *restic* argv, and `sync`'s builds
 // an rclone one. Two same-named exporters in one flat namespace is a defect waiting to happen.

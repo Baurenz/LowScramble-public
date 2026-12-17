@@ -26,6 +26,7 @@ import type {
   FsEntry,
   MachineBackupCreateInput,
   MachineBackupInfo,
+  NetworkGateInfo,
   MachineBackupPatch,
   MachineBackupStatus,
   QuotaChoice,
@@ -114,6 +115,14 @@ export interface DaemonPorts {
   runMachineBackup(machineId: string): Promise<string>;
   /** @returns whether there was a run to stop. Stopping is lossless — restic keeps its packs. */
   cancelMachineBackup(machineId: string): Promise<boolean>;
+  /** The connection's cost and the person's standing answer about it. */
+  networkStatus(): Promise<NetworkGateInfo>;
+  /** The person's answer to "this connection is metered". Rejects a nonsense `capBytes` with `bad_request`. */
+  networkDecide(
+    choice: 'allow' | 'wait' | 'trust-network',
+    capBytes?: number,
+    expectedNetwork?: string,
+  ): Promise<NetworkGateInfo>;
   /** Lists the repository's snapshots. Costs a listing over the bridge — never call it on a poll. */
   listRestorePoints(machineId: string, limit?: number): Promise<RestorePointInfo[]>;
   /** Lists ONE directory inside a restore point. Never recursive — see the op's contract. */

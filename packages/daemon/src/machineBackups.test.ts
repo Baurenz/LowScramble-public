@@ -1207,3 +1207,13 @@ void test('a run with no reading yet has spent nothing that could be charged', (
   // The server's figure never rises inside a window; if a reading says it did, nothing is credited.
   assert.equal(observedWindowSpend(window, 45e9), 0);
 });
+
+void test('a stop for the connection is not worded as the pause switch', () => {
+  const runner = 'Paused. Everything already uploaded is kept — turning it back on continues from here.';
+  const metered = runMessageFor({ message: runner, stopped: 'paused', meteredStop: 'metered' });
+  assert.match(metered, /metered/);
+  assert.doesNotMatch(metered, /turning it back on/);
+  assert.match(runMessageFor({ message: runner, stopped: 'paused', meteredStop: 'cap' }), /limit/);
+  // The user's own pause keeps the runner's wording.
+  assert.equal(runMessageFor({ message: runner, stopped: 'paused' }), runner);
+});

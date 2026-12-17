@@ -91,6 +91,8 @@ export const CONTROL_OPS = [
   'backup.remove',
   'backup.now',
   'backup.cancel',
+  'network.status',
+  'network.decide',
   'backup.restorePoints',
   'backup.browse',
   'backup.restore',
@@ -151,6 +153,9 @@ const MUTATING_OPS = new Set<ControlOp>([
   // interleave with the `backup.now` that started the run it is trying to stop.
   'backup.now',
   'backup.cancel',
+  // Writes the gate file and releases machines refused for the metered link; serialised so two
+  // answers (two windows open) cannot interleave their reads and writes.
+  'network.decide',
   // A restore writes to the filesystem and monopolises the repository connection, so it is
   // serialised exactly like `backup.now` — two concurrent restores into overlapping targets would
   // race each other file by file, and `backup.restore.cancel` must not interleave with the
@@ -494,6 +499,26 @@ async function dispatch(ports: DaemonPorts, request: ControlRequest): Promise<un
       return {
         cancelled: await ports.cancelMachineBackup(str(request.machineId, 'machineId', MAX_ID_CHARS)),
       };
+
+    case 'network.status':
+      return { network: await ports.networkStatus() };
+
+    case 'network.decide': {
+      const choice = request.choice;
+      if (choice !== 'allow' && choice !== 'wait' && choice !== 'trust-network') {
+        throw new ControlError('bad_request', 'choice must be allow, wait or trust-network');
+      }
+      // A cap only means something for `allow`; accepting it elsewhere would be a silent no-op.
+      const capBytes = optInt(request.capBytes, 'capBytes', 1, 2 ** 50);
+      if (capBytes !== undefined && choice !== 'allow') {
+        throw new ControlError('bad_request', 'capBytes only applies to choice "allow"');
+      }
+      const expectedNetwork = optStr(request.expectedNetwork, 'expectedNetwork', 200);
+      if (expectedNetwork !== undefined && choice !== 'trust-network') {
+        throw new ControlError('bad_request', 'expectedNetwork only applies to choice "trust-network"');
+      }
+      return { network: await ports.networkDecide(choice, capBytes, expectedNetwork) };
+    }
 
     case 'backup.restorePoints': {
       const machineId = str(request.machineId, 'machineId', MAX_ID_CHARS);

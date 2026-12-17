@@ -39,6 +39,7 @@ import type {
   MachineBackupInfo,
   MachineBackupPatch,
   MachineBackupStatus,
+  NetworkGateInfo,
   QuotaChoice,
   RestorePointInfo,
   SyncConflict,
@@ -106,6 +107,8 @@ export const CHANNELS = {
   backupRemove: 'lowscramble:backup.remove',
   backupNow: 'lowscramble:backup.now',
   backupCancel: 'lowscramble:backup.cancel',
+  networkStatus: 'lowscramble:network.status',
+  networkDecide: 'lowscramble:network.decide',
   backupRestorePoints: 'lowscramble:backup.restorePoints',
   backupBrowse: 'lowscramble:backup.browse',
   backupRestore: 'lowscramble:backup.restore',
@@ -494,6 +497,17 @@ export interface LowScrambleBridge {
   machineBackupRemove(machineId: string): R<{ ok: true }>;
   machineBackupNow(machineId: string): R<{ runId: string }>;
   machineBackupCancel(machineId: string): R<{ cancelled: boolean }>;
+  /** Is the connection this daemon uploads over metered, and what did the person decide about it? */
+  networkStatus(): R<{ network: NetworkGateInfo }>;
+  /**
+   * The answer to "this connection is metered". `capBytes` only goes with `allow`. Not gated by the
+   * "Pause all syncing" latch: it releases nothing by itself past what the person just chose.
+   */
+  networkDecide(
+    choice: 'allow' | 'wait' | 'trust-network',
+    capBytes?: number,
+    expectedNetwork?: string,
+  ): R<{ network: NetworkGateInfo }>;
   /**
    * List the repository's restore points.
    *
