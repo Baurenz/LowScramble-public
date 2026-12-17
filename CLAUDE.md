@@ -15,7 +15,8 @@ private `LowScramble` repo's vault, but sometimes a direct dev target too (see i
 `DECISIONS.md` ADR-0015). **`HQ.md` is the ROUTER**. Only these two load every session:
 
 @../../obsidian/LowScramble-public/HQ.md
-@../../obsidian/LowScramble-public/TODO.md
+
+Open work: on "continue / weiter / what's next" read `TODO.md` of the vault on demand (`know_read vault/LowScramble-public/TODO.md`, or `know_find`); it is NOT imported at session start (saves its size on every start).
 
 Read on demand via HQ's routing table — this vault's own `DECISIONS.md` for decisions made in
 THIS repo, or the private `LowScramble` vault (linked from this HQ) for everything else: vision,
