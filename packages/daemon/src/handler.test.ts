@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { DirectFolderPair, DirectTarget, FolderPair, Vault } from '@lowscramble/core';
+import type { DirectTarget, FolderPair, Vault } from '@lowscramble/core';
 import type {
   ControlOp,
   ControlRequest,
   ControlResponse,
   DaemonStatus,
   DeviceSettingsPatch,
+  DirectFolderPairInfo,
   MachineBackupInfo,
   MachineBackupPatch,
   MachineBackupStatus,
@@ -53,7 +54,7 @@ const DIRECT_TARGET: DirectTarget = {
   updatedAt: '2026-08-15T10:00:00.000Z',
 };
 
-const DIRECT_PAIR: DirectFolderPair = {
+const DIRECT_PAIR: DirectFolderPairInfo = {
   id: 'dp1',
   targetId: 't1',
   localPath: '/data/dj',
@@ -126,6 +127,7 @@ function fakePorts(overrides: Partial<DaemonPorts> = {}): DaemonPorts {
     createDirectTarget: async () => DIRECT_TARGET,
     updateDirectTarget: async () => DIRECT_TARGET,
     removeDirectTarget: async () => undefined,
+    directTargetUsedByEvents: () => false,
     addDirectFolder: async () => DIRECT_PAIR,
     updateDirectFolder: async () => DIRECT_PAIR,
     removeDirectFolder: async () => undefined,

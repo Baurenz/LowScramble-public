@@ -20,6 +20,8 @@ import type {
   BackupRetention,
   CryptOptions,
   DirectFolderPair,
+  DirectPairEvents,
+  DirectPairEventsInfo,
   DirectTarget,
   FolderPair,
   MachineBackupExecutor,
@@ -33,7 +35,20 @@ import type {
   diag,
 } from '@lowscramble/core';
 
-export type { UploadPriority, VaultEncryption, DirectFolderPair, DirectTarget };
+export type {
+  UploadPriority,
+  VaultEncryption,
+  DirectFolderPair,
+  DirectPairEvents,
+  DirectPairEventsInfo,
+  DirectTarget,
+};
+
+/**
+ * A direct folder pair as a client sees it: its `events` block with the remote command lines
+ * redacted (see core's `redactDirectPairEvents`). Commands are write-only over the control API.
+ */
+export type DirectFolderPairInfo = Omit<DirectFolderPair, 'events'> & { events?: DirectPairEventsInfo };
 export type {
   BackupRetention,
   MachineBackupExecutor,
@@ -383,6 +398,21 @@ export interface DirectFolderPairStatus {
    * directly inside the folder, but not necessarily for a content change several levels deep.
    */
   localLastModified?: string; // ISO 8601
+  /**
+   * The pair's event-triggered sync config, when it has one — commands redacted to flags.
+   * Absent = timer-driven as before.
+   */
+  events?: DirectPairEventsInfo;
+  /**
+   * Live state of the pair's event machinery — present only while it runs (auto-sync on, pair
+   * enabled, `events` set). `hints` is the ssh hint session; `pendingRerun` means changes arrived
+   * during the current run and one follow-up run is queued.
+   */
+  eventState?: {
+    watching: boolean;
+    hints?: 'connecting' | 'connected' | 'waiting' | 'stopped';
+    pendingRerun: boolean;
+  };
 }
 
 /** One {@link DirectTarget}, with live status for each of its folder pairs. */
@@ -982,6 +1012,14 @@ export interface DirectFolderPatch {
   excludes?: string[];
   remoteSubpath?: string;
   mode?: VaultMode;
+  /**
+   * Event-triggered sync (`{ watchLocal?, hints?, afterChange?, safetyIntervalSec? }`). Validated
+   * strictly by the daemon — unknown keys are `bad_request`. `null` removes the block.
+   * A patch that carries `hints.command` or `afterChange.command` (a remote command line) is
+   * accepted over the LOCAL socket/pipe only; over the tailnet TCP listener it is `unauthorized`
+   * (ADR-0007). Responses never echo commands back.
+   */
+  events?: DirectPairEvents | null;
 }
 
 /**
@@ -1217,8 +1255,8 @@ export interface ControlResultMap {
   'direct.target.create': { target: DirectTarget };
   'direct.target.update': { target: DirectTarget };
   'direct.target.remove': { ok: true };
-  'direct.folder.add': { pair: DirectFolderPair };
-  'direct.folder.update': { pair: DirectFolderPair };
+  'direct.folder.add': { pair: DirectFolderPairInfo };
+  'direct.folder.update': { pair: DirectFolderPairInfo };
   'direct.folder.remove': { ok: true };
   'direct.sync.now': { jobIds: string[] };
   'direct.sync.cancel': { cancelled: string[] };

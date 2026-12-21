@@ -1047,6 +1047,17 @@ export class SyncEngine {
       // rclone actually *hit* the cutoff, and a capped run that finished the folder with room to
       // spare must read as complete so the staging is torn down.
       ...(obs.transferBudgetReached ? { budgetReached: true } : {}),
+      ...(obs.stats !== undefined
+        ? {
+            // The stats object is rclone's JSON cast, not parsed — a missing counter reads as 0.
+            changes: {
+              transfers: countOf(obs.stats.transfers),
+              deletes: countOf(obs.stats.deletes),
+              deletedDirs: countOf(obs.stats.deletedDirs),
+              renames: countOf(obs.stats.renames),
+            },
+          }
+        : {}),
     };
 
     record.phase = phase;
@@ -1339,6 +1350,10 @@ function emptyObservations(): RunObservations {
     bisyncSuccessful: false,
     logTail: [],
   };
+}
+
+function countOf(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
 
 /** One line for `FolderPairStatus.lastSync.summary`, built from rclone's final stats sample. */

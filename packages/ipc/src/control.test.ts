@@ -305,3 +305,23 @@ test(
     }
   },
 );
+
+test('the handler is told which transport a request came in on', { skip: process.platform === 'win32' }, async () => {
+  const target = unixTarget('meta');
+  const seen: unknown[] = [];
+  const server = new ControlServer({
+    target,
+    handler: async (_req, meta): Promise<ControlResponse> => {
+      seen.push(meta);
+      return { ok: true };
+    },
+  });
+  await server.listen();
+  try {
+    const client = new ControlClient({ target });
+    await client.request({ op: 'status' });
+    assert.deepEqual(seen, [{ transport: 'unix' }]);
+  } finally {
+    await server.close();
+  }
+});

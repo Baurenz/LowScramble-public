@@ -62,6 +62,7 @@ import {
   systemLayout,
   rawBoot,
   sync as coreSync,
+  directEvents as coreDirectEvents,
   transport as coreTransport,
   diag as coreDiag,
   network as coreNetwork,
@@ -110,6 +111,7 @@ import {
   type DeviceSettingsPatch,
   type DirectFolderAddInput,
   type DirectFolderPairStatus,
+  type DirectFolderPairInfo,
   type DirectFolderPatch,
   type DirectTargetCreateInput,
   type DirectTargetPatch,
@@ -238,6 +240,8 @@ const MIN_STAGED_RUN_BYTES = 1_000_000_000;
  * waiting is borne by every status poll on the machine. See {@link Daemon.#directPairStatus}.
  */
 const LOCAL_STAT_TIMEOUT_MS = 2_000;
+/** How often event-triggered sync re-reads its (in-memory) pair config as a catch-all. */
+const EVENT_SYNC_REFRESH_MS = 30_000;
 
 export interface DaemonStartOptions {
   config: DaemonConfig;
@@ -380,6 +384,11 @@ export class Daemon implements DaemonPorts {
   readonly #machineRuns = new Map<string, ActiveMachineRun>();
   /** Machine id → what the daemon remembers between runs. In-memory; rebuilt from `lastRun`. */
   readonly #machineState = new Map<string, MachineRunState>();
+  /**
+   * Last refusal logged per machine, so a refusal that repeats every tick (once a minute) is logged when
+   * its reason changes and at most hourly otherwise — not 1,440 identical lines a day.
+   */
+  readonly #refusalLogged = new Map<string, { reason: string; at: number }>();
   /** Machine id → the newest progress frame, so a client that reconnects mid-run still sees it. */
   readonly #machineProgress = new Map<string, MachineBackupProgressInfo>();
   /** At most one restore per machine — see `restoreFromBackup`. */
@@ -462,6 +471,24 @@ export class Daemon implements DaemonPorts {
    * target has no interval field of its own today, so there is nothing more specific to read.
    */
   readonly #directScheduler: coreSync.Scheduler;
+  /**
+   * Event-triggered sync for direct pairs that carry an `events` block (local watcher, hint
+   * session, after-change hook) — see core's `direct/events/` and the vault note
+   * `features/Event-Triggered-Sync.md`. Runs exactly when `#directScheduler` does (auto-sync on);
+   * a pair without an `events` block never reaches it.
+   */
+  readonly #eventSync: coreDirectEvents.DirectEventSync;
+  /** Pairs whose current job was started by `#eventSync` (so its start is already logged). */
+  readonly #eventLaunched = new Set<string>();
+  /**
+   * Set only for the synchronous span of `#directEngine.run()` in `#launchDirectForEvent`: the
+   * engine emits `job.queued` inside that call when — and only when — it creates a NEW job, so the
+   * queued handler can tell "our launch made this job" from "run() joined an existing one".
+   */
+  readonly #eventLaunchPending = new Map<string, coreDirectEvents.EventSyncReason[]>();
+  /** Pairs whose "cannot run automatically" note was already logged — cleared on a good run. */
+  readonly #eventBlockedNoted = new Set<string>();
+  #eventRefreshTimer: NodeJS.Timeout | undefined;
   /**
    * The one slow retry a crash-looping bridge gets — armed by the bridge's `crash-loop` condition,
    * disarmed by every other one and by shutdown, firing {@link Daemon.#retryBridgeAfterCrashLoop}.
@@ -642,6 +669,19 @@ export class Daemon implements DaemonPorts {
       plan: () => this.#directPlan(),
       onError: (err) =>
         this.#log.warn('scheduled direct sync failed to start', { error: describe(err) }),
+    });
+    this.#eventSync = new coreDirectEvents.DirectEventSync({
+      ports: {
+        pairs: () => this.#eventPairSpecs(),
+        target: (id) => this.#directTargets.get(id),
+        isBusy: (pairId) => this.#directEngine.isBusy(pairId),
+        launch: (targetId, pairId, reasons) => this.#launchDirectForEvent(targetId, pairId, reasons),
+        activity: (level, targetId, pairId, message) =>
+          this.#activity.add({ level, vaultId: targetId, pairId, message }),
+        edgesChanged: (targetId, pairId, live) => this.#onEventEdgesChanged(targetId, pairId, live),
+      },
+      // A fixed system location or nothing — never a PATH lookup (see `resolveSshBinary`).
+      sshBinary: coreDirectEvents.resolveSshBinary(parts.env) ?? null,
     });
     this.#bridgeCrashLoopRetry = new CrashLoopRetry({
       intervalMs: CRASH_LOOP_RETRY_INTERVAL_MS,
@@ -932,6 +972,7 @@ export class Daemon implements DaemonPorts {
     if (this.#settings.device().autoSyncEnabled) {
       this.#scheduler.start();
       this.#directScheduler.start();
+      this.#startEventSync();
       this.#startMachineScheduler();
     }
     this.#statusHeartbeat = setInterval(() => this.#statusEvents.request(), STATUS_HEARTBEAT_MS);
@@ -1005,6 +1046,7 @@ export class Daemon implements DaemonPorts {
       this.#ready = false;
       this.#scheduler.stop();
       this.#directScheduler.stop();
+      this.#stopEventSync();
       this.#stopMachineScheduler();
       this.#bridgeCrashLoopRetry.disarm();
       this.#rcloneCrashLoopRetry.disarm();
@@ -1074,6 +1116,7 @@ export class Daemon implements DaemonPorts {
     this.#log.info('graceful shutdown requested — draining active sync jobs before exit', { timeoutMs });
     this.#scheduler.stop();
     this.#directScheduler.stop();
+    this.#stopEventSync();
     this.#stopMachineScheduler();
     this.#bridgeCrashLoopRetry.disarm();
     this.#rcloneCrashLoopRetry.disarm();
@@ -1207,6 +1250,10 @@ export class Daemon implements DaemonPorts {
       this.#statusDirty();
     });
 
+    // Any direct target/pair change may change which pairs are event-driven or how their ssh
+    // sessions connect; `refresh()` restarts exactly the pairs whose effective config changed.
+    this.#directTargets.on(() => this.#eventSync.refresh());
+
     this.#engine.on((event) => {
       switch (event.type) {
         case 'job.queued':
@@ -1286,7 +1333,36 @@ export class Daemon implements DaemonPorts {
     // second engine exists to avoid.
     this.#directEngine.on((event) => {
       switch (event.type) {
-        case 'job.queued':
+        case 'job.queued': {
+          const pending = this.#eventLaunchPending.get(event.job.pairId);
+          if (pending !== undefined) {
+            // A NEW job created by an event launch (see `#eventLaunchPending`).
+            this.#eventLaunched.add(event.job.pairId);
+            this.#activity.add({
+              level: 'info',
+              vaultId: event.job.vaultId,
+              pairId: event.job.pairId,
+              message: `Sync started by: ${coreDirectEvents.describeReasons(pending)}`,
+            });
+          } else if (
+            // The scheduler's run of an event-driven pair IS the safety net — say so, so the log
+            // reads "started by: …" for every automatic run of such a pair, not only the edge ones.
+            event.job.trigger === 'schedule' &&
+            !this.#eventLaunched.has(event.job.pairId) &&
+            this.#eventSync.hasEdges(event.job.pairId)
+          ) {
+            this.#activity.add({
+              level: 'info',
+              vaultId: event.job.vaultId,
+              pairId: event.job.pairId,
+              message: 'Sync started by: safety interval',
+            });
+          }
+          this.#noteSourceSize(this.#localPathFor(event.job.vaultId, event.job.pairId));
+          this.#progress.push(mapProgress(event.job.progress));
+          this.#statusDirty();
+          break;
+        }
         case 'job.started':
           this.#noteSourceSize(this.#localPathFor(event.job.vaultId, event.job.pairId));
           this.#progress.push(mapProgress(event.job.progress));
@@ -1339,6 +1415,15 @@ export class Daemon implements DaemonPorts {
             .catch((err: unknown) =>
               this.#log.warn('could not persist a direct-sync result', { error: describe(err) }),
             );
+          this.#eventLaunched.delete(result.pairId);
+          if (result.ok) this.#eventBlockedNoted.delete(result.pairId);
+          // After-change hook + the one collapsed follow-up run. Any job counts — scheduled, manual
+          // or event-started — because any of them can be the one that changed files.
+          this.#eventSync.jobFinished(result.pairId, {
+            ok: result.ok,
+            changed: coreSync.resultChangedFiles(result),
+            ...(result.failure === 'cancelled' ? { cancelled: true } : {}),
+          });
           this.#statusDirty();
           break;
         }
@@ -1661,17 +1746,130 @@ export class Daemon implements DaemonPorts {
    * state at all.
    */
   #directPlan(): coreSync.SchedulerPlan {
-    const device = this.#settings.device();
-    const interval = this.#settings.global().defaults.syncIntervalSeconds;
     return {
-      autoSyncEnabled: device.autoSyncEnabled,
-      vaults: this.#directTargets.list().map((target) => ({
-        vaultId: target.id,
-        ...(interval > 0 ? { intervalSeconds: interval } : {}),
-        pairs: this.#directTargets.listFolders(target.id).map(toFolderPair),
-        unlocked: true,
-      })),
+      autoSyncEnabled: this.#settings.device().autoSyncEnabled,
+      vaults: directPlanBuckets(
+        this.#directTargets.list(),
+        (targetId) => this.#directTargets.listFolders(targetId),
+        this.#settings.global().defaults.syncIntervalSeconds,
+        // Only an edge that is actually armed moves a pair to the safety interval — see
+        // `DirectEventSync.hasEdges`. False for everything while event sync is stopped.
+        (pair) => this.#eventSync.hasEdges(pair.id),
+      ),
     };
+  }
+
+  // ── event-triggered direct sync ────────────────────────────────────────────
+
+  #startEventSync(): void {
+    this.#eventSync.start();
+    // Settings can change behind DirectTargetManager's back (a folder's master `enabled` switch is
+    // written by the folder API) — a cheap in-memory re-read catches that. Changes made through
+    // DirectTargetManager are picked up at once by the listener registered in `#wireEvents()`.
+    if (this.#eventRefreshTimer === undefined) {
+      this.#eventRefreshTimer = setInterval(() => this.#eventSync.refresh(), EVENT_SYNC_REFRESH_MS);
+      this.#eventRefreshTimer.unref?.();
+    }
+  }
+
+  #stopEventSync(): void {
+    this.#eventSync.stop();
+    if (this.#eventRefreshTimer !== undefined) clearInterval(this.#eventRefreshTimer);
+    this.#eventRefreshTimer = undefined;
+  }
+
+  /** Every direct pair that carries an `events` block, as `DirectEventSync` sees it. */
+  #eventPairSpecs(): coreDirectEvents.EventPairSpec[] {
+    const out: coreDirectEvents.EventPairSpec[] = [];
+    for (const pair of this.#directTargets.listAllFolders()) {
+      if (pair.events === undefined) continue;
+      out.push({
+        targetId: pair.targetId,
+        pairId: pair.id,
+        localPath: pair.localPath,
+        excludes: pair.excludes,
+        enabled: pair.enabled,
+        events: pair.events,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Start a run because an edge fired. Deliberately NOT `directSyncNow()`: that is the user's
+   * "Sync now", which resets the scheduler's backoff and un-parks a failing pair — a stream of
+   * hints must never do that. A pair that needs the user (needs a resync, hit bisync's safety
+   * abort, failed its access check, or was parked after repeated failures) is left alone, with
+   * one activity line, until a run succeeds again.
+   */
+  async #launchDirectForEvent(
+    targetId: string,
+    pairId: string,
+    reasons: coreDirectEvents.EventSyncReason[],
+  ): Promise<coreDirectEvents.PairLaunchResult> {
+    if (!this.#settings.device().autoSyncEnabled || this.#shutdownRequested) return 'skipped';
+    const pair = this.#directTargets.getFolder(targetId, pairId);
+    if (pair === undefined || !pair.enabled) return 'skipped';
+    // `'busy'`, never a silent return: the trigger then rides on that job's end (one follow-up).
+    if (this.#directEngine.isBusy(pairId)) return 'busy';
+    const last = this.#directEngine.lastResult(pairId);
+    const folderPair = toFolderPair(pair);
+    const blocked =
+      this.#directScheduler.isParked(pairId)
+        ? 'it was paused after repeated failures'
+        : last?.needsResync === true ||
+            last?.failure === 'needs-resync' ||
+            last?.failure === 'access-check' ||
+            (await this.#directEngine.needsResync(targetId, folderPair))
+          ? 'it needs a resync'
+          : last?.failure === 'safety-abort'
+            ? 'its last run stopped at the deletion safety limit'
+            : undefined;
+    if (blocked !== undefined) {
+      if (!this.#eventBlockedNoted.has(pairId)) {
+        this.#eventBlockedNoted.add(pairId);
+        this.#activity.add({
+          level: 'warn',
+          vaultId: targetId,
+          pairId,
+          message: `Event-triggered sync skipped: ${blocked}. Use Sync now or Resync once it is sorted.`,
+        });
+      }
+      return 'skipped';
+    }
+    if (this.#directEngine.isBusy(pairId)) return 'busy'; // a job started during the await above
+    // "Sync started by" is logged by the `job.queued` handler, and only if this call really
+    // created a job (see `#eventLaunchPending`).
+    this.#eventLaunchPending.set(pairId, reasons);
+    let promise: Promise<coreSync.SyncJobResult>;
+    try {
+      promise = this.#directEngine.run({ vaultId: targetId, pair: folderPair, trigger: 'schedule' });
+    } finally {
+      this.#eventLaunchPending.delete(pairId);
+    }
+    const created = this.#eventLaunched.has(pairId);
+    promise.catch((err: unknown) => {
+      this.#eventLaunched.delete(pairId);
+      this.#log.warn('event-triggered direct sync failed', { error: describe(err) });
+    });
+    return created ? 'started' : 'busy';
+  }
+
+  /**
+   * A pair's edges went live or dead: it changes scheduler bucket (safety vs normal interval), so
+   * forget its due time — the next tick re-arms it, jittered, at the new interval. A PARKED pair is
+   * left alone: a flapping hint session must never un-park a pair that failed for real.
+   */
+  #onEventEdgesChanged(targetId: string, pairId: string, live: boolean): void {
+    if (!this.#directScheduler.isParked(pairId)) this.#directScheduler.reset(pairId);
+    this.#activity.add({
+      level: 'info',
+      vaultId: targetId,
+      pairId,
+      message: live
+        ? 'Event triggers live — the timer is now only a slow safety net'
+        : 'Event triggers not live — back to the normal sync interval',
+    });
   }
 
   // ── DaemonPorts: status & session ──────────────────────────────────────────
@@ -2022,6 +2220,7 @@ export class Daemon implements DaemonPorts {
       // Missing/unmounted folder — leave it unset rather than failing the whole status call.
     }
     const nextRunAt = this.#directScheduler.dueAt(pair.id);
+    const eventState = this.#eventSync.state(pair.id);
     return {
       pairId: pair.id,
       targetId,
@@ -2045,6 +2244,8 @@ export class Daemon implements DaemonPorts {
           }
         : {}),
       ...(localLastModified !== undefined ? { localLastModified } : {}),
+      ...(pair.events !== undefined ? { events: coreDirectEvents.redactDirectPairEvents(pair.events) } : {}),
+      ...(eventState !== undefined ? { eventState } : {}),
     };
   }
 
@@ -2852,7 +3053,13 @@ export class Daemon implements DaemonPorts {
     this.#statusDirty();
   }
 
-  async addDirectFolder(input: DirectFolderAddInput): Promise<DirectFolderPair> {
+  directTargetUsedByEvents(targetId: string): boolean {
+    return this.#directTargets
+      .listAllFolders()
+      .some((p) => p.events?.hints?.targetId === targetId || p.events?.afterChange?.targetId === targetId);
+  }
+
+  async addDirectFolder(input: DirectFolderAddInput): Promise<DirectFolderPairInfo> {
     const pair = await this.#directTargets.addFolder({
       targetId: input.targetId,
       localPath: input.localPath,
@@ -2868,14 +3075,14 @@ export class Daemon implements DaemonPorts {
       message: `Direct folder added: ${pair.localPath}`,
     });
     this.#statusDirty();
-    return pair;
+    return toPairInfo(pair);
   }
 
   async updateDirectFolder(
     targetId: string,
     pairId: string,
     patch: DirectFolderPatch,
-  ): Promise<DirectFolderPair> {
+  ): Promise<DirectFolderPairInfo> {
     const before = this.#directTargets.getFolder(targetId, pairId);
     const pair = await this.#directTargets.updateFolder(targetId, pairId, patch);
     // Same rule as the vault side (`updateFolder`, `baselineInvalidatedBy`): a changed `remoteSubpath`
@@ -2893,8 +3100,15 @@ export class Daemon implements DaemonPorts {
         }),
       );
     }
+    // The events block decides which scheduler bucket (and so which interval) the pair is in; a
+    // due time computed under the old interval would otherwise stand — up to 6 h after removing
+    // the block, or the old ~15 min after adding it. Forgetting the state re-arms it, jittered, at
+    // the new interval (`Scheduler` treats it as first sight).
+    if (JSON.stringify(before?.events ?? null) !== JSON.stringify(pair.events ?? null)) {
+      this.#directScheduler.reset(pairId);
+    }
     this.#statusDirty();
-    return pair;
+    return toPairInfo(pair);
   }
 
   async removeDirectFolder(targetId: string, pairId: string): Promise<void> {
@@ -3744,13 +3958,23 @@ export class Daemon implements DaemonPorts {
       if (due === undefined || due > now) continue;
       try {
         await this.#startMachineRun(machine);
+        this.#refusalLogged.delete(machine.id);
       } catch (err) {
         // A refusal is not a fault and has already recorded a hold; the log line is for an operator
-        // reading the journal, not for the user, who reads the card.
-        this.#log.info('a scheduled machine backup did not start', {
-          machineId: machine.id,
-          reason: describe(err),
-        });
+        // reading the journal, not for the user, who reads the card. Logged when the reason changes and
+        // at most hourly while it repeats. "Not logged in" is a warn: nothing gets backed up until a
+        // person signs in again (Workstation logged it at info once a minute for 11 days).
+        const reason = describe(err);
+        const last = this.#refusalLogged.get(machine.id);
+        if (last === undefined || last.reason !== reason || now - last.at >= 60 * 60_000) {
+          this.#refusalLogged.set(machine.id, { reason, at: now });
+          const fields = { machineId: machine.id, reason };
+          if (err instanceof ControlError && err.code === 'logged_out') {
+            this.#log.warn('a scheduled machine backup did not start: not logged in to Scramble Cloud', fields);
+          } else {
+            this.#log.info('a scheduled machine backup did not start', fields);
+          }
+        }
       }
       // One per tick either way: a run was started, or a refusal has just set a pause worth
       // respecting before the next machine is considered.
@@ -5472,10 +5696,12 @@ export class Daemon implements DaemonPorts {
     if (this.#settings.device().autoSyncEnabled) {
       this.#scheduler.start();
       this.#directScheduler.start();
+      this.#startEventSync();
       this.#startMachineScheduler();
     } else {
       this.#scheduler.stop();
       this.#directScheduler.stop();
+      this.#stopEventSync();
       // Same switch, deliberately: "do things on your own" is one intent, and a machine that kept
       // seeding after the user turned automation off would be spending the day's allowance behind
       // a dashboard that says nothing runs unattended. A run already in flight is left alone —
@@ -5994,6 +6220,12 @@ function firstLine(text: string): string {
   return flat.length > 400 ? `${flat.slice(0, 400)}…` : flat;
 }
 
+/** A pair as the control API returns it: event commands redacted (write-only over the wire). */
+function toPairInfo(pair: DirectFolderPair): DirectFolderPairInfo {
+  const { events, ...rest } = pair;
+  return events === undefined ? rest : { ...rest, events: coreDirectEvents.redactDirectPairEvents(events) };
+}
+
 /**
  * Adapt a `DirectFolderPair` into the `FolderPair` shape `SyncEngine.run()` (and `Scheduler`)
  * expect. `mode` passes through unchanged — a direct pair may be `'backup'` (the default) or
@@ -6009,6 +6241,48 @@ function toFolderPair(pair: DirectFolderPair): FolderPair {
     enabled: pair.enabled,
     excludes: pair.excludes,
   };
+}
+
+/**
+ * The direct scheduler's buckets: one per target, as before — plus, while event-triggered sync is
+ * running, one single-pair bucket per EVENT-DRIVEN pair (it has a watcher or a hint session), at
+ * that pair's safety interval (default 6 h) instead of the normal one.
+ *
+ * Same `vaultId` (= target id) for every bucket of a target, on purpose: that is what
+ * `resolveTarget` and the job's progress key read, and `Scheduler` keys its per-pair state by
+ * `pair.id`, never by bucket. A pair without an `events` block lands in the target's bucket with
+ * exactly the interval it had before this existed. Exported for testing.
+ */
+export function directPlanBuckets(
+  targets: readonly Pick<DirectTarget, 'id'>[],
+  foldersOf: (targetId: string) => readonly DirectFolderPair[],
+  intervalSeconds: number,
+  /** True when the pair has an ARMED edge (watcher or hint session) right now. */
+  isEventDriven: (pair: DirectFolderPair) => boolean,
+): coreSync.ScheduledVault[] {
+  const vaults: coreSync.ScheduledVault[] = [];
+  for (const target of targets) {
+    const plain: FolderPair[] = [];
+    for (const pair of foldersOf(target.id)) {
+      if (isEventDriven(pair)) {
+        vaults.push({
+          vaultId: target.id,
+          intervalSeconds: coreDirectEvents.safetyIntervalSecOf(pair.events),
+          pairs: [toFolderPair(pair)],
+          unlocked: true,
+        });
+      } else {
+        plain.push(toFolderPair(pair));
+      }
+    }
+    vaults.push({
+      vaultId: target.id,
+      ...(intervalSeconds > 0 ? { intervalSeconds } : {}),
+      pairs: plain,
+      unlocked: true,
+    });
+  }
+  return vaults;
 }
 
 /**

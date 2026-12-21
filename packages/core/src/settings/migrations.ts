@@ -92,6 +92,7 @@ import {
   normaliseVaultRemotePath,
 } from '../vaults/validation.js';
 import type { DirectFolderPair, DirectTarget } from '../direct/types.js';
+import { validateDirectPairEvents, type DirectPairEvents } from '../direct/events/config.js';
 import { deriveFolders } from '../folders/derive.js';
 import type { DestinationRunResult, SyncDestination, SyncFolder } from '../folders/types.js';
 import {
@@ -984,7 +985,20 @@ function parseSyncDestination(
     );
     return undefined;
   }
-  return { ...base, kind: 'direct', targetId };
+  // Optional, additive (no schema bump): absent on every older document, which means exactly
+  // "no event-triggered sync". Invalid → dropped with a repair line, never half-applied.
+  let events: DirectPairEvents | undefined;
+  if (entry['events'] !== undefined) {
+    try {
+      events = validateDirectPairEvents(entry['events'], { targetExists: (t) => validTargetIds.has(t) });
+    } catch (err) {
+      repairs.push(
+        `Folder ${folderLabel}: destination ${id} had an invalid "events" block (${(err as Error).message}); ` +
+          'dropped it — event-triggered sync is off for it.',
+      );
+    }
+  }
+  return { ...base, kind: 'direct', targetId, ...(events !== undefined ? { events } : {}) };
 }
 
 /** Native (v5+) folder parser — mirrors `migrateFolderPair`'s shape for a document that already

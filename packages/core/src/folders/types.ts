@@ -28,6 +28,7 @@
  * at runtime on every save; this module simply must never tempt a caller to put it elsewhere.
  */
 
+import type { DirectPairEvents } from '../direct/events/config.js';
 import type { UploadPriority, VaultMode } from '../vaults/types.js';
 
 /** How one destination's last run ended. Mirrors the shape both old pair types carried. */
@@ -75,6 +76,8 @@ export interface ScrambleDestination extends DestinationBase {
 export interface DirectDestination extends DestinationBase {
   kind: 'direct';
   targetId: string;
+  /** Optional event-triggered sync config — see `direct/events/config.ts`. Absent = unchanged. */
+  events?: DirectPairEvents;
 }
 
 export type SyncDestination = ScrambleDestination | DirectDestination;

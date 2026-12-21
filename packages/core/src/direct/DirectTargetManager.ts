@@ -32,6 +32,7 @@ import {
 } from '../vaults/validation.js';
 import type { VaultMode } from '../vaults/types.js';
 import type { DirectFolderPair, DirectSyncResult, DirectTarget } from './types.js';
+import { validateDirectPairEvents, type DirectPairEvents } from './events/config.js';
 
 export class DirectTargetNotFoundError extends Error {
   readonly targetId: string;
@@ -98,6 +99,11 @@ export interface DirectFolderUpdatePatch {
   excludes?: string[];
   remoteSubpath?: string;
   mode?: VaultMode;
+  /**
+   * Event-triggered sync config. Validated strictly here (`validateDirectPairEvents`); typed
+   * `unknown` because the control API hands it over unparsed. `null` removes the block.
+   */
+  events?: unknown;
 }
 
 export type DirectManagerEvent =
@@ -306,6 +312,15 @@ export class DirectTargetManager {
       draft.folders = draft.folders
         .map((f) => ({ ...f, destinations: f.destinations.filter((d) => !(isDirect(d) && d.targetId === id)) }))
         .filter((f) => f.destinations.length > 0);
+      // Another pair's hint/after-change config may point at this target: drop exactly that part
+      // (narrower than a reload, which drops a block with a dangling reference whole), so nothing
+      // dangles and the rest of the pair's event config survives.
+      for (const dest of draft.folders.flatMap((f) => f.destinations)) {
+        if (!isDirect(dest) || dest.events === undefined) continue;
+        if (dest.events.hints?.targetId === id) delete dest.events.hints;
+        if (dest.events.afterChange?.targetId === id) delete dest.events.afterChange;
+        if (Object.keys(dest.events).length === 0) delete dest.events;
+      }
       draft.directTargets = draft.directTargets.filter((t) => t.id !== id);
     });
     this.#emit({ type: 'target-removed', targetId: id });
@@ -392,6 +407,10 @@ export class DirectTargetManager {
     }
     const excludes = patch.excludes !== undefined ? normaliseExcludes(patch.excludes) : undefined;
     const mode = patch.mode;
+    const events: DirectPairEvents | null | undefined =
+      patch.events === undefined || patch.events === null
+        ? patch.events
+        : this.#validateEvents(patch.events);
 
     let updated: DirectFolderPair | undefined;
     await this.#settings.updateDevice((draft) => {
@@ -422,6 +441,8 @@ export class DirectTargetManager {
       if (patch.enabled !== undefined) dest.enabled = patch.enabled;
       if (excludes !== undefined) dest.excludes = excludes;
       if (remoteSubpath !== undefined) dest.remoteSubpath = remoteSubpath;
+      if (events === null) delete dest.events;
+      else if (events !== undefined) dest.events = events;
       folder.updatedAt = this.#now().toISOString();
       updated = projectDirectFolderPair(folder, dest);
     });
@@ -483,6 +504,30 @@ export class DirectTargetManager {
   // ── internals ──────────────────────────────────────────────────────────────────────────────
 
   /**
+   * Strict `events` validation plus the one check only this manager can make: a target used for
+   * hints or the after-change hook must have a pinned known_hosts file, because those paths run
+   * OpenSSH with `StrictHostKeyChecking=yes` and nothing else would verify the host.
+   */
+  #validateEvents(raw: unknown): DirectPairEvents {
+    const targets = this.#settings.device().directTargets;
+    const events = validateDirectPairEvents(raw, { targetExists: (id) => targets.some((t) => t.id === id) });
+    for (const [field, ref] of [
+      ['events.hints.targetId', events.hints?.targetId],
+      ['events.afterChange.targetId', events.afterChange?.targetId],
+    ] as const) {
+      if (ref === undefined) continue;
+      const target = targets.find((t) => t.id === ref);
+      if (target?.knownHostsFile === undefined) {
+        throw new VaultValidationError(
+          field,
+          `${field}: that target has no pinned known_hosts file, so its host key cannot be verified.`,
+        );
+      }
+    }
+    return events;
+  }
+
+  /**
    * Reject a remote subpath already used by another of THIS TARGET's destinations, on any folder.
    *
    * Mirrors `VaultManager.#assertRemoteSubpathIsFree`: local-path nesting is checked globally now
@@ -530,6 +575,7 @@ function projectDirectFolderPair(folder: SyncFolder, dest: DirectDestination): D
     enabled: folder.enabled && dest.enabled,
     excludes: effectiveExcludes(folder, dest),
     ...(dest.lastSyncedAt !== undefined ? { lastSyncedAt: dest.lastSyncedAt } : {}),
+    ...(dest.events !== undefined ? { events: structuredClone(dest.events) } : {}),
     ...(dest.lastResult !== undefined
       ? {
           lastResult: {

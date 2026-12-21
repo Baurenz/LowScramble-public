@@ -181,6 +181,19 @@ export interface SyncJobResult {
    * first slice and the staging is torn down with 100 GB still on disk.
    */
   budgetReached?: boolean;
+  /**
+   * What the run changed, from rclone's final stats — present only when rclone reported stats.
+   * `deletes` counts deleted files, `deletedDirs` removed directories, `renames` server-side moves
+   * (a `--backup-dir` "deletion" is a move). Read by the after-change hook, which must fire only
+   * when something actually changed; the one-line `message` is for people, not for this.
+   */
+  changes?: { transfers: number; deletes: number; deletedDirs: number; renames: number };
+}
+
+/** True when a run transferred, deleted or moved at least one file or directory. */
+export function resultChangedFiles(result: Pick<SyncJobResult, 'changes'>): boolean {
+  const c = result.changes;
+  return c !== undefined && c.transfers + c.deletes + c.deletedDirs + c.renames > 0;
 }
 
 /**

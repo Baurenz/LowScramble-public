@@ -17,6 +17,7 @@ import type {
   DaemonStatus,
   DeviceSettingsPatch,
   DirectFolderAddInput,
+  DirectFolderPairInfo,
   DirectFolderPatch,
   DirectTargetCreateInput,
   DirectTargetPatch,
@@ -89,12 +90,18 @@ export interface DaemonPorts {
   createDirectTarget(input: DirectTargetCreateInput): Promise<DirectTarget>;
   updateDirectTarget(targetId: string, patch: DirectTargetPatch): Promise<DirectTarget>;
   removeDirectTarget(targetId: string): Promise<void>;
-  addDirectFolder(input: DirectFolderAddInput): Promise<DirectFolderPair>;
+  /**
+   * True when some direct pair's `events` block (hints or afterChange) points at this target —
+   * i.e. its connection details decide where the daemon runs a remote command. ADR-0007: such a
+   * target's connection may only be changed over the local socket/pipe.
+   */
+  directTargetUsedByEvents(targetId: string): boolean;
+  addDirectFolder(input: DirectFolderAddInput): Promise<DirectFolderPairInfo>;
   updateDirectFolder(
     targetId: string,
     pairId: string,
     patch: DirectFolderPatch,
-  ): Promise<DirectFolderPair>;
+  ): Promise<DirectFolderPairInfo>;
   removeDirectFolder(targetId: string, pairId: string): Promise<void>;
   directSyncNow(targetId: string, pairId?: string): Promise<string[]>;
   directCancelSync(targetId: string, pairId?: string): Promise<string[]>;

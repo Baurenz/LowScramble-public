@@ -23,6 +23,14 @@
  */
 
 import type { VaultMode } from '../vaults/types.js';
+import type { DirectPairEvents } from './events/config.js';
+
+export type {
+  DirectPairAfterChange,
+  DirectPairEvents,
+  DirectPairEventsInfo,
+  DirectPairHints,
+} from './events/config.js';
 
 /** One SSH-reachable machine this device can sync directly to. */
 export interface DirectTarget {
@@ -106,4 +114,10 @@ export interface DirectFolderPair {
   excludes: string[];
   lastSyncedAt?: string; // ISO 8601 — set only on a successful (ok: true) run
   lastResult?: DirectSyncResult;
+  /**
+   * Event-triggered sync (local watcher, remote hints, after-change hook). Absent = behaviour
+   * exactly as before it existed. See `events/config.ts` and the vault note
+   * `features/Event-Triggered-Sync.md`.
+   */
+  events?: DirectPairEvents;
 }

@@ -11,7 +11,16 @@ import {
   type UnixControlTarget,
 } from './socketPath.js';
 
-export type ControlHandler = (req: ControlRequest) => Promise<ControlResponse>;
+/**
+ * Where a request came in. The handler needs it for the few operations that are deliberately
+ * refused over the tailnet TCP listener (ADR-0007): writing a remote command line, for one.
+ */
+export interface ControlRequestMeta {
+  transport: 'unix' | 'tcp';
+}
+
+/** `meta` omitted = treat as remote (`tcp`): a caller that does not say is not trusted more. */
+export type ControlHandler = (req: ControlRequest, meta?: ControlRequestMeta) => Promise<ControlResponse>;
 
 export interface ControlServerOptions {
   handler: ControlHandler;
@@ -286,7 +295,7 @@ export class ControlServer {
       return;
     }
     if (req.method === 'POST' && url === `${API}/control`) {
-      await this.handleControl(req, res);
+      await this.handleControl(req, res, transport);
       return;
     }
     res.writeHead(404).end('not found');
@@ -321,7 +330,7 @@ export class ControlServer {
     res.on('close', cleanup);
   }
 
-  private async handleControl(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async handleControl(req: IncomingMessage, res: ServerResponse, transport: TransportKind): Promise<void> {
     try {
       const chunks: Buffer[] = [];
       let bytes = 0;
@@ -338,7 +347,7 @@ export class ControlServer {
       // chunk`) can corrupt a multi-byte UTF-8 sequence that straddles a chunk boundary.
       const body = Buffer.concat(chunks).toString('utf8');
       const parsed = JSON.parse(body) as ControlRequest;
-      const response = await this.opts.handler(parsed);
+      const response = await this.opts.handler(parsed, { transport });
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(response));
     } catch (err) {
       const message = err instanceof Error ? err.message : 'bad request';

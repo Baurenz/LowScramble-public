@@ -25,6 +25,7 @@ import type {
   ControlHandler,
   ControlOp,
   ControlRequest,
+  ControlRequestMeta,
   ControlResponse,
   DeviceSettingsPatch,
   DirectFolderAddInput,
@@ -46,7 +47,12 @@ import type {
 import type { CryptOptions, UploadPriority, VaultMode } from '@lowscramble/core';
 // Values, not types: the two brake floors are re-checked here so a bad number is refused at the
 // wire before it ever reaches core's own validation — and there is exactly one definition of them.
-import { MIN_DAILY_BUDGET_BYTES, MIN_RESERVE_BYTES, MAX_BURST_WINDOW_MINUTES, normaliseLocalPath } from '@lowscramble/core';
+import {
+  MIN_DAILY_BUDGET_BYTES,
+  MIN_RESERVE_BYTES,
+  MAX_BURST_WINDOW_MINUTES,
+  normaliseLocalPath,
+} from '@lowscramble/core';
 import { ControlError, toControlError } from './errors.js';
 import { nullLogger, type LoggerLike } from './logging.js';
 import type { DaemonPorts } from './ports.js';
@@ -207,6 +213,8 @@ const MAX_BANDWIDTH_KIBPS = 10 ** 9;
 const DEFAULT_SHUTDOWN_DRAIN_MS = 120_000;
 const MIN_SHUTDOWN_DRAIN_MS = 0;
 const MAX_SHUTDOWN_DRAIN_MS = 900_000;
+/** `DirectTargetPatch` fields that decide WHERE an ssh connection goes (ADR-0007, events). */
+const TARGET_CONNECTION_FIELDS = ['host', 'port', 'sshUser', 'sshKeyPath', 'knownHostsFile'] as const;
 /** Mirrors `core`'s own `MAX_PROBE_BYTES` — the probe spends real upload quota (ADR-0011). */
 const MAX_SPEEDTEST_PROBE_BYTES = 64 * 1024 * 1024;
 
@@ -235,7 +243,9 @@ export function createControlHandler(options: ControlHandlerOptions): ControlHan
   const mutations = new Serialiser(Math.max(1, options.maxQueuedMutations ?? 32));
   let inFlight = 0;
 
-  return async function handle(raw: ControlRequest): Promise<ControlResponse> {
+  return async function handle(raw: ControlRequest, meta?: ControlRequestMeta): Promise<ControlResponse> {
+    // Fail closed: a caller that does not say where the request came from is treated as remote.
+    const transport = meta?.transport ?? 'tcp';
     const op = (raw as { op?: unknown } | null | undefined)?.op;
     if (typeof op !== 'string' || !OP_SET.has(op)) {
       return fail('bad_request', `unknown control op ${JSON.stringify(String(op))}`);
@@ -258,7 +268,7 @@ export function createControlHandler(options: ControlHandlerOptions): ControlHan
     inFlight += 1;
     try {
       const request = raw;
-      const run = async (): Promise<ControlResponse> => ok(await dispatch(ports, request));
+      const run = async (): Promise<ControlResponse> => ok(await dispatch(ports, request, transport));
       const response = MUTATING_OPS.has(op as ControlOp) ? await mutations.run(run) : await run();
       return response;
     } catch (err) {
@@ -293,7 +303,11 @@ function fail(code: ControlErrorCode, message: string): ControlResponse {
  * The op switch. Returns the `ControlResultMap` payload for the op; throwing is the only way to
  * report failure, so every error takes the one mapping path in `createControlHandler`.
  */
-async function dispatch(ports: DaemonPorts, request: ControlRequest): Promise<unknown> {
+async function dispatch(
+  ports: DaemonPorts,
+  request: ControlRequest,
+  transport: ControlRequestMeta['transport'],
+): Promise<unknown> {
   switch (request.op) {
     case 'status':
       return ports.status();
@@ -411,22 +425,57 @@ async function dispatch(ports: DaemonPorts, request: ControlRequest): Promise<un
     case 'direct.target.create':
       return { target: await ports.createDirectTarget(directTargetCreateInput(request.input)) };
 
-    case 'direct.target.update':
-      return {
-        target: await ports.updateDirectTarget(
-          str(request.targetId, 'targetId', MAX_ID_CHARS),
-          directTargetPatch(request.patch),
-        ),
-      };
+    case 'direct.target.update': {
+      const targetId = str(request.targetId, 'targetId', MAX_ID_CHARS);
+      const patch = directTargetPatch(request.patch);
+      // ADR-0007: re-pointing a target that an `events` block uses re-points a remote command
+      // (the hint `wait`, the stored after-change line) at a host the caller picks.
+      if (
+        transport !== 'unix' &&
+        TARGET_CONNECTION_FIELDS.some((f) => f in patch) &&
+        ports.directTargetUsedByEvents(targetId)
+      ) {
+        throw new ControlError(
+          'unauthorized',
+          'this target is used by event-triggered sync; its connection (host, port, user, key, ' +
+            'known_hosts) can only be changed over the local control socket',
+        );
+      }
+      return { target: await ports.updateDirectTarget(targetId, patch) };
+    }
 
-    case 'direct.target.remove':
-      await ports.removeDirectTarget(str(request.targetId, 'targetId', MAX_ID_CHARS));
+    case 'direct.target.remove': {
+      const targetId = str(request.targetId, 'targetId', MAX_ID_CHARS);
+      if (transport !== 'unix' && ports.directTargetUsedByEvents(targetId)) {
+        throw new ControlError(
+          'unauthorized',
+          'this target is used by event-triggered sync and can only be removed over the local control socket',
+        );
+      }
+      await ports.removeDirectTarget(targetId);
       return { ok: true } as const;
+    }
 
     case 'direct.folder.add':
       return { pair: await ports.addDirectFolder(directFolderAddInput(request.input)) };
 
     case 'direct.folder.update':
+      // ADR-0007: the tailnet listener is a remote control surface. The `events` block decides
+      // which host runs which remote command (even without a `command` key: the hint target runs
+      // `lowhint wait`, afterChange.targetId receives the stored line), so ANY change to it —
+      // including `null` — is local socket/pipe only. Checked on the RAW request.
+      if (
+        transport !== 'unix' &&
+        typeof request.patch === 'object' &&
+        request.patch !== null &&
+        'events' in request.patch
+      ) {
+        throw new ControlError(
+          'unauthorized',
+          'event-triggered sync settings can only be changed over the local control socket, not ' +
+            'over the network',
+        );
+      }
       return {
         pair: await ports.updateDirectFolder(
           str(request.targetId, 'targetId', MAX_ID_CHARS),
@@ -940,11 +989,21 @@ function directFolderPatch(value: unknown): DirectFolderPatch {
   const excludes = optExcludes(raw['excludes'], 'patch.excludes');
   const remoteSubpath = optStr(raw['remoteSubpath'], 'patch.remoteSubpath', MAX_PATH_CHARS);
   const folderMode = optMode(raw['mode'], 'patch.mode');
+  // Shape-checked here (an object or null); its CONTENT is validated strictly by core's
+  // `validateDirectPairEvents` inside `DirectTargetManager.updateFolder` — one validator, so the
+  // control API and a hand-edited device.json can never disagree about what is allowed.
+  const events =
+    raw['events'] === null
+      ? null
+      : raw['events'] !== undefined
+        ? (obj(raw['events'], 'patch.events') as DirectFolderPatch['events'])
+        : undefined;
   return {
     ...(enabled !== undefined ? { enabled } : {}),
     ...(excludes !== undefined ? { excludes } : {}),
     ...(remoteSubpath !== undefined ? { remoteSubpath } : {}),
     ...(folderMode !== undefined ? { mode: folderMode } : {}),
+    ...(events !== undefined ? { events } : {}),
   };
 }
 

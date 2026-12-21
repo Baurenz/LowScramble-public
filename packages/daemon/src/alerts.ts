@@ -177,16 +177,27 @@ export function evaluateConditions(snap: AlertSnapshot, staleMs: number): AlertC
     });
   }
 
-  if (snap.loggedIn === false) {
+  // Two witnesses, either is enough. The CLI's `status` reads the LOCAL session file, so a session
+  // the server has revoked (`SessionKeyNotValid`, e.g. a copied session invalidated by another
+  // device) still reads `loggedIn: true` there; only the bridge, which talks to the server, sees it
+  // and goes `logged-out`. Workstation sat like that for 11 days (2026-12-10..21) with no alert.
+  const bridgeLoggedOut = snap.bridgeCondition === 'logged-out';
+  if (snap.loggedIn === false || bridgeLoggedOut) {
     out.push({
       key: 'logged-out',
       graceMs: 10 * MIN,
       severity: 'urgent',
       subject: `[LowScramble] ${host} is logged out of Scramble — no restore points`,
       body:
-        `${host} has no Scramble session, so it cannot upload and cannot make restore points until it signs in again.\n\n` +
-        `How to fix it:\n${loginSteps(host, snap.platform)}\n\n` +
-        `(If you are sure it is signed in, the Scramble CLI on ${host} is not answering — restart the LowScramble daemon there.)`,
+        (snap.loggedIn === false
+          ? `${host} has no Scramble session, so it cannot upload and cannot make restore points until it signs in again.\n\n`
+          : `Scramble Cloud no longer accepts ${host}'s session (the bridge was signed out by the server; the local ` +
+            `session file still exists, so ${host} may look signed in). It cannot upload and cannot make restore ` +
+            `points until it signs in again. A common cause is the same session being used on another device.\n\n`) +
+        `How to fix it:\n${loginSteps(host, snap.platform)}` +
+        (snap.loggedIn === false
+          ? `\n\n(If you are sure it is signed in, the Scramble CLI on ${host} is not answering — restart the LowScramble daemon there.)`
+          : ''),
     });
   }
 
@@ -579,8 +590,15 @@ export class AlertMonitor {
         this.#o.config.staleMs,
       );
       const present = new Set(conditions.map((c) => c.key));
-      // Could not ask the CLI: an open logged-out condition stays open (neither raised nor cleared).
-      if (base.loggedIn === 'unknown' && this.#state.active['logged-out'] !== undefined) present.add('logged-out');
+      // Could not ask the CLI, or the bridge has no verdict yet (a daemon restart passes through
+      // `starting`; the monitor without a heartbeat says `unknown`): an open logged-out condition stays
+      // open, neither raised nor cleared. Otherwise every daemon restart while signed out would send a
+      // "resolved" and then a new "logged out" ten minutes later. NOT `stopped`: that is the bridge's
+      // deliberate idle state, and holding on it could keep the alert open forever after a re-login.
+      const bridgeUndecided = ['unknown', 'starting'].includes(base.bridgeCondition);
+      if ((base.loggedIn === 'unknown' || bridgeUndecided) && base.loggedIn !== false && this.#state.active['logged-out'] !== undefined) {
+        present.add('logged-out');
+      }
       // Same for a bridge we cannot see (the central monitor has lost the machine's heartbeat).
       if (base.bridgeCondition === 'unknown' && this.#state.active['bridge-dead'] !== undefined) present.add('bridge-dead');
       // Blind: everything open stays open (only `offline` is judged on its own evidence).

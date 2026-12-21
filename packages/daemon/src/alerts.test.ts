@@ -65,12 +65,24 @@ void test('conditions: logged out carries the steps for that platform', () => {
 });
 
 void test('conditions: Scramble being down or the bridge being busy is NOT an alert', () => {
-  for (const bridgeCondition of ['upstream-down', 'saturated', 'starting', 'stopped', 'healthy', 'logged-out']) {
+  for (const bridgeCondition of ['upstream-down', 'saturated', 'starting', 'stopped', 'healthy']) {
     assert.deepEqual(evaluateConditions(snap({ bridgeCondition }), 36 * H), [], bridgeCondition);
   }
   for (const bridgeCondition of ['unreachable', 'crash-loop', 'auth-failed', 'degraded']) {
     assert.equal(evaluateConditions(snap({ bridgeCondition }), 36 * H)[0]?.key, 'bridge-dead');
   }
+});
+
+void test('conditions: a bridge signed out by the server is logged out, even if the CLI still says signed in', () => {
+  // Workstation 2026-12-10..21: `status` read the local session file (loggedIn true), the bridge got SessionKeyNotValid.
+  const out = evaluateConditions(snap({ loggedIn: true, bridgeCondition: 'logged-out' }), 36 * H);
+  assert.deepEqual(out.map((c) => c.key), ['logged-out']);
+  assert.equal(out[0]!.severity, 'urgent');
+  assert.match(out[0]!.subject, /logged out of Scramble/);
+  assert.match(out[0]!.body, /no longer accepts/);
+  assert.match(out[0]!.body, /tray icon/);
+  // The CLI's own verdict keeps its own wording.
+  assert.match(evaluateConditions(snap({ loggedIn: false }), 36 * H)[0]!.body, /has no Scramble session/);
 });
 
 void test('conditions: stale only once the threshold is crossed, and not for a disabled machine', () => {
@@ -96,7 +108,7 @@ void test('conditions: a failed run alerts, a quota/user stop does not', () => {
   const open = snap({ openFailures: new Map([['m1', 'restic exited 1']]) });
   assert.ok(evaluateConditions(open, 36 * H).some((c) => c.key === 'backup-failed:m1'));
   // ...but not on top of a bigger cause that is already being reported.
-  for (const over of [{ loggedIn: false }, { bridgeCondition: 'upstream-down' }, { bridgeCondition: 'unreachable' }] as const) {
+  for (const over of [{ loggedIn: false }, { bridgeCondition: 'upstream-down' }, { bridgeCondition: 'unreachable' }, { bridgeCondition: 'logged-out' }] as const) {
     assert.ok(!evaluateConditions({ ...open, ...over }, 36 * H).some((c) => c.key === 'backup-failed:m1'));
   }
 });
@@ -706,4 +718,62 @@ void test('hub attached: without a hub configured any more, an old hub-owned ent
   })();
   await plain.tick();
   assert.ok(h.sent.some((x) => /resolved/.test(x.subject)), 'closed the old way, not stuck forever');
+});
+
+void test('monitor: bridge logged-out raises, survives a daemon restart, resolves once the bridge is healthy', async () => {
+  const signedOutByServer = { ...base(true), bridgeCondition: 'logged-out' };
+  const h = await harness(signedOutByServer);
+  const m = h.monitor();
+  await m.tick(); // welcome
+  h.advance(11 * 60_000);
+  await m.tick();
+  assert.equal(h.sent.length, 2);
+  assert.match(h.sent[1]!.subject, /logged out of Scramble/);
+
+  // Daemon restart: the bridge passes through `starting` with the stale local session still "signed in".
+  h.set({ ...base(true), bridgeCondition: 'starting' });
+  h.advance(60_000);
+  await m.tick();
+  h.set(signedOutByServer);
+  h.advance(60 * 60_000);
+  await m.tick();
+  assert.equal(h.sent.length, 2, 'a restart is neither a "resolved" nor a second alert');
+
+  // Signed in again: the bridge comes up healthy.
+  h.set(base(true));
+  h.advance(60_000);
+  await m.tick();
+  assert.equal(h.sent.length, 3);
+  assert.match(h.sent[2]!.subject, /resolved/);
+});
+
+void test('conditions: the bridge verdict counts even when the CLI could not be asked', () => {
+  const out = evaluateConditions(snap({ loggedIn: 'unknown', bridgeCondition: 'logged-out' }), 36 * H);
+  assert.deepEqual(out.map((c) => c.key), ['logged-out']);
+});
+
+void test('monitor: a bridge logged-out resolves when the bridge then sits deliberately stopped', async () => {
+  const h = await harness({ ...base(true), bridgeCondition: 'logged-out' });
+  const m = h.monitor();
+  await m.tick();
+  h.advance(11 * 60_000);
+  await m.tick();
+  assert.equal(h.sent.length, 2);
+  h.set({ ...base(true), bridgeCondition: 'stopped' });
+  h.advance(60_000);
+  await m.tick();
+  assert.equal(h.sent.length, 3, '`stopped` is a verdict, not "undecided": it must not hold the alert forever');
+  assert.match(h.sent[2]!.subject, /resolved/);
+});
+
+void test('monitor: with no heartbeat (unknown) an open bridge logged-out stays open', async () => {
+  const h = await harness({ ...base(true), bridgeCondition: 'logged-out' });
+  const m = h.monitor();
+  await m.tick();
+  h.advance(11 * 60_000);
+  await m.tick();
+  h.set({ ...base(true), loggedIn: 'unknown', bridgeCondition: 'unknown' });
+  h.advance(60 * 60_000);
+  await m.tick();
+  assert.equal(h.sent.length, 2, 'unknown is neither a resolve nor a new alert');
 });
