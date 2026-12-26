@@ -123,6 +123,12 @@ export class LocalDaemonSupervisor {
         SCRAMBLESYNC_SECRET_BACKEND: process.env['SCRAMBLESYNC_SECRET_BACKEND'] ?? 'os-keychain',
       },
       healthCheck: () => probeLocal(5_000),
+      // The daemon binds its control socket only after the bridge and rclone came up (20 s + 15 s at
+      // worst, minutes on a machine that is out of memory). With the default policy the child was
+      // killed ~20 s after every start, so on a loaded machine it never came up at all.
+      startupBudgetMs: 5 * 60_000,
+      // Once it has answered: about a minute of silence, not 20 s. A restart cancels running syncs.
+      unhealthyThreshold: 6,
     });
     // A `daemon.shutdown` control request makes the daemon drain and exit 0 *voluntarily*, which the
     // supervisor cannot distinguish from a crash (`#explicitStop` is only set by OUR stop()/restart()).

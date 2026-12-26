@@ -92,6 +92,12 @@ export interface SupervisedProcessOptions {
   healthCheckGraceMs?: number;
   /** Consecutive failed health checks before a restart is triggered. Default 2. */
   unhealthyThreshold?: number;
+  /**
+   * How long a fresh child may take to answer its FIRST health check. Until it has been healthy
+   * once, failed probes inside this window are not counted: "still starting" is not "wedged", and
+   * killing a slow starter only makes the next start slower. Default 0 (count from the start).
+   */
+  startupBudgetMs?: number;
 
   /** First restart delay. Default 500. */
   initialBackoffMs?: number;
@@ -127,6 +133,7 @@ interface ResolvedOptions {
   healthCheckIntervalMs: number;
   healthCheckGraceMs: number;
   unhealthyThreshold: number;
+  startupBudgetMs: number;
   initialBackoffMs: number;
   maxBackoffMs: number;
   backoffJitter: number;
@@ -204,6 +211,9 @@ export class SupervisedProcess extends EventEmitter<SupervisedProcessEvents> {
   #stableTimer: NodeJS.Timeout | null = null;
   #healthInFlight = false;
   #consecutiveUnhealthy = 0;
+  /** Has the CURRENT child ever passed a health check? Decides whether `startupBudgetMs` applies. */
+  #everHealthy = false;
+  #spawnedAt = 0;
 
   /**
    * Set when *we* killed a wedged child, so the resulting `'exit'` is attributed to the health
@@ -231,6 +241,7 @@ export class SupervisedProcess extends EventEmitter<SupervisedProcessEvents> {
       healthCheckIntervalMs: options.healthCheckIntervalMs ?? 10_000,
       healthCheckGraceMs: options.healthCheckGraceMs ?? 2_000,
       unhealthyThreshold: Math.max(1, options.unhealthyThreshold ?? 2),
+      startupBudgetMs: options.startupBudgetMs ?? 0,
       initialBackoffMs: options.initialBackoffMs ?? 500,
       maxBackoffMs: options.maxBackoffMs ?? 30_000,
       backoffJitter: options.backoffJitter ?? 0.3,
@@ -420,6 +431,8 @@ export class SupervisedProcess extends EventEmitter<SupervisedProcessEvents> {
 
     this.#setState('running');
     this.#consecutiveUnhealthy = 0;
+    this.#everHealthy = false;
+    this.#spawnedAt = Date.now();
     this.emit('start', { pid, attempt: this.#attempt });
 
     this.#armStableTimer(gen);
@@ -529,11 +542,13 @@ export class SupervisedProcess extends EventEmitter<SupervisedProcessEvents> {
     if (gen !== this.#generation || this.#explicitStop || this.#state !== 'running') return;
 
     if (ok) {
+      this.#everHealthy = true;
       this.#consecutiveUnhealthy = 0;
       this.#attempt = 0;
       this.emit('healthy');
       return;
     }
+    if (!this.#everHealthy && Date.now() - this.#spawnedAt < this.#opts.startupBudgetMs) return;
     this.#consecutiveUnhealthy += 1;
     this.emit('unhealthy', { reason });
     if (this.#consecutiveUnhealthy < this.#opts.unhealthyThreshold) return;

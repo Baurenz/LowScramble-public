@@ -12,6 +12,8 @@ const OK_HANDLER = async (req: ControlRequest): Promise<ControlResponse> =>
   req.op === 'status' ? { ok: true } : { ok: false, error: { code: 'unknown_op', message: req.op } };
 
 function unixTarget(name: string): UnixControlTarget {
+  // Windows binds named pipes, not socket files (a .sock path there is EACCES).
+  if (process.platform === 'win32') return { kind: 'unix', path: `\\\\.\\pipe\\ss-${name}-${process.pid}` };
   return { kind: 'unix', path: join(tmpdir(), `ss-${name}-${process.pid}.sock`) };
 }
 

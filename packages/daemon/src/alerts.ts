@@ -201,8 +201,30 @@ export function evaluateConditions(snap: AlertSnapshot, staleMs: number): AlertC
     });
   }
 
+  // No witness at all: the CLI cannot be asked (`unknown`, timeout/spawn failure) and the bridge has
+  // no verdict on the session either - it is idle (`stopped`) or still `starting`. Without this a
+  // machine whose `scramble-cli status` keeps failing sat in a blind spot, neither "logged out" nor
+  // "offline", for as long as it lasted. Every other bridge condition already speaks: `healthy` and
+  // `saturated` prove the server accepts the session, `logged-out` and a dead bridge have their own
+  // alerts, and during `upstream-down` a failing CLI is just Scramble being down. Warn, not urgent: it
+  // may well be signed in, and a stale restore point gets its own mail. Not while blind: a stale beat
+  // proves nothing.
+  if (snap.loggedIn === 'unknown' && snap.blind !== true && ['stopped', 'starting'].includes(snap.bridgeCondition)) {
+    out.push({
+      key: 'login-unknown',
+      graceMs: 2 * 60 * MIN,
+      subject: `[LowScramble] ${host}: cannot tell whether it is signed in to Scramble`,
+      body:
+        `For a while now the Scramble CLI on ${host} has not answered when asked whether it is signed in, ` +
+        `and the bridge is "${snap.bridgeCondition}", so nothing shows that uploads work. Restore points may not be made.\n\n` +
+        `Try: restart the LowScramble daemon on ${host} (tray → Restart daemon). If it stays like this, ` +
+        `sign in again:\n${loginSteps(host, snap.platform)}`,
+    });
+  }
+
   // Not `upstream-down` (Scramble's outage — nothing to do), not `saturated` (busy, working),
-  // not `logged-out` (its own alert above), not `starting`/`stopped` (transient / deliberate).
+  // not `logged-out` (its own alert above), not `starting`/`stopped` (transient / deliberate; only with
+  // an unanswered CLI do they become "cannot tell", above).
   if (['unreachable', 'crash-loop', 'auth-failed', 'degraded'].includes(snap.bridgeCondition)) {
     out.push({
       key: 'bridge-dead',
@@ -598,6 +620,17 @@ export class AlertMonitor {
       const bridgeUndecided = ['unknown', 'starting'].includes(base.bridgeCondition);
       if ((base.loggedIn === 'unknown' || bridgeUndecided) && base.loggedIn !== false && this.#state.active['logged-out'] !== undefined) {
         present.add('logged-out');
+      }
+      // An open "cannot tell" closes only on evidence: the CLI answers again, or the bridge proves the
+      // session (`healthy`/`saturated`) or disproves it (`logged-out`, which has its own alert). A bridge
+      // passing through a state that says nothing about the session (dead, Scramble down) is not that.
+      if (
+        base.loggedIn === 'unknown' &&
+        base.blind !== true &&
+        !['healthy', 'saturated', 'logged-out'].includes(base.bridgeCondition) &&
+        this.#state.active['login-unknown'] !== undefined
+      ) {
+        present.add('login-unknown');
       }
       // Same for a bridge we cannot see (the central monitor has lost the machine's heartbeat).
       if (base.bridgeCondition === 'unknown' && this.#state.active['bridge-dead'] !== undefined) present.add('bridge-dead');

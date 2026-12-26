@@ -676,8 +676,16 @@ export class Daemon implements DaemonPorts {
         target: (id) => this.#directTargets.get(id),
         isBusy: (pairId) => this.#directEngine.isBusy(pairId),
         launch: (targetId, pairId, reasons) => this.#launchDirectForEvent(targetId, pairId, reasons),
-        activity: (level, targetId, pairId, message) =>
-          this.#activity.add({ level, vaultId: targetId, pairId, message }),
+        activity: (level, targetId, pairId, message) => {
+          this.#activity.add({ level, vaultId: targetId, pairId, message });
+          // The activity list lives in memory; after a restart only the log can say whether the
+          // hint subscription was up. What the user's own hook printed stays out of the file.
+          this.#log[level === 'error' ? 'error' : level === 'warn' ? 'warn' : 'info']('event sync', {
+            targetId,
+            pairId,
+            message: message.replace(/^(After-change hook (?:ran|failed \([^)]*\))): [\s\S]*$/, '$1'),
+          });
+        },
         edgesChanged: (targetId, pairId, live) => this.#onEventEdgesChanged(targetId, pairId, live),
       },
       // A fixed system location or nothing — never a PATH lookup (see `resolveSshBinary`).

@@ -85,8 +85,10 @@ stays silent while the primary answers `/healthz`, and after `takeoverMinutes` m
 
 A standby that holds the same tokens as the primary can impersonate every machine to it: give the standby
 its **own** token per machine (list both targets in each machine's `heartbeat.json`) and, where you can, its
-own host. Known gap: a daemon whose `scramble-cli status` keeps failing sends `loggedIn: unknown` forever and
-is neither "logged out" nor "offline" — watch for it on the dashboard when that lands.
+own host. A daemon whose `scramble-cli status` keeps failing sends `loggedIn: unknown`; while its bridge is
+idle or starting (nothing else proves the session works) that becomes a "cannot tell whether it is signed in"
+warn after 2 h. A bridge that signs out on its own (`SessionKeyNotValid`) is "logged out" (urgent) even while
+the CLI still reads the local session file as signed in.
 
 ## Trust model (short)
 

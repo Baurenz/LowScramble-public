@@ -777,3 +777,65 @@ void test('monitor: with no heartbeat (unknown) an open bridge logged-out stays 
   await m.tick();
   assert.equal(h.sent.length, 2, 'unknown is neither a resolve nor a new alert');
 });
+
+// ── no witness: the CLI cannot be asked and the bridge says nothing about the session ──────────
+
+void test('conditions: CLI unknown with an idle or starting bridge is "cannot tell", a warn', () => {
+  for (const bridgeCondition of ['stopped', 'starting']) {
+    const out = evaluateConditions(snap({ loggedIn: 'unknown', bridgeCondition }), 36 * H);
+    assert.deepEqual(out.map((c) => c.key), ['login-unknown'], bridgeCondition);
+    assert.notEqual(out[0]!.severity, 'urgent');
+    assert.match(out[0]!.body, /lowscramble login/);
+  }
+});
+
+void test('conditions: CLI unknown is no "cannot tell" when another witness speaks, or while blind', () => {
+  // The server is accepting the session, or Scramble itself is down: nothing to add.
+  for (const bridgeCondition of ['healthy', 'saturated', 'upstream-down']) {
+    assert.deepEqual(evaluateConditions(snap({ loggedIn: 'unknown', bridgeCondition }), 36 * H), [], bridgeCondition);
+  }
+  // Their own alerts say it already.
+  assert.deepEqual(evaluateConditions(snap({ loggedIn: 'unknown', bridgeCondition: 'unreachable' }), 36 * H).map((c) => c.key), ['bridge-dead']);
+  assert.deepEqual(evaluateConditions(snap({ loggedIn: 'unknown', bridgeCondition: 'logged-out' }), 36 * H).map((c) => c.key), ['logged-out']);
+  // A stale heartbeat (the central monitor's `blind`) proves nothing.
+  assert.deepEqual(evaluateConditions(snap({ loggedIn: 'unknown', bridgeCondition: 'stopped', blind: true }), 36 * H), []);
+});
+
+void test('monitor: "cannot tell" waits two hours, mails once, resolves when the CLI answers again', async () => {
+  const noWitness: BaseSnapshot = { ...base(true), loggedIn: 'unknown', bridgeCondition: 'stopped' };
+  const h = await harness(noWitness);
+  const m = h.monitor();
+  await m.tick(); // welcome
+  await soak(h, m, 115 * 60_000);
+  assert.equal(h.sent.length, 1, 'inside the two-hour grace: nothing');
+  await soak(h, m, 10 * 60_000);
+  assert.equal(h.sent.length, 2);
+  assert.match(h.sent[1]!.subject, /cannot tell whether it is signed in/);
+  await soak(h, m, 60 * 60_000);
+  assert.equal(h.sent.length, 2, 'no repeat');
+
+  h.set({ ...base(true), bridgeCondition: 'stopped' }); // the CLI answers: signed in
+  h.advance(60_000);
+  await m.tick();
+  assert.equal(h.sent.length, 3);
+  assert.match(h.sent[2]!.subject, /resolved/);
+});
+
+void test('monitor: an open "cannot tell" is not resolved by a bridge state that says nothing about the session', async () => {
+  const noWitness: BaseSnapshot = { ...base(true), loggedIn: 'unknown', bridgeCondition: 'stopped' };
+  const h = await harness(noWitness);
+  const m = h.monitor();
+  await m.tick(); // welcome
+  await soak(h, m, 125 * 60_000);
+  assert.equal(h.sent.length, 2, 'raised');
+  for (const bridgeCondition of ['upstream-down', 'unreachable']) {
+    h.set({ ...noWitness, bridgeCondition });
+    h.advance(60_000);
+    await m.tick();
+    assert.ok(!h.sent.some((x) => /resolved.*cannot tell/.test(x.subject)), bridgeCondition);
+  }
+  h.set({ ...noWitness, bridgeCondition: 'healthy' }); // the server accepts the session: evidence
+  h.advance(60_000);
+  await m.tick();
+  assert.match(h.sent.at(-1)!.subject, /resolved/);
+});

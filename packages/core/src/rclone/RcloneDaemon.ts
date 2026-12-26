@@ -351,6 +351,8 @@ export class RcloneDaemon extends EventEmitter<RcloneDaemonEvents> {
       }),
       env,
       healthCheckIntervalMs: this.#opts.healthCheckIntervalMs,
+      // Same reason as the desktop's daemon supervisor: slow to report its address is not wedged.
+      startupBudgetMs: 60_000,
       stopGraceMs: this.#opts.stopGraceMs,
       healthCheck: async () => {
         const client = this.#client;

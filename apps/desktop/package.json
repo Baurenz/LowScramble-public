@@ -1,6 +1,6 @@
 {
   "name": "@lowscramble/desktop",
-  "version": "0.4.7",
+  "version": "0.4.8",
   "private": true,
   "description": "LowScramble desktop shell — a thin Electron client over the daemon control API.",
   "author": "Laurenz Bareiss <laurenz.bareiss@gmail.com>",

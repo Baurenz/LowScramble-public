@@ -210,6 +210,56 @@ test('an unhealthy child is restarted', async () => {
   await sup.stop();
 });
 
+test('startupBudgetMs: a slow starter is not killed, but a child that was healthy once is', async () => {
+  let healthy = false;
+  let probes = 0;
+  const sup = nodeChild(LIVE, {
+    healthCheck: async () => {
+      probes += 1;
+      return healthy;
+    },
+    healthCheckIntervalMs: 20,
+    healthCheckGraceMs: 5,
+    unhealthyThreshold: 1,
+    startupBudgetMs: 60_000,
+    initialBackoffMs: 5,
+    backoffJitter: 0,
+    crashLoopThreshold: 10,
+  });
+  await sup.start();
+  const pid = sup.pid;
+  await waitFor(() => probes >= 5);
+  assert.equal(sup.pid, pid, 'failed probes while starting must not restart the child');
+
+  const becameHealthy = once(sup, 'healthy');
+  healthy = true;
+  await becameHealthy;
+  const restarted = once(sup, 'restart');
+  healthy = false;
+  const [info] = await restarted;
+  assert.equal(info.reason, 'unhealthy');
+  await sup.stop();
+});
+
+test('startupBudgetMs: a child that never becomes healthy is restarted once the budget is spent', async () => {
+  const sup = nodeChild(LIVE, {
+    healthCheck: async () => false,
+    healthCheckIntervalMs: 20,
+    healthCheckGraceMs: 5,
+    unhealthyThreshold: 1,
+    startupBudgetMs: 300,
+    initialBackoffMs: 5,
+    backoffJitter: 0,
+    crashLoopThreshold: 10,
+  });
+  const t0 = Date.now();
+  await sup.start();
+  const [info] = await once(sup, 'restart');
+  assert.equal(info.reason, 'unhealthy');
+  assert.ok(Date.now() - t0 >= 280);
+  await sup.stop();
+});
+
 test('an explicit stop() beats an in-flight health check (no restart race)', async () => {
   let probes = 0;
   const sup = nodeChild(LIVE, {
