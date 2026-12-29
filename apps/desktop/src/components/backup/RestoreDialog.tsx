@@ -27,6 +27,7 @@ import { ErrorNotice } from '@/components/primitives/ErrorNotice';
 import { api } from '@/lib/api';
 import { describeError, type DescribedError } from '@/lib/errors';
 import { formatBytes, formatCount, formatRelative, middleTruncate } from '@/lib/format';
+import { newestGoodPoint } from '@/lib/restorePoints';
 import { useAppStore } from '@/store/useAppStore';
 
 /**
@@ -84,7 +85,7 @@ export function RestoreDialog({
       const res = await api.machineRestorePoints(machine.id);
       if (res.ok && res.data !== undefined) {
         setPoints(res.data.restorePoints);
-        setSnapshotId(res.data.restorePoints[0]?.id);
+        setSnapshotId(newestGoodPoint(res.data.restorePoints)?.id);
       } else {
         setError(describeError(res.error));
       }
@@ -218,6 +219,14 @@ export function RestoreDialog({
                   </span>
                   {point.sizeBytes !== undefined ? (
                     <span className="text-ink-3 numeric text-2xs">{formatBytes(point.sizeBytes)}</span>
+                  ) : null}
+                  {point.damaged === true ? (
+                    <Chip
+                      tone="warn"
+                      title="Windows dropped the shadow copy while this backup was running. What is in it can be restored, but files are missing. Pick another day if you can."
+                    >
+                      Files missing
+                    </Chip>
                   ) : null}
                   {point.vssMissing && machine.os === 'windows' ? (
                     <Chip

@@ -382,6 +382,24 @@ export interface ResticBackupArgsInput {
   limitUploadKiBps?: number;
 }
 
+/**
+ * How many uploads restic has in flight at once. **Must stay below what the bridge reads at once (4).**
+ *
+ * restic hands all of them to `rclone serve restic` through ONE HTTP/2 pipe whose receive window is
+ * shared by every stream on it. scramble-cli 0.0.24 was seen reading four large uploads and leaving the
+ * fifth alone (a Linux server, 2026-12-29: four half-sent bodies waiting for data, one with 4 MB unsent, the
+ * bridge idle). With restic's own default of 5 that fifth stream uses up the shared window, the four
+ * running ones get no more data, none finishes, no slot is freed: a deadlock until the uploads time out
+ * after 5 minutes, then the same again. Reproduced against a stand-in server that reads 4 at a time:
+ * 5 connections hang, 4 and 3 finish.
+ *
+ * 3 rather than 4 leaves room for one other upload through the same bridge (folder sync, the mount).
+ * With 4, that one upload blocks restic until it is done (44 s against 25 s in the same test).
+ */
+export const RESTIC_UPLOAD_CONNECTIONS = 3;
+
+const UPLOAD_CONNECTION_ARGS = ['-o', `rclone.connections=${String(RESTIC_UPLOAD_CONNECTIONS)}`] as const;
+
 /** Full argv (excluding the binary) for one `restic backup`. */
 export function buildBackupArgs(input: ResticBackupArgsInput): string[] {
   const sources = normaliseSources(input.sourcePaths);
@@ -419,7 +437,7 @@ export function buildBackupArgs(input: ResticBackupArgsInput): string[] {
     ...(systemDrive !== undefined ? { systemDrive } : {}),
   });
 
-  const args = ['backup', ...sources, '--json'];
+  const args = ['backup', ...sources, '--json', ...UPLOAD_CONNECTION_ARGS];
   if (input.host !== undefined) args.push('--host', assertHost(input.host));
   if (useFsSnapshot) args.push('--use-fs-snapshot');
   // A dehydrated cloud placeholder (OneDrive Files On-Demand, iCloud Photos, Google Drive
@@ -503,6 +521,7 @@ export function buildImageArgs(input: ResticImageArgsInput): string[] {
   const args = [
     'backup',
     '--json',
+    ...UPLOAD_CONNECTION_ARGS,
     '--stdin-from-command',
     '--stdin-filename',
     `disk-images/${disk}/${basename(device)}.img`,
@@ -1171,6 +1190,8 @@ export interface ResticBackupOutcome extends ResticExitVerdict {
   stopped?: MachineBackupStopReason;
   exitCode: number | null;
   signal: NodeJS.Signals | null;
+  /** restic said it could not create the VSS copy, so it read the live drive instead. */
+  shadowCopyFailed?: true;
   /** Last lines of output, for a diagnostics view. Contains no secret — the env is never printed. */
   logTail: string[];
 }
@@ -1252,6 +1273,7 @@ export class ResticRunner {
     let bytesDone = 0;
     const unreadable: string[] = [];
     const errorTexts: string[] = [];
+    let shadowCopyFailed = false;
 
     const emit = (progress: MachineBackupProgress): void => {
       try {
@@ -1293,6 +1315,8 @@ export class ResticRunner {
         }
         case 'error':
           errors += 1;
+          // restic's own wording (fs_local_vss.go, 0.18.0 and 0.19.1). It then reads the live drive.
+          if (message.message.startsWith('failed to create snapshot for [')) shadowCopyFailed = true;
           if (unreadable.length < UNREADABLE_SAMPLE_LIMIT) unreadable.push(message.item ?? message.message);
           if (errorTexts.length < UNREADABLE_SAMPLE_LIMIT) errorTexts.push(message.message);
           return;
@@ -1356,6 +1380,7 @@ export class ResticRunner {
         exitCode: outcome.code,
         signal: outcome.signal,
         logTail: [...logTail],
+        ...(shadowCopyFailed ? { shadowCopyFailed } : {}),
         ...(stoppedEarly && stopReason !== undefined ? { stopped: stopReason } : {}),
         // Only carried through when restic actually committed one — a stopped run has none, and a
         // failed one must never look like it produced a restore point.

@@ -73,7 +73,8 @@ export function newestRestorePointAt(machine: MachineBackupStatus | undefined): 
   if (machine === undefined) return undefined;
   const fromList = machine.latestRestorePoint?.at;
   const run = machine.lastRun;
-  const fromRun = run?.snapshotId !== undefined ? run.startedAt : undefined;
+  // A failed run can carry a snapshot id too (it lost its shadow copy): not a point to rely on.
+  const fromRun = run?.ok === true && run.snapshotId !== undefined ? run.startedAt : undefined;
   const a = fromList !== undefined ? Date.parse(fromList) : NaN;
   const b = fromRun !== undefined ? Date.parse(fromRun) : NaN;
   if (Number.isNaN(a) && Number.isNaN(b)) return undefined;

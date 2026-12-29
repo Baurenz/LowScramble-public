@@ -14,6 +14,7 @@
  *    behind bisync's back.
  */
 
+import { shadowCopy } from '@lowscramble/core';
 import type { sync as coreSync, transport as coreTransport } from '@lowscramble/core';
 import type { MachineBackupProgress, RestorePoint, VaultState } from '@lowscramble/core';
 import type {
@@ -97,7 +98,7 @@ export function mapMachineProgress(progress: MachineBackupProgress): MachineBack
 }
 
 /** One snapshot as restic listed it → the wire shape. `paths` is dropped: a client renders dates. */
-export function mapRestorePoint(point: RestorePoint): RestorePointInfo {
+export function mapRestorePoint(point: RestorePoint, damaged?: readonly string[]): RestorePointInfo {
   return {
     id: point.id,
     shortId: point.shortId,
@@ -105,6 +106,7 @@ export function mapRestorePoint(point: RestorePoint): RestorePointInfo {
     host: point.host,
     tags: [...point.tags],
     vssMissing: point.vssMissing,
+    ...(shadowCopy.isDamagedSnapshot(point.id, damaged) ? { damaged: true } : {}),
     ...(point.sizeBytes !== undefined ? { sizeBytes: point.sizeBytes } : {}),
     ...(point.filesProcessed !== undefined ? { filesProcessed: point.filesProcessed } : {}),
   };

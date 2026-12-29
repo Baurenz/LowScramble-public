@@ -40,7 +40,9 @@ import {
   type MachineBackupProgress,
 } from './types.js';
 import {
+  RESTIC_UPLOAD_CONNECTIONS,
   ResticRunner,
+  type ResticBackupOutcome,
   type ResticSpawn,
   buildBackupArgs,
   buildCatConfigArgs,
@@ -273,6 +275,8 @@ void test('a non-elevated Windows whole-partition run produces exactly this argv
       'backup',
       'C:/',
       '--json',
+      '-o',
+      'rclone.connections=3',
       '--exclude-cloud-files',
       '--skip-if-unchanged',
       '--tag',
@@ -415,6 +419,22 @@ void test('a relative source path is refused', () => {
 
 void test('no sources at all is refused', () => {
   assert.throws(() => buildBackupArgs({ sourcePaths: [], os: 'linux' }), MachineBackupError);
+});
+
+// ── uploads at once ──────────────────────────────────────────────────────────
+
+void test('restic sends fewer uploads at once than the bridge takes, for files and for disk images', () => {
+  // The bridge reads 4 at a time. A 5th (restic's default) fills the HTTP/2 window all of them share and
+  // everything stands still until the 5-minute timeout (a Linux server, 2026-12-27..29). Raise it only with proof.
+  assert.equal(RESTIC_UPLOAD_CONNECTIONS, 3);
+  const files = buildBackupArgs({ sourcePaths: ['/home/user'], os: 'linux' });
+  const image = buildImageArgs({ device: '/dev/sda1', disk: 'sda', partition: 1 });
+  for (const args of [files, image]) {
+    assert.equal(args[args.indexOf('-o') + 1], 'rclone.connections=3');
+    assert.equal(args.filter((a) => a === '-o').length, 1);
+  }
+  // After `--` it would be part of the command restic runs, not an option.
+  assert.ok(image.indexOf('-o') < image.indexOf('--'));
 });
 
 // ── retention argv ───────────────────────────────────────────────────────────
@@ -1256,6 +1276,115 @@ void test('recordRun sets firstSnapshotAt once, and only when a snapshot was com
   assert.equal(manager.require(machine.id).firstSnapshotAt, '2026-08-17T12:00:00.000Z');
 });
 
+void test('a first run that lost its shadow copy keeps its snapshot id but does not make the machine recoverable', async () => {
+  const manager = await openManager();
+  const machine = await manager.create({ displayName: 'A', os: 'windows', sourcePaths: [ABS('a')] });
+  await manager.recordRun(machine.id, {
+    id: 'r1',
+    machineId: machine.id,
+    startedAt: '2026-12-27T19:25:00.000Z',
+    finishedAt: '2026-12-28T03:16:00.000Z',
+    phase: 'error',
+    ok: false,
+    incomplete: true,
+    snapshotId: 'abc',
+    errors: 4_000,
+    message: 'lost',
+  });
+  assert.equal(manager.require(machine.id).firstSnapshotAt, undefined);
+  assert.equal(manager.require(machine.id).lastRun?.snapshotId, 'abc');
+  assert.deepEqual(manager.require(machine.id).damagedSnapshots, ['abc']);
+});
+
+void test('damaged snapshot ids are remembered past the next good run, once each, and not cut at 50', async () => {
+  const manager = await openManager();
+  const machine = await manager.create({ displayName: 'A', os: 'windows', sourcePaths: [ABS('a')] });
+  const record = async (n: number, ok: boolean): Promise<void> =>
+    manager.recordRun(machine.id, {
+      id: `r${String(n)}`,
+      machineId: machine.id,
+      startedAt: '2026-12-27T19:25:00.000Z',
+      phase: ok ? 'done' : 'error',
+      ok,
+      snapshotId: `snap${String(n)}`,
+      errors: 0,
+      message: '',
+    });
+  await record(1, false);
+  await record(1, false);
+  await record(2, true);
+  assert.deepEqual(manager.require(machine.id).damagedSnapshots, ['snap1']);
+  // An id that falls off the list would make its snapshot count as good again.
+  for (let n = 3; n < 60; n += 1) await record(n, false);
+  const kept = manager.require(machine.id).damagedSnapshots ?? [];
+  assert.equal(kept.length, 58);
+  assert.equal(kept[0], 'snap1');
+});
+
+void test('a snapshot nobody could verify goes on its own list; only one missing from a listing is dropped', async () => {
+  const manager = await openManager();
+  const machine = await manager.create({ displayName: 'A', os: 'windows', sourcePaths: [ABS('a')] });
+  const record = async (snapshotId: string | undefined, ok: boolean, unverified: boolean): Promise<void> =>
+    manager.recordRun(
+      machine.id,
+      {
+        id: 'r',
+        machineId: machine.id,
+        startedAt: '2026-12-27T19:25:00.000Z',
+        phase: ok ? 'done' : 'error',
+        ok,
+        ...(snapshotId !== undefined ? { snapshotId } : {}),
+        errors: 0,
+        message: '',
+      },
+      undefined,
+      unverified,
+    );
+  const lists = (): unknown[] => {
+    const m = manager.require(machine.id);
+    return [m.damagedSnapshots, m.unverifiedSnapshots];
+  };
+  await record('aaaaaaaa', false, false);
+  await record('bbbbbbbb', true, true);
+  await record('cccccccc', true, false);
+  await record(undefined, true, true);
+  assert.deepEqual(lists(), [['aaaaaaaa'], ['bbbbbbbb']]);
+  // Unverified is still good: it makes the machine recoverable.
+  assert.notEqual(manager.require(machine.id).firstSnapshotAt, undefined);
+
+  // `dddddddd` was recorded while the listing was under way, so the listing cannot know it.
+  const known = ['aaaaaaaa', 'bbbbbbbb'];
+  await record('dddddddd', false, false);
+  await manager.dropMissingSnapshots(machine.id, known, [`aaaaaaaa${'0'.repeat(56)}`, 'cccccccc']);
+  assert.deepEqual(lists(), [['aaaaaaaa', 'dddddddd'], undefined]);
+  // An empty answer is no proof that everything is gone.
+  await manager.dropMissingSnapshots(machine.id, known, []);
+  assert.deepEqual(lists(), [['aaaaaaaa', 'dddddddd'], undefined]);
+});
+
+void test('damaged snapshot ids survive a restart; a file without them, or with rubbish, still loads', () => {
+  const load = (ids?: unknown): string[] | undefined => {
+    const lists = ids !== undefined ? { damagedSnapshots: ids, unverifiedSnapshots: ids } : {};
+    const { doc } = loadDevice({ machineBackups: [{ ...STORED, ...lists }] });
+    assert.equal(doc.machineBackups.length, 1);
+    assert.deepEqual(doc.machineBackups[0]?.unverifiedSnapshots, doc.machineBackups[0]?.damagedSnapshots);
+    return doc.machineBackups[0]?.damagedSnapshots;
+  };
+  assert.deepEqual(load(['a1b2c3d4', 7, 'x', 'ffffffffffffffff']), ['a1b2c3d4', 'ffffffffffffffff']);
+  assert.equal(load(Array.from({ length: 1_200 }, (_, i) => `abcd${String(i).padStart(4, '0')}`))?.length, 1_000);
+  for (const value of [undefined, 'no list', []]) assert.equal(load(value), undefined);
+});
+
+void test('restic saying it could not create the shadow copy is flagged, however late it says so', async () => {
+  const error = (message: string): string => JSON.stringify({ message_type: 'error', error: { message }, during: 'archival', item: 'C:\\' });
+  const outcomeOf = async (lines: string[]): Promise<ResticBackupOutcome> =>
+    new ResticRunner({ binary: 'restic', spawn: fakeSpawn([...lines, '{"message_type":"summary","snapshot_id":"snap1"}'], { code: 3 }).spawn })
+      .backup({ machineId: 'm1', runId: 'r1', args: { sourcePaths: [ROOT], os: 'windows', useFsSnapshot: true }, env: {} }).done;
+  const noise = Array.from({ length: 60 }, () => error('open C:\\x: Access is denied.'));
+  assert.equal((await outcomeOf([...noise, error('failed to create snapshot for [c:\\]: VSS error')])).shadowCopyFailed, true);
+  assert.equal((await outcomeOf(noise)).shadowCopyFailed, undefined);
+});
+
 void test('the seed total survives restarts, and stops growing once there is a restore point', async () => {
   // A 600 GB seed spans a fortnight of daemon restarts; an in-memory sum would reset on every one
   // and the card would claim the capture had barely begun.
@@ -1516,6 +1645,30 @@ void test('two machines stored against one repository keep only the first', () =
   assert.ok(report.repairs.some((line) => line.includes('already used by another machine')));
 });
 
+void test('a run that lost its shadow copy keeps its snapshot id across a restart', () => {
+  // Failed, yet restic did commit the snapshot: `incomplete` is what tells it from the case below.
+  const { doc } = loadDevice({
+    machineBackups: [
+      {
+        ...STORED,
+        lastRun: {
+          id: 'r1',
+          machineId: 'm1',
+          startedAt: '2026-12-27T19:25:00.000Z',
+          phase: 'error',
+          ok: false,
+          incomplete: true,
+          snapshotId: 'abc',
+          errors: 4_000,
+          message: 'lost',
+        },
+      },
+    ],
+  });
+  assert.equal(doc.machineBackups[0]?.lastRun?.ok, false);
+  assert.equal(doc.machineBackups[0]?.lastRun?.snapshotId, 'abc');
+});
+
 void test('a lastRun claiming a snapshot on a failed run has the id stripped', () => {
   // Otherwise a machine that never committed anything would read as recoverable.
   const { doc } = loadDevice({
@@ -1579,7 +1732,7 @@ void test('exit 3 on a non-Windows machine names the cause restic reported, not 
 void test('a partition image is read through --stdin-from-command with the exact argv', () => {
   assert.deepEqual(
     buildImageArgs({ device: '/dev/sda1', disk: 'sda', partition: 1, host: 'homeserver', runId: '0123abcd-ef01', prefix: ['elevate', '-n'] }),
-    ['backup', '--json', '--stdin-from-command', '--stdin-filename', 'disk-images/sda/sda1.img', '--tag', 'image', '--tag', 'disk:sda', '--tag', 'part:1', '--tag', 'run:0123abcd-ef01', '--host', 'homeserver', '--', 'elevate', '-n', 'nice', '-n', '19', 'cat', '/dev/sda1'],
+    ['backup', '--json', '-o', 'rclone.connections=3', '--stdin-from-command', '--stdin-filename', 'disk-images/sda/sda1.img', '--tag', 'image', '--tag', 'disk:sda', '--tag', 'part:1', '--tag', 'run:0123abcd-ef01', '--host', 'homeserver', '--', 'elevate', '-n', 'nice', '-n', '19', 'cat', '/dev/sda1'],
   );
 });
 

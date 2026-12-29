@@ -58,6 +58,7 @@ import {
   vaultStateDir,
   rclone as coreRclone,
   restic as coreRestic,
+  shadowCopy,
   resticRestore,
   systemLayout,
   rawBoot,
@@ -168,6 +169,7 @@ import {
   accountRemainingBytes,
   captureRestic,
   chargeWindowSpend,
+  checkShadowCopy,
   currentWindowSpend,
   decideBrakeTick,
   decideQuotaBrake,
@@ -178,6 +180,8 @@ import {
   missingMountsMessage,
   mountLooksMounted,
   nextMachineRunAt,
+  restorePointReading,
+  stopAndSettle,
   observedWindowSpend,
   passwordFileProblem,
   quotaResumeAt,
@@ -269,6 +273,11 @@ interface ActiveMachineRun {
    * message.**
    */
   env: Record<string, string>;
+  /** What the run read, and whether through a VSS shadow copy: `checkShadowCopy` asks about both. */
+  sourcePaths: readonly string[];
+  useFsSnapshot: boolean;
+  /** Resolves once the run is over AND recorded. A shutdown waits for this, not for restic alone. */
+  settled?: Promise<void>;
   /** The quota-brake poll. Cleared the moment the run settles. */
   poll: NodeJS.Timeout;
   /**
@@ -509,6 +518,8 @@ export class Daemon implements DaemonPorts {
    */
   readonly #netGate: NetworkGateStore;
   readonly #netProbe: coreNetwork.NetworkCostProbe;
+  /** The validated `%SystemRoot%` PowerShell is started from; `undefined` = the default. */
+  readonly #systemRoot: string | undefined;
   /** Last reading, kept {@link NETWORK_COST_TTL_MS} so the minute tick never starts PowerShell. */
   #netCost: coreNetwork.NetworkCost | undefined;
   #netCostAt = 0;
@@ -531,6 +542,8 @@ export class Daemon implements DaemonPorts {
   /** Set the instant `requestGracefulShutdown` is accepted — before the drain even starts — so a
    * second concurrent call is rejected immediately rather than racing the first. */
   #shutdownRequested = false;
+  /** Aborted when the machine runs are stopped for a shutdown, whichever way it was asked for. */
+  readonly #shutdownAbort = new AbortController();
   /** When the last speed test started — the server-side half of "explicit user action only". */
   #speedTestAt: number | undefined;
 
@@ -590,6 +603,7 @@ export class Daemon implements DaemonPorts {
     // `powershell.exe` this elevated daemon runs. Only the real thing is accepted — `<drive>:\Windows`.
     const envRoot = process.env['SystemRoot'];
     const systemRoot = envRoot !== undefined && /^[A-Za-z]:\\Windows$/i.test(envRoot) ? envRoot : undefined;
+    this.#systemRoot = systemRoot;
     this.#netProbe = coreNetwork.createNetworkCostProbe({
       platform: process.platform,
       run: runFixedCommand,
@@ -3251,7 +3265,7 @@ export class Daemon implements DaemonPorts {
       // a cache of that fact, kept so a status poll never has to ask. They disagree in exactly one
       // case that matters: a machine adopted into the GUI from a repository seeded by hand, which
       // would otherwise read "cannot be recovered" while holding a fortnight of restore points.
-      const recoverable = machine.firstSnapshotAt !== undefined || (listed?.points.length ?? 0) > 0;
+      const { recoverable, latest } = restorePointReading(machine, listed?.points);
       const seed = recoverable
         ? undefined
         : seedProgressFor({
@@ -3306,7 +3320,7 @@ export class Daemon implements DaemonPorts {
         ...(listed !== undefined
           ? {
               restorePoints: listed.points.length,
-              ...(listed.points[0] !== undefined ? { latestRestorePoint: listed.points[0] } : {}),
+              ...(latest !== undefined ? { latestRestorePoint: latest } : {}),
             }
           : {}),
         // A hold rather than a silent absence: "nothing is happening" and "you turned it off" look
@@ -3497,6 +3511,7 @@ export class Daemon implements DaemonPorts {
   async listRestorePoints(machineId: string, limit?: number): Promise<RestorePointInfo[]> {
     const machine = this.#machines.require(machineId);
     this.#assertBackupRunnable();
+    const known = [...(machine.damagedSnapshots ?? []), ...(machine.unverifiedSnapshots ?? [])];
     const env = await this.#resticEnv(machine);
     const host = machine.executor.kind === 'mounted' ? machine.executor.snapshotHost : undefined;
     const result = await captureRestic({
@@ -3527,7 +3542,15 @@ export class Daemon implements DaemonPorts {
       }
       throw new ControlError(controlCodeForResticFailure(verdict.failure), verdict.message);
     }
-    const points = coreRestic.parseRestorePoints(result.stdout).map(mapRestorePoint);
+    const points = coreRestic
+      .parseRestorePoints(result.stdout)
+      .map((point) => mapRestorePoint(point, this.#machines.get(machineId)?.damagedSnapshots));
+    // Only a complete listing shows that a snapshot is gone.
+    if (limit === undefined) {
+      await this.#machines
+        .dropMissingSnapshots(machineId, known, points.map((p) => p.id))
+        .catch((err: unknown) => this.#log.warn('could not update the remembered snapshots', { error: describe(err) }));
+    }
     this.#machineSnapshots.set(machineId, { at: Date.now(), points });
     this.#statusDirty();
     return points;
@@ -4189,6 +4212,8 @@ export class Daemon implements DaemonPorts {
       run,
       brake,
       env,
+      sourcePaths,
+      useFsSnapshot,
       poll,
       unreadableTicks: 0,
       window: {
@@ -4224,7 +4249,7 @@ export class Daemon implements DaemonPorts {
     });
     this.#statusDirty();
 
-    void run.done.then(
+    active.settled = run.done.then(
       (outcome) => this.#settleMachineRun(machine.id, active, outcome),
       (err: unknown) => {
         // `ResticBackupRun.done` never rejects; if it somehow does, the run must still be released
@@ -4683,16 +4708,38 @@ export class Daemon implements DaemonPorts {
   async #settleMachineRun(
     machineId: string,
     active: ActiveMachineRun,
-    outcome: coreRestic.ResticBackupOutcome,
+    reported: coreRestic.ResticBackupOutcome,
   ): Promise<void> {
     clearInterval(active.poll);
+    const finishedAt = new Date().toISOString();
+    // Before the run is released below: until it is recorded, the scheduler would see yesterday's
+    // run and start the next one while this question is still open.
+    const { state: shadowCopyState, eventIds } = await checkShadowCopy({
+      outcome: reported,
+      useFsSnapshot: active.useFsSnapshot,
+      sourcePaths: active.sourcePaths,
+      startedAt: Date.parse(active.startedAt),
+      finishedAt: Date.parse(finishedAt),
+      ...(this.#systemRoot !== undefined ? { systemRoot: this.#systemRoot } : {}),
+      // A daemon on its way out does not wait for a query: the run is recorded now, as unverified.
+      signal: this.#shutdownAbort.signal,
+      run: (file, args, timeoutMs) => runFixedCommand(file, args, timeoutMs, this.#shutdownAbort.signal),
+    });
+    const outcome = shadowCopy.applyShadowCopyState(reported, shadowCopyState);
+    if (shadowCopyState !== 'intact') {
+      this.#log.warn('machine backup: shadow copy lost or not verifiable, retention skipped', {
+        machineId,
+        runId: active.runId,
+        shadowCopy: shadowCopyState,
+        eventIds,
+      });
+    }
     if (this.#machineRuns.get(machineId) === active) this.#machineRuns.delete(machineId);
     // Read, not yet dropped (`#settleProgress` does that): it is the only record of how far a
     // STOPPED run got. restic prints its summary at the end of a completed run and nowhere else, so
     // an interrupted one — which is every night of a quota-braked seed — reports no processed bytes.
     const lastFrame = this.#machineProgress.get(machineId) ?? active.suspendedFrame;
 
-    const finishedAt = new Date().toISOString();
     const committed = outcome.ok && outcome.snapshotId !== undefined;
     const phase: MachineBackupPhase =
       outcome.stopped !== undefined ? 'stopped' : outcome.ok ? 'done' : 'error';
@@ -4726,7 +4773,8 @@ export class Daemon implements DaemonPorts {
               ...(active.meteredStop !== undefined ? { meteredStop: active.meteredStop } : {}),
             }),
       ...(outcome.stopped !== undefined ? { stopped: outcome.stopped } : {}),
-      ...(committed && outcome.snapshotId !== undefined ? { snapshotId: outcome.snapshotId } : {}),
+      // Also on a run that lost its shadow copy: failed, but the snapshot is in the repository.
+      ...(outcome.snapshotId !== undefined ? { snapshotId: outcome.snapshotId } : {}),
       ...(outcome.uploadedBytes !== undefined ? { uploadedBytes: outcome.uploadedBytes } : {}),
       ...(processedBytes !== undefined ? { processedBytes } : {}),
       ...(processedFiles !== undefined ? { processedFiles } : {}),
@@ -4752,7 +4800,8 @@ export class Daemon implements DaemonPorts {
       await this.#machines.recordRun(
         machineId,
         record,
-        ...(windowSpend !== undefined ? ([windowSpend] as const) : ([] as const)),
+        windowSpend,
+        shadowCopyState === 'unknown',
       );
     } catch (err) {
       // Not fatal, and the in-memory counter above stands either way — a config dir that cannot be
@@ -4875,7 +4924,7 @@ export class Daemon implements DaemonPorts {
     // Neither follow-up is worth spawning into a daemon that is on its way out: the bridge they
     // would talk to is already stopping, and both are safe to skip — a stale lock ages out on its
     // own, and retention is due again after the next run.
-    if (this.#shutdownRequested) return;
+    if (this.#shutdownRequested || this.#shutdownAbort.signal.aborted) return;
     // A hard kill (which is the only kind Windows has for a child) leaves the repository lock
     // behind, and every later run then exits 11 until it ages out. Clearing the stale one is the
     // documented remedy; `--remove-all` is deliberately NOT used, because a lock younger than
@@ -4886,23 +4935,41 @@ export class Daemon implements DaemonPorts {
     // Retention is a SEPARATE job, never inline in the backup argv: a run of failed nights must
     // never be able to prune the last good snapshot. Only after one that actually committed.
     // Never after a run that left a missing disk out: only the OLDER snapshots still hold that disk's
-    // files, and pruning them while it is away would delete its backup.
-    if (committed && active.skippedMounts === undefined) await this.#runRetention(machineId, active.env);
+    // files, and pruning them while it is away would delete its backup. Nor after one whose shadow
+    // copy was lost or could not be checked: the older ones may be the last complete ones.
+    if (
+      shadowCopy.mayApplyRetention({
+        outcome,
+        ...(active.skippedMounts !== undefined ? { skippedMounts: active.skippedMounts } : {}),
+        shadowCopy: shadowCopyState,
+      })
+    ) {
+      await this.#runRetention(machineId, active.env);
+    }
+    // `reported`, not `outcome`: a lost copy already turned the outcome into a failure.
+    const skipped = shadowCopy.retentionSkippedByShadowCopy(
+      {
+        outcome: reported,
+        ...(active.skippedMounts !== undefined ? { skippedMounts: active.skippedMounts } : {}),
+        shadowCopy: shadowCopyState,
+      },
+      new Date().toISOString(),
+    );
+    if (skipped !== undefined) {
+      await this.#machines.recordRetention(machineId, skipped);
+      this.#statusDirty();
+    }
   }
 
   /** Stop every run in flight and wait for restic to release its repository lock. */
   async #stopMachineRuns(reason: 'shutdown' | 'user'): Promise<void> {
-    const runs = [...this.#machineRuns.values()];
-    if (runs.length === 0) return;
-    for (const active of runs) active.run.stop(reason);
+    if (reason === 'shutdown') this.#shutdownAbort.abort();
     // Bounded, and bounded SHORT: restic answers an interrupt by finishing the pack in flight and
     // removing its repository lock, but the process wrapper's own shutdown timeout ends in
     // `process.exit()` — and exiting while restic is still alive orphans a child that uploads at
     // full speed with nothing left to brake it. A lock left behind costs one delayed run;
     // `killChildrenNow()` is the backstop for the rest.
-    await Promise.all(
-      runs.map((active) => withTimeout(active.run.done, MACHINE_STOP_WAIT_MS).catch(() => undefined)),
-    );
+    await stopAndSettle([...this.#machineRuns.values()], reason, MACHINE_STOP_WAIT_MS);
   }
 
   /**
@@ -5251,8 +5318,17 @@ export class Daemon implements DaemonPorts {
     const machine = this.#machines.get(machineId);
     if (machine === undefined) return;
     const host = machine.executor.kind === 'mounted' ? machine.executor.snapshotHost : undefined;
+    // Asked only when there are doubtful ones; if the listing fails, all remembered ids count.
+    const listed =
+      shadowCopy.countDoubtful(machine, undefined) > 0
+        ? await this.listRestorePoints(machineId).catch(() => undefined)
+        : undefined;
+    if (this.#shutdownAbort.signal.aborted) return;
     const args = coreRestic.buildForgetArgs({
-      retention: machine.retention,
+      retention: shadowCopy.retentionWithDamaged(
+        machine.retention,
+        shadowCopy.countDoubtful(machine, listed?.map((p) => p.id)),
+      ),
       ...(host !== undefined ? { host } : {}),
     });
 
@@ -5977,15 +6053,21 @@ function bridgeUnavailableMessage(condition: coreTransport.BridgeCondition): str
 const NETWORK_COST_TTL_MS = 5 * 60 * 1000;
 
 /**
- * Run one FIXED command and return its stdout. Used only by the network-cost probe: the file and
- * the arguments are constants in `@lowscramble/core`, never built from a network name or a setting.
+ * Run one FIXED command and return its stdout. Used only by the network-cost probe and the
+ * shadow-copy check: the file and the arguments come from constants in `@lowscramble/core` (plus two
+ * timestamps for the latter), never from a network name or a setting.
  */
-function runFixedCommand(file: string, args: readonly string[], timeoutMs: number): Promise<string> {
+function runFixedCommand(
+  file: string,
+  args: readonly string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       file,
       [...args],
-      { timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024, encoding: 'utf8' },
+      { timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024, encoding: 'utf8', ...(signal !== undefined ? { signal } : {}) },
       (err, stdout) => {
         if (err) reject(err);
         else resolve(stdout);

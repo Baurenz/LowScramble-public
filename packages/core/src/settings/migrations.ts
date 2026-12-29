@@ -117,6 +117,7 @@ import {
   type MachineOs,
 } from '../backup/types.js';
 import { readPersistedProofs } from '../backup/proof.js';
+import { DAMAGED_SNAPSHOT_LIMIT } from '../backup/shadowCopy.js';
 import { isPathSegment } from './paths.js';
 import {
   DEVICE_SETTINGS_SCHEMA_VERSION,
@@ -1387,6 +1388,8 @@ function migrateMachineBackup(
   const seedUploadedBytes = positiveInt(entry['seedUploadedBytes']);
   const windowSpend = migrateWindowSpend(entry['windowSpend'], id, repairs);
   const lastRun = migrateMachineRun(entry['lastRun'], id, repairs);
+  const damagedSnapshots = readSnapshotIds(entry['damagedSnapshots']);
+  const unverifiedSnapshots = readSnapshotIds(entry['unverifiedSnapshots']);
   const proofs = readPersistedProofs(entry['proofs']);
   const lastRetention = migrateRetentionOutcome(entry['lastRetention']);
 
@@ -1408,6 +1411,8 @@ function migrateMachineBackup(
     ...(seedUploadedBytes !== undefined ? { seedUploadedBytes } : {}),
     ...(windowSpend !== undefined ? { windowSpend } : {}),
     ...(lastRun !== undefined ? { lastRun } : {}),
+    ...(damagedSnapshots.length > 0 ? { damagedSnapshots } : {}),
+    ...(unverifiedSnapshots.length > 0 ? { unverifiedSnapshots } : {}),
     ...(lastRetention !== undefined ? { lastRetention } : {}),
     ...(proofs.length > 0 ? { proofs } : {}),
     createdAt: isoOrUndefined(entry['createdAt']) ?? now,
@@ -1490,6 +1495,12 @@ function migrateWindowSpend(
   return { resetAt, bytes };
 }
 
+function readSnapshotIds(raw: unknown): string[] {
+  return (Array.isArray(raw) ? (raw as unknown[]) : [])
+    .filter((id): id is string => typeof id === 'string' && /^[0-9a-f]{8,64}$/i.test(id))
+    .slice(-DAMAGED_SNAPSHOT_LIMIT);
+}
+
 /** The last retention outcome is a display fact: unreadable means dropped, never a reason to lose a machine. */
 function migrateRetentionOutcome(raw: unknown): MachineRetentionOutcome | undefined {
   if (!isRecord(raw)) return undefined;
@@ -1532,8 +1543,9 @@ function migrateMachineRun(
       ? { stopped: stopped as MachineBackupStopReason }
       : {}),
     // Only carried through when the run also says it succeeded: a snapshot id on a failed or
-    // stopped run would make a machine look recoverable when nothing was ever committed.
-    ...(snapshotId !== undefined && raw['ok'] === true ? { snapshotId } : {}),
+    // stopped run would make a machine look recoverable when nothing was ever committed. The one
+    // exception is a failed run marked `incomplete`: it lost its shadow copy after committing.
+    ...(snapshotId !== undefined && (raw['ok'] === true || raw['incomplete'] === true) ? { snapshotId } : {}),
     ...(positiveInt(raw['uploadedBytes']) !== undefined
       ? { uploadedBytes: positiveInt(raw['uploadedBytes']) as number }
       : {}),

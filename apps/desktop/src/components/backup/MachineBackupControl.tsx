@@ -9,6 +9,7 @@ import type {
 } from '@lowscramble/ipc';
 import { proofLine } from '@/lib/proofLine';
 import { machineIsRecoverable } from '@/lib/ipcGuards';
+import { newestGoodPoint } from '@/lib/restorePoints';
 import { RestoreDialog } from '@/components/backup/RestoreDialog';
 import { ChevronRight, Clock, HardDriveDownload, History, Loader2, Play, Square, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -249,7 +250,7 @@ export function MachineBackupControl({
                 They can genuinely disagree — a repo seeded by another tool, or by this machine
                 before it was added here, holds snapshots no run of ours ever recorded. Say that
                 plainly rather than silently trusting whichever source is more flattering. */}
-            {!recoverable && points !== undefined && points.length > 0 ? (
+            {!recoverable && newestGoodPoint(points ?? []) !== undefined ? (
               <p className="border-state-warn/30 bg-state-warn/8 text-ink-2 rounded-md border p-2.5 text-2xs leading-relaxed">
                 The repository already holds these, but this device has no record of a completed run —
                 they were made before this machine was added here, or by another tool. The list is the
@@ -432,7 +433,7 @@ function recoverableLine(
   machine: MachineBackupStatus,
   points: RestorePointInfo[] | undefined,
 ): string {
-  const newest = points?.[0] ?? machine.latestRestorePoint;
+  const newest = newestGoodPoint(points ?? []) ?? machine.latestRestorePoint;
   return newest !== undefined
     ? `Last restore point ${formatRelative(newest.at)}`
     : `Recoverable since ${formatRelative(machine.firstSnapshotAt)}`;
@@ -781,6 +782,14 @@ function RestorePointRow({
       </span>
       {/* Never averaged away into "complete-ish": a VSS-less snapshot is a real backup of everything
           readable and NOT a restorable Windows, and only this chip says so a year later. */}
+      {point.damaged === true ? (
+        <Chip
+          tone="warn"
+          title="Windows dropped the shadow copy while this backup was running, so files are missing from it. It does not count as a good restore point."
+        >
+          Files missing
+        </Chip>
+      ) : null}
       {point.vssMissing && os === 'windows' ? (
         <Chip
           tone="warn"

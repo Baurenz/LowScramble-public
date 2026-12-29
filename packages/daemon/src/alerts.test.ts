@@ -839,3 +839,18 @@ void test('monitor: an open "cannot tell" is not resolved by a bridge state that
   await m.tick();
   assert.match(h.sent.at(-1)!.subject, /resolved/);
 });
+
+void test('monitor: a run that lost its shadow copy opens a failure and is no success, snapshot id or not', async () => {
+  const h = await harness({
+    ...base(true),
+    machines: [
+      machine({
+        lastRun: { ok: false, incomplete: true, errors: 4_000, snapshotId: 'snap1', finishedAt: iso(1 * H), message: 'shadow copy lost' },
+      }),
+    ],
+  });
+  const m = h.monitor();
+  await soak(h, m, 1 * H);
+  assert.ok(h.sent.some((mail) => /the last backup failed/.test(mail.subject) && mail.text.includes('shadow copy lost')));
+  assert.ok(!h.sent.some((mail) => /restore points are missing/.test(mail.subject)));
+});

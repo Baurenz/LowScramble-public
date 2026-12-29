@@ -622,6 +622,8 @@ export interface RestorePointInfo {
    * a client must show the difference rather than listing it as an ordinary restore point.
    */
   vssMissing: boolean;
+  /** Windows dropped the shadow copy during this run, so files are missing from it. Absent = no. */
+  damaged?: true;
   /** Source bytes in the snapshot, when it carries a summary. */
   sizeBytes?: number;
   filesProcessed?: number;

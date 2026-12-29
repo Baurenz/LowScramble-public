@@ -460,6 +460,16 @@ export interface MachineBackup {
   /** Outcome of the most recent attempt, success or not. */
   lastRun?: MachineBackupRun;
   /**
+   * Ids of snapshots whose run lost its shadow copy, oldest first, capped at
+   * `DAMAGED_SNAPSHOT_LIMIT`. They stay in the repository, but nothing may count them as good.
+   */
+  damagedSnapshots?: string[];
+  /**
+   * The same for runs whose shadow copy could not be checked. They count as good everywhere; only
+   * retention leaves them extra room, in case they are not.
+   */
+  unverifiedSnapshots?: string[];
+  /**
    * How the most recent retention pass (`restic forget`) went.
    *
    * Absent until one has run. See {@link MachineRetentionOutcome} for why this is persisted at all

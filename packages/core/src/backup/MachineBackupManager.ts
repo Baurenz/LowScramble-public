@@ -36,6 +36,7 @@ import {
   type MachineWindowSpend,
 } from './types.js';
 import { normaliseExcludes } from '../vaults/validation.js';
+import { DAMAGED_SNAPSHOT_LIMIT, isDamagedSnapshot, lostShadowCopy } from './shadowCopy.js';
 import { appendProof, buildProof, type RestoreProof, type RestoreProofInput } from './proof.js';
 
 export class MachineBackupNotFoundError extends Error {
@@ -346,7 +347,12 @@ export class MachineBackupManager {
    * stored counter alone — a run that spent nothing measurable must not erase what earlier runs in
    * the same window already charged.
    */
-  async recordRun(id: string, run: MachineBackupRun, windowSpend?: MachineWindowSpend): Promise<void> {
+  async recordRun(
+    id: string,
+    run: MachineBackupRun,
+    windowSpend?: MachineWindowSpend,
+    unverified = false,
+  ): Promise<void> {
     await this.#settings.updateDevice((draft) => {
       const machine = draft.machineBackups.find((m) => m.id === id);
       if (machine === undefined) return; // machine removed mid-run — nothing to record onto
@@ -356,11 +362,35 @@ export class MachineBackupManager {
       if (seeding && run.uploadedBytes !== undefined && run.uploadedBytes > 0) {
         machine.seedUploadedBytes = (machine.seedUploadedBytes ?? 0) + run.uploadedBytes;
       }
-      if (run.snapshotId !== undefined && seeding) {
+      // `ok` too: a run that lost its shadow copy has a snapshot id, but no restore point to rely on.
+      if (run.ok && run.snapshotId !== undefined && seeding) {
         machine.firstSnapshotAt = run.finishedAt ?? run.startedAt;
+      }
+      const list = lostShadowCopy(run) ? 'damagedSnapshots' : unverified && run.ok ? 'unverifiedSnapshots' : undefined;
+      if (list !== undefined && run.snapshotId !== undefined && !isDamagedSnapshot(run.snapshotId, machine[list])) {
+        machine[list] = [...(machine[list] ?? []), run.snapshotId].slice(-DAMAGED_SNAPSHOT_LIMIT);
       }
     });
     this.#emit({ type: 'run-recorded', machineId: id, run });
+  }
+
+  /**
+   * Forget the remembered ids whose snapshot a complete listing no longer has. Only ids in `known`,
+   * i.e. remembered before the listing began: a run may have added one since. An empty listing
+   * drops nothing, it is also what a missing repository looks like.
+   */
+  async dropMissingSnapshots(id: string, known: readonly string[], listedIds: readonly string[]): Promise<void> {
+    const gone = known.filter((k) => !isDamagedSnapshot(k, listedIds));
+    if (listedIds.length === 0 || gone.length === 0) return;
+    await this.#settings.updateDevice((draft) => {
+      const machine = draft.machineBackups.find((m) => m.id === id);
+      if (machine === undefined) return;
+      for (const list of ['damagedSnapshots', 'unverifiedSnapshots'] as const) {
+        const left = (machine[list] ?? []).filter((k) => !gone.includes(k));
+        if (left.length > 0) machine[list] = left;
+        else delete machine[list];
+      }
+    });
   }
 
   /**

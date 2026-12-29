@@ -37,14 +37,20 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { MIN_RESERVE_BYTES, process as coreProcess } from '@lowscramble/core';
+import {
+  MIN_RESERVE_BYTES,
+  network as coreNetwork,
+  process as coreProcess,
+  restic as coreRestic,
+  shadowCopy,
+} from '@lowscramble/core';
 import type {
   DeviceSettings,
   MachineBackup,
   MachineBackupStopReason,
   MachineWindowSpend,
 } from '@lowscramble/core';
-import type { MachineBackupHold, MachineSeedProgress, UploadQuotaStatus } from '@lowscramble/ipc';
+import type { MachineBackupHold, MachineSeedProgress, RestorePointInfo, UploadQuotaStatus } from '@lowscramble/ipc';
 
 /**
  * File holding the restic repository passphrase, inside the config root.
@@ -148,6 +154,9 @@ export const USER_STOP_COOLDOWN_MS = 60 * 60 * 1_000;
  * visible nowhere until the day it is needed. It keeps trying, forever, six-hourly.
  */
 export const MACHINE_BACKOFF_MS = [15 * 60_000, 30 * 60_000, 60 * 60_000, 2 * 60 * 60_000, 6 * 60 * 60_000];
+
+/** Shortest wait before the next automatic run after one that lost its shadow copy. */
+export const LOST_SHADOW_COPY_WAIT_MS = 6 * 60 * 60_000;
 
 /** Longest a `restic snapshots`/`forget`/`init` may take before it is stopped. */
 export const RESTIC_COMMAND_TIMEOUT_MS = 10 * 60_000;
@@ -955,6 +964,81 @@ export function runMessageFor(input: {
   return input.message;
 }
 
+/** Hard limit for the event-log query. Generous: it runs once, right after hours of backup. */
+const SHADOW_COPY_QUERY_TIMEOUT_MS = 60_000;
+
+/**
+ * Ask Windows whether the run that just ended lost the shadow copy it was reading from.
+ *
+ * Only exit 3 of a run that used one is in question; everything else (Linux, the NAS, a run without
+ * VSS) answers `intact` without spawning anything. Never rejects: no answer is `unknown`.
+ */
+export async function checkShadowCopy(input: {
+  outcome: Pick<coreRestic.ResticBackupOutcome, 'ok' | 'exitCode' | 'shadowCopyFailed'>;
+  useFsSnapshot: boolean;
+  sourcePaths: readonly string[];
+  startedAt: number;
+  finishedAt: number;
+  systemRoot?: string;
+  run: coreNetwork.CommandRunner;
+  /** Aborted on shutdown: the answer is then `unknown` at once. */
+  signal?: AbortSignal;
+}): Promise<shadowCopy.ShadowCopyVerdict> {
+  const { outcome, signal } = input;
+  const unknown: shadowCopy.ShadowCopyVerdict = { state: 'unknown', eventIds: [] };
+  if (!input.useFsSnapshot || !outcome.ok) return { state: 'intact', eventIds: [] };
+  if (outcome.exitCode !== coreRestic.RESTIC_EXIT.sourceUnreadable) {
+    return outcome.shadowCopyFailed === true ? unknown : { state: 'intact', eventIds: [] };
+  }
+  // The clock was set back during the run: no window to ask about.
+  if (!(input.finishedAt > input.startedAt) || signal?.aborted === true) return unknown;
+  try {
+    const script = shadowCopy.shadowCopyScript(input.startedAt, input.finishedAt);
+    const query = input.run(
+      `${input.systemRoot ?? 'C:\\Windows'}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', coreNetwork.encodePowerShell(script)],
+      SHADOW_COPY_QUERY_TIMEOUT_MS,
+    );
+    const aborted = new Promise<never>((_, reject) => {
+      signal?.addEventListener('abort', () => reject(new Error('shutting down')), { once: true });
+    });
+    const verdict = shadowCopy.classifyShadowCopyEvents(await Promise.race([query, aborted]), input);
+    return verdict.state === 'intact' && outcome.shadowCopyFailed === true ? unknown : verdict;
+  } catch {
+    return unknown;
+  }
+}
+
+/** What the listed restore points say about a machine. A damaged one is listed, but counts for nothing. */
+export function restorePointReading(
+  machine: Pick<MachineBackup, 'firstSnapshotAt' | 'damagedSnapshots'>,
+  points: readonly RestorePointInfo[] | undefined,
+): { recoverable: boolean; latest?: RestorePointInfo } {
+  const latest = points?.find((p) => !shadowCopy.isDamagedSnapshot(p.id, machine.damagedSnapshots));
+  return {
+    recoverable: machine.firstSnapshotAt !== undefined || latest !== undefined,
+    ...(latest !== undefined ? { latest } : {}),
+  };
+}
+
+/**
+ * Stop runs and wait, at most `waitMs`, until each is not only gone but recorded: a shutdown that
+ * waited for restic alone would lose a run whose event query was still open.
+ */
+export async function stopAndSettle(
+  runs: ReadonlyArray<{ run: Pick<coreRestic.ResticBackupRun, 'stop' | 'done'>; settled?: Promise<void> }>,
+  reason: MachineBackupStopReason,
+  waitMs: number,
+): Promise<void> {
+  for (const active of runs) active.run.stop(reason);
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, waitMs);
+  });
+  await Promise.race([Promise.allSettled(runs.map((active) => active.settled ?? active.run.done)), limit]);
+  clearTimeout(timer);
+}
+
 /** How many of restic's last output lines a failed run puts in the daemon log. */
 export const FAILED_RUN_LOG_LINES = 30;
 const FAILED_RUN_LOG_LINE_CHARS = 400;
@@ -1251,10 +1335,15 @@ export function nextMachineRunAt(input: NextRunInput): number | undefined {
   if (!machine.enabled) return undefined;
   if (input.running) return undefined;
 
-  const pausedUntil = state?.pausedUntil;
-  if (pausedUntil !== undefined && pausedUntil > now) return pausedUntil;
-
   const last = machine.lastRun;
+  // Judged from the saved run, so a restart keeps it: the next run reads the whole drive again and
+  // most likely fills the same shadow copy storage, so it is not repeated at the ordinary pace.
+  const lostAt = last !== undefined && shadowCopy.lostShadowCopy(last) ? Date.parse(last.finishedAt ?? last.startedAt) : NaN;
+  const earliest = Number.isNaN(lostAt) ? 0 : lostAt + LOST_SHADOW_COPY_WAIT_MS;
+
+  const pausedUntil = state?.pausedUntil;
+  if (pausedUntil !== undefined && pausedUntil > now) return Math.max(pausedUntil, earliest);
+
   // Never attempted: due now. Until the first run completes there is no restore point at all, so
   // there is nothing to wait for.
   if (last === undefined) return now;
@@ -1262,6 +1351,7 @@ export function nextMachineRunAt(input: NextRunInput): number | undefined {
   const finishedAt = Date.parse(last.finishedAt ?? last.startedAt);
   const since = Number.isNaN(finishedAt) ? now : finishedAt;
 
+  if (earliest > 0) return earliest;
   const failures = state?.failures ?? 0;
   if (failures > 0) return since + machineBackoffMs(failures);
   // `ok` covers both "a snapshot was committed" and "nothing had changed since the last one"

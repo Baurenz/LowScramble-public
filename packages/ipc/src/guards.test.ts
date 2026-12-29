@@ -94,6 +94,14 @@ test('newestRestorePointAt: a run that made no snapshot (stopped, failed, braked
   assert.equal(newestRestorePointAt(m), undefined);
 });
 
+test('newestRestorePointAt: a FAILED run that left a damaged snapshot behind is not the newest good one', () => {
+  const m = machine({
+    latestRestorePoint: { at: '2026-12-26T19:25:00.000Z' },
+    lastRun: { ok: false, incomplete: true, startedAt: '2026-12-27T19:25:00.000Z', snapshotId: 'x' },
+  });
+  assert.equal(newestRestorePointAt(m), '2026-12-26T19:25:00.000Z');
+});
+
 test('newestRestorePointAt: the later of the cached list and the last run wins', () => {
   const listed = { at: '2026-09-29T10:00:00.000Z' };
   const staleList = machine({

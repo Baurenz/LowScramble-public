@@ -42,6 +42,7 @@ export * as restic from './backup/ResticRunner.js';
 export * as resticRestore from './backup/ResticRestore.js';
 export * as systemLayout from './backup/systemLayout.js';
 export * as rawBoot from './backup/rawBoot.js';
+export * as shadowCopy from './backup/shadowCopy.js';
 export * as remoteRestore from './backup/remoteRestore.js';
 export * as imaging from './imaging/index.js';
 export * as diag from './diag/index.js';

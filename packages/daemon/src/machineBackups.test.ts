@@ -16,7 +16,7 @@ import {
   type MachineBackup,
   type MachineBackupRun,
 } from '@lowscramble/core';
-import type { UploadQuotaStatus } from '@lowscramble/ipc';
+import type { RestorePointInfo, UploadQuotaStatus } from '@lowscramble/ipc';
 import {
   BLIND_TICK_BYTES,
   DAILY_INTERVAL_MS,
@@ -35,6 +35,7 @@ import {
   burstOpensAt,
   captureRestic,
   chargeWindowSpend,
+  checkShadowCopy,
   currentWindowSpend,
   decideBrakeTick,
   decideQuotaBrake,
@@ -46,12 +47,14 @@ import {
   observedWindowSpend,
   quotaResumeAt,
   resolveResticBinary,
+  restorePointReading,
   resticPasswordFile,
   runMessageFor,
   failedRunLogTail,
   FAILED_RUN_LOG_LINES,
   seedProgressFor,
   shouldStopForQuota,
+  stopAndSettle,
   stopCauseFor,
   suspendPlan,
   unreadableTickLimit,
@@ -1216,4 +1219,118 @@ void test('a stop for the connection is not worded as the pause switch', () => {
   assert.match(runMessageFor({ message: runner, stopped: 'paused', meteredStop: 'cap' }), /limit/);
   // The user's own pause keeps the runner's wording.
   assert.equal(runMessageFor({ message: runner, stopped: 'paused' }), runner);
+});
+
+// ── the shadow copy a Windows run read from ──────────────────────────────────
+
+const SHADOW_RUN = {
+  outcome: { ok: true, exitCode: 3 },
+  useFsSnapshot: true,
+  sourcePaths: ['C:/'],
+  startedAt: Date.parse('2026-12-27T19:25:00.000Z'),
+  finishedAt: Date.parse('2026-12-28T03:16:00.000Z'),
+};
+const ABORTED =
+  '{"oldest":"2026-12-01T08:00:00Z","events":[{"id":24,"strings":["x","C:","C:"]},{"id":35,"strings":["x","C:"]}]}';
+
+void test('exit 3 with a VSS snapshot asks the event log, hidden behind one fixed command', async () => {
+  const calls: Array<{ file: string; args: readonly string[]; timeoutMs: number }> = [];
+  const state = await checkShadowCopy({
+    ...SHADOW_RUN,
+    run: async (file, args, timeoutMs) => {
+      calls.push({ file, args, timeoutMs });
+      return ABORTED;
+    },
+  });
+  assert.deepEqual(state, { state: 'lost', eventIds: [24, 35] });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.file, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+  assert.ok(calls[0]?.args.includes('-NonInteractive'));
+  assert.ok((calls[0]?.timeoutMs ?? 0) > 0);
+});
+
+void test('an event query that fails or times out is unknown, never a verdict', async () => {
+  const run = async (): Promise<string> => {
+    throw new Error('timed out');
+  };
+  assert.equal((await checkShadowCopy({ ...SHADOW_RUN, run })).state, 'unknown');
+  assert.equal((await checkShadowCopy({ ...SHADOW_RUN, run: async () => '' })).state, 'unknown');
+});
+
+void test('Linux, the NAS, a run without VSS and any exit but 3 never ask, and keep their retention', async () => {
+  const run = async (): Promise<string> => assert.fail('must not spawn');
+  assert.equal((await checkShadowCopy({ ...SHADOW_RUN, useFsSnapshot: false, run })).state, 'intact');
+  assert.equal((await checkShadowCopy({ ...SHADOW_RUN, outcome: { ok: true, exitCode: 0 }, run })).state, 'intact');
+  // A run that was stopped or failed is already not a success.
+  assert.equal((await checkShadowCopy({ ...SHADOW_RUN, outcome: { ok: false, exitCode: 3 }, run })).state, 'intact');
+});
+
+void test('restic failing to create the shadow copy is unknown, also with exit 0, unless the log shows a loss', async () => {
+  const quiet = async (): Promise<string> => '{"oldest":"2026-12-01T08:00:00Z","events":[]}';
+  const failed = { ok: true, exitCode: 3, shadowCopyFailed: true as const };
+  assert.equal((await checkShadowCopy({ ...SHADOW_RUN, run: quiet })).state, 'intact');
+  assert.equal((await checkShadowCopy({ ...SHADOW_RUN, outcome: failed, run: quiet })).state, 'unknown');
+  assert.equal((await checkShadowCopy({ ...SHADOW_RUN, outcome: { ...failed, exitCode: 0 }, run: quiet })).state, 'unknown');
+  assert.equal((await checkShadowCopy({ ...SHADOW_RUN, outcome: failed, run: async () => ABORTED })).state, 'lost');
+});
+
+void test('a window that ends before it starts (the clock was set back) is unknown and asks nothing', async () => {
+  let asked = 0;
+  const run = async (): Promise<string> => ((asked += 1), '{"oldest":"2026-12-01T08:00:00Z","events":[]}');
+  for (const finishedAt of [SHADOW_RUN.startedAt, SHADOW_RUN.startedAt - 1, Number.NaN]) {
+    assert.equal((await checkShadowCopy({ ...SHADOW_RUN, finishedAt, run })).state, 'unknown');
+  }
+  assert.equal(asked, 0);
+});
+
+void test('shutdown ends the event query at once, as unknown', { timeout: 5_000 }, async () => {
+  const abort = new AbortController();
+  const pending = checkShadowCopy({ ...SHADOW_RUN, signal: abort.signal, run: async () => new Promise<string>(() => undefined) });
+  setTimeout(() => abort.abort(), 5);
+  const verdict = await Promise.race([pending, new Promise((resolve) => setTimeout(() => resolve('still waiting'), 500))]);
+  assert.deepEqual(verdict, { state: 'unknown', eventIds: [] });
+  let asked = 0;
+  const run = async (): Promise<string> => ((asked += 1), ABORTED);
+  assert.equal((await checkShadowCopy({ ...SHADOW_RUN, signal: abort.signal, run })).state, 'unknown');
+  assert.equal(asked, 0);
+});
+
+void test('a shutdown waits until the run is recorded, not only until restic is gone, and never past its limit', { timeout: 5_000 }, async () => {
+  const outcome = {} as Awaited<Parameters<typeof stopAndSettle>[0][number]['run']['done']>;
+  const reasons: string[] = [];
+  const fake = { stop: (reason: string) => void reasons.push(reason), done: Promise.resolve(outcome) };
+  let recorded = false;
+  const settled = new Promise<void>((resolve) => setTimeout(() => ((recorded = true), resolve()), 30));
+  await stopAndSettle([{ run: fake, settled }], 'shutdown', 2_000);
+  assert.equal(recorded, true);
+  assert.deepEqual(reasons, ['shutdown']);
+
+  await stopAndSettle([{ run: fake, settled: new Promise<void>(() => undefined) }], 'shutdown', 20);
+  await stopAndSettle([{ run: fake, settled: Promise.reject(new Error('disk full')) }], 'shutdown', 20);
+});
+
+void test('a damaged snapshot is neither the latest restore point nor what makes a machine recoverable', () => {
+  const point = (id: string): RestorePointInfo => ({ id, shortId: id.slice(0, 8), at: '', host: '', tags: [], vssMissing: false });
+  const bad = point('a1b2c3d4e5f6a7b8');
+  const good = point('ffffffff00000000');
+  const damagedSnapshots = ['a1b2c3d4'];
+  assert.deepEqual(restorePointReading({ damagedSnapshots }, [bad]), { recoverable: false });
+  assert.deepEqual(restorePointReading({ damagedSnapshots }, [bad, good]), { recoverable: true, latest: good });
+  assert.deepEqual(restorePointReading({ damagedSnapshots, firstSnapshotAt: 'x' }, undefined), { recoverable: true });
+  assert.deepEqual(restorePointReading({}, [bad]), { recoverable: true, latest: bad });
+  assert.deepEqual(restorePointReading({}, []), { recoverable: false });
+});
+
+void test('after a lost shadow copy the next automatic run waits 6 h, also after a daemon restart', () => {
+  const lastRun = run({ ok: false, phase: 'error', incomplete: true, snapshotId: 'snap1', message: 'lost' });
+  const machine = { ...MACHINE, lastRun };
+  const due = Date.parse('2026-08-16T23:00:00.000Z') + 6 * 60 * 60_000;
+  const now = due - 60 * 60_000;
+  const at = (state: MachineRunState | undefined): number | undefined =>
+    nextMachineRunAt({ machine, state, running: false, now });
+  for (const state of [undefined, { failures: 0 }, { failures: 1 }, { failures: 9 }]) assert.equal(at(state), due);
+  // A refused manual start sets a short pause: it must not bring the next run forward.
+  assert.equal(at({ failures: 0, pausedUntil: now + 60_000 }), due);
+  assert.equal(at({ failures: 0, pausedUntil: due + 60_000 }), due + 60_000);
+  assert.equal(machineHold({ machine, state: undefined, running: false, quotaResetAt: RESET_AT })?.kind, 'error');
 });
